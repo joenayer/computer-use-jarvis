@@ -1,0 +1,12 @@
+/target
+**/*.rs.bk
+.env
+.env.*
+*.log
+*.pem
+*.key
+*.onnx
+*.tar.bz2
+models/
+.DS_Store
+Thumbs.db
