@@ -1,0 +1,287 @@
+//! Zero-LLM visible-control grounding (`<50ms`, 0 LLM tokens).
+//!
+//! Parses semantic accessibility/DOM snapshots from `computer-use-mini`
+//! (`browser_snapshot`) and grounds direct voice commands like `"click Save"`
+//! or `"open Settings"` with fail-closed ambiguity rejection, negation safety,
+//! duplicate-index protection, and `TargetUiContext` attachment for downstream
+//! confirmation gating.
+
+use crate::McpToolCall;
+use crate::safety::TargetUiContext;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::HashSet;
+
+const ACTION_PREFIXES: &[&str] = &[
+    "click on ",
+    "click ",
+    "press on ",
+    "press ",
+    "tap on ",
+    "tap ",
+    "select ",
+    "focus on ",
+    "focus ",
+    "open ",
+    "hit ",
+];
+
+const NEGATION_PREFIXES: &[&str] = &["don't ", "dont ", "do not ", "never ", "not "];
+
+/// High-risk words that must NEVER be silently absorbed by a partial subset match
+/// (e.g. `"click save"` must never match `"Don't Save"` or `"Save and Delete"`).
+const SENSITIVE_DIFFERENTIATOR_WORDS: &[&str] = &[
+    "don't", "dont", "not", "never", "delete", "remove", "erase", "destroy", "pay", "buy",
+    "purchase", "send", "transfer", "cancel", "discard",
+];
+
+/// A single interactive control parsed from a semantic `browser_snapshot` line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisibleControl {
+    pub index: u32,
+    pub role: Option<String>,
+    pub label: String,
+    pub nearby_text: Option<String>,
+}
+
+/// A uniquely grounded zero-LLM UI action paired with its [`TargetUiContext`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GroundedAction {
+    pub tool_call: McpToolCall,
+    pub ui_ctx: TargetUiContext,
+    pub control: VisibleControl,
+    pub match_score: u8,
+}
+
+/// Result of attempting zero-LLM grounding against visible snapshot controls.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum GroundingResult {
+    Grounded(GroundedAction),
+    /// Multiple controls tied for best match; fail closed rather than guessing.
+    Ambiguous {
+        candidates: Vec<VisibleControl>,
+    },
+    NoMatch,
+}
+
+fn sanitize_control_text(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Parse `computer-use-mini` semantic snapshot lines (`[N] role "label"` or `[N] label`)
+/// into structured [`VisibleControl`] entries.
+///
+/// Rejects malformed/unterminated quotes, sanitizes control characters, and drops
+/// duplicate control indices fail-closed so untrusted DOM text cannot spoof indices.
+#[must_use]
+pub fn parse_snapshot_controls(snapshot: &str) -> Vec<VisibleControl> {
+    let mut controls = Vec::new();
+    let mut seen_indices = HashSet::new();
+
+    for raw_line in snapshot.lines() {
+        let line = raw_line.trim();
+        let Some(after_open) = line.strip_prefix('[') else {
+            continue;
+        };
+        let Some((idx_str, rest)) = after_open.split_once(']') else {
+            continue;
+        };
+        let Ok(index) = idx_str.trim().parse::<u32>() else {
+            continue;
+        };
+        if !seen_indices.insert(index) {
+            continue;
+        }
+        let rest = rest.trim();
+        if rest.is_empty() {
+            continue;
+        }
+
+        let Some((role, label, nearby_text)) = parse_role_and_label(rest) else {
+            continue;
+        };
+        if label.is_empty() {
+            continue;
+        }
+        controls.push(VisibleControl {
+            index,
+            role,
+            label,
+            nearby_text,
+        });
+    }
+    controls
+}
+
+fn parse_role_and_label(rest: &str) -> Option<(Option<String>, String, Option<String>)> {
+    if let Some(quote_pos) = rest.find('"') {
+        let before = sanitize_control_text(&rest[..quote_pos]);
+        let role = (!before.is_empty()).then(|| before.to_ascii_lowercase());
+        let after_quote = &rest[quote_pos + 1..];
+        let mut label = String::new();
+        let mut escaped = false;
+        let mut end_byte = None;
+        for (byte_idx, ch) in after_quote.char_indices() {
+            if escaped {
+                label.push(ch);
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+                continue;
+            }
+            if ch == '"' {
+                end_byte = Some(byte_idx);
+                break;
+            }
+            label.push(ch);
+        }
+        // Fail closed on malformed/truncated snapshot lines with unterminated quotes.
+        let close_pos = end_byte?;
+        let cleaned_label = sanitize_control_text(&label);
+        let nearby = {
+            let raw_nearby = sanitize_control_text(&after_quote[close_pos + 1..]);
+            (!raw_nearby.is_empty()).then_some(raw_nearby)
+        };
+        return Some((role, cleaned_label, nearby));
+    }
+
+    let cleaned = sanitize_control_text(rest);
+    Some((None, cleaned, None))
+}
+
+fn normalize_text(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn tokenize_words(raw: &str) -> Vec<String> {
+    raw.split(|c: char| !c.is_alphanumeric() && c != '\'')
+        .filter(|w| !w.is_empty())
+        .map(str::to_lowercase)
+        .collect()
+}
+
+fn is_negated_utterance(lower: &str) -> bool {
+    NEGATION_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn extract_target_query(utterance: &str) -> Option<String> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+    for prefix in ACTION_PREFIXES {
+        if let Some(rest) = lower.strip_prefix(prefix) {
+            let rest_trimmed = rest.trim();
+            if is_negated_utterance(rest_trimmed) {
+                return None;
+            }
+            let cleaned = rest_trimmed
+                .strip_prefix("the ")
+                .unwrap_or(rest_trimmed)
+                .trim_end_matches(" button")
+                .trim_end_matches(" link")
+                .trim();
+            if !cleaned.is_empty() {
+                return Some(normalize_text(cleaned));
+            }
+        }
+    }
+    None
+}
+
+fn has_unasked_sensitive_differentiator(query_words: &[String], label_words: &[String]) -> bool {
+    label_words.iter().any(|lw| {
+        SENSITIVE_DIFFERENTIATOR_WORDS.contains(&lw.as_str()) && !query_words.contains(lw)
+    })
+}
+
+fn score_control(query_norm: &str, query_words: &[String], control: &VisibleControl) -> u8 {
+    let label_norm = normalize_text(&control.label);
+    if label_norm == query_norm {
+        return 100;
+    }
+    let label_words = tokenize_words(&control.label);
+    if query_words.is_empty() || label_words.is_empty() {
+        return 0;
+    }
+    if label_words == query_words {
+        return 95;
+    }
+    if has_unasked_sensitive_differentiator(query_words, &label_words) {
+        return 0;
+    }
+    // Require >= 50% word coverage for non-exact matches so short queries do not
+    // accidentally hijack unrelated long labels.
+    if query_words.len() * 2 < label_words.len() {
+        return 0;
+    }
+    if label_words.starts_with(query_words) {
+        return 80;
+    }
+    if query_words.iter().all(|qw| label_words.contains(qw)) {
+        return 60;
+    }
+    0
+}
+
+/// Ground a direct voice command (e.g. `"click Save"`) against visible snapshot controls
+/// without calling any LLM.
+#[must_use]
+pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> GroundingResult {
+    let Some(query_norm) = extract_target_query(utterance) else {
+        return GroundingResult::NoMatch;
+    };
+    let query_words = tokenize_words(&query_norm);
+
+    let mut best_score = 0u8;
+    let mut best_matches: Vec<VisibleControl> = Vec::new();
+
+    for ctrl in controls {
+        let score = score_control(&query_norm, &query_words, ctrl);
+        if score == 0 {
+            continue;
+        }
+        if score > best_score {
+            best_score = score;
+            best_matches.clear();
+            best_matches.push(ctrl.clone());
+        } else if score == best_score {
+            best_matches.push(ctrl.clone());
+        }
+    }
+
+    match best_matches.len() {
+        0 => GroundingResult::NoMatch,
+        1 => {
+            let control = best_matches.remove(0);
+            let tool_call = McpToolCall::new(
+                "browser_act",
+                json!({ "action": "click", "index": control.index }),
+            );
+            let ui_ctx = TargetUiContext {
+                control_label: Some(control.label.clone()),
+                nearby_text: control.nearby_text.clone(),
+            };
+            GroundingResult::Grounded(GroundedAction {
+                tool_call,
+                ui_ctx,
+                control,
+                match_score: best_score,
+            })
+        }
+        _ => GroundingResult::Ambiguous {
+            candidates: best_matches,
+        },
+    }
+}
