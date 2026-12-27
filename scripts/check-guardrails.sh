@@ -38,7 +38,7 @@ done
 
 echo "[guardrails] Checking for secrets, private URLs, or personal paths..."
 leak_pattern='(gho_[A-Za-z0-9_]+|ghp_[A-Za-z0-9_]+|sk-[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|jmcbinc\.com|paperlove|/home/joelmayer|/Users/[A-Za-z0-9_]+|192\.168\.[0-9]+\.[0-9]+|10\.[0-9]+\.[0-9]+\.[0-9]+)'
-if grep -rnE --exclude-dir=.git --exclude-dir=target --exclude=check-guardrails.sh "$leak_pattern" .; then
+if grep -rnE --exclude-dir=.git --exclude=.git --exclude-dir=target --exclude=check-guardrails.sh "$leak_pattern" .; then
   echo "FAIL: Potential secret, private URL, internal IP, or personal path detected above." >&2
   exit 1
 fi
@@ -52,6 +52,12 @@ fi
 echo "[guardrails] Checking unsafe_code = forbid..."
 if ! grep -q 'unsafe_code = "forbid"' Cargo.toml; then
   echo "FAIL: Cargo.toml must forbid unsafe_code." >&2
+  exit 1
+fi
+
+echo "[guardrails] Checking rmcp 3.17.0 default-features = false pin (RUSTSEC-2026-0543)..."
+if ! grep -qE 'rmcp\s*=\s*\{[^}]*version\s*=\s*"=?3\.17\.0"[^}]*default-features\s*=\s*false' Cargo.toml; then
+  echo "FAIL: Cargo.toml must pin rmcp 3.17.0 with default-features = false." >&2
   exit 1
 fi
 
