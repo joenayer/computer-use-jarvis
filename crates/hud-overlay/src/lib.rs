@@ -1,6 +1,24 @@
-//! Cross-platform HUD state machine and latency telemetry renderer.
+//! Cross-platform HUD state machine, visible stop-state receipts, and latency telemetry renderer.
 
 use serde::{Deserialize, Serialize};
+
+/// Auditable receipt shown on double-Esc abort or voice barge-in.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StopReceipt {
+    pub reason: String,
+    pub done: Vec<String>,
+    pub queued: Vec<String>,
+    pub uncertain: Vec<String>,
+}
+
+impl StopReceipt {
+    /// Returns `true` when at least one in-flight action may have partially executed
+    /// and requires user inspection.
+    #[must_use]
+    pub fn has_uncertain(&self) -> bool {
+        !self.uncertain.is_empty()
+    }
+}
 
 /// Visual state of the thin-client HUD overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,6 +28,7 @@ pub enum HudState {
     Routing { transcript: String },
     Executing { layer: String, summary: String },
     Aborted,
+    Stopped { receipt: StopReceipt },
     Blocked { reason: String },
 }
 
@@ -39,6 +58,14 @@ pub trait HudSink {
     fn render(&mut self, state: &HudState, telemetry: Option<&LatencyTelemetry>);
 }
 
+fn format_bucket(items: &[String]) -> String {
+    if items.is_empty() {
+        "none".to_string()
+    } else {
+        items.join(", ")
+    }
+}
+
 /// Renders HUD state as a single status line to a buffer or stdout.
 #[derive(Debug, Default)]
 pub struct ConsoleHudSink {
@@ -56,6 +83,13 @@ impl ConsoleHudSink {
                 format!("[jarvis] {layer} -> {summary}")
             }
             HudState::Aborted => "[jarvis] ABORTED (double-Esc)".to_string(),
+            HudState::Stopped { receipt } => format!(
+                "[jarvis] STOPPED ({}) | done=[{}] | queued=[{}] | uncertain=[{}]",
+                receipt.reason,
+                format_bucket(&receipt.done),
+                format_bucket(&receipt.queued),
+                format_bucket(&receipt.uncertain),
+            ),
             HudState::Blocked { reason } => format!("[jarvis] BLOCKED: {reason}"),
         };
         match telemetry {
