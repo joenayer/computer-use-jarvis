@@ -6,13 +6,13 @@ use computer_use_jarvis::bench_diff::{
 };
 use computer_use_jarvis::bench_live::{
     BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, export_bench_report_with_diff,
-    load_external_bench_file, render_skydive_markdown, resolve_bench_execution_mode,
-    run_external_bench_suite, run_external_bench_suite_live_3layer,
+    filter_external_bench_tasks, load_external_bench_file, render_skydive_markdown,
+    resolve_bench_execution_mode, run_external_bench_suite, run_external_bench_suite_live_3layer,
 };
 use computer_use_jarvis::bench_pack::{
     compare_bench_pack_reports, export_bench_pack_report_with_diff, load_bench_pack_report_file,
-    render_pack_baseline_diff_markdown, render_pack_markdown, run_bench_pack_live_3layer,
-    run_bench_pack_replay,
+    render_pack_baseline_diff_markdown, render_pack_markdown, run_bench_pack_live_3layer_filtered,
+    run_bench_pack_replay_filtered,
 };
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
@@ -122,7 +122,7 @@ fn main() -> ExitCode {
     let command = match parse_cli_args(&args) {
         Ok(cmd) => cmd,
         Err(err) => {
-            eprintln!("invalid arguments: {err}");
+            eprintln!("invalid arguments: {}", sanitize_hud_text(&err.to_string()));
             return ExitCode::FAILURE;
         }
     };
@@ -137,10 +137,10 @@ fn main() -> ExitCode {
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         println!(
-            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         println!(
-            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
@@ -159,11 +159,22 @@ fn main() -> ExitCode {
             },
             None => None,
         };
-        let tasks = match load_external_bench_file(Path::new(&opts.suite_path)) {
+        let loaded_tasks = match load_external_bench_file(Path::new(&opts.suite_path)) {
             Ok(tasks) => tasks,
             Err(err) => {
                 eprintln!("bench-live failed: {}", sanitize_hud_text(&err.to_string()));
                 return ExitCode::FAILURE;
+            }
+        };
+        let tasks = if opts.filter.is_empty() {
+            loaded_tasks
+        } else {
+            match filter_external_bench_tasks(&loaded_tasks, &opts.filter) {
+                Ok(filtered) => filtered,
+                Err(err) => {
+                    eprintln!("bench-live failed: {}", sanitize_hud_text(&err));
+                    return ExitCode::FAILURE;
+                }
             }
         };
         let rt = match tokio::runtime::Runtime::new() {
@@ -342,9 +353,10 @@ fn main() -> ExitCode {
         let mode = resolve_bench_execution_mode(opts.execution_mode, env_cfg.mcp_url.as_deref());
         let pack = match mode {
             BenchExecutionMode::Replay => {
-                match rt.block_on(run_bench_pack_replay(
+                match rt.block_on(run_bench_pack_replay_filtered(
                     Path::new(&opts.pack_dir),
                     opts.trials,
+                    &opts.filter,
                 )) {
                     Ok(pack) => pack,
                     Err(err) => {
@@ -369,10 +381,11 @@ fn main() -> ExitCode {
                     no_l3: opts.no_l3,
                     custom_mask_patterns,
                 };
-                match rt.block_on(run_bench_pack_live_3layer(
+                match rt.block_on(run_bench_pack_live_3layer_filtered(
                     Path::new(&opts.pack_dir),
                     opts.trials,
                     &planner_cfg,
+                    &opts.filter,
                 )) {
                     Ok(pack) => pack,
                     Err(err) => {
@@ -429,7 +442,7 @@ fn main() -> ExitCode {
             print!("{}", render_pack_markdown(&pack));
         } else {
             println!(
-                "{} [{}]: suites={} tasks={} pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={}",
+                "{} [{}]: suites={} tasks={} pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={} l1={} l2={} l2_enabled={} l3={} l3_enabled={} l3_escalated={}",
                 sanitize_hud_text(&pack.pack_name),
                 pack.execution_mode.as_str(),
                 pack.suite_count,
@@ -447,6 +460,12 @@ fn main() -> ExitCode {
                 pack.total_safety_blocks,
                 pack.total_mid_task_steers,
                 pack.total_transport_errors,
+                pack.layer_telemetry.l1_reflex_executed,
+                pack.layer_telemetry.l2_ril_executed,
+                pack.layer_telemetry.l2_enabled,
+                pack.layer_telemetry.l3_batch_executed,
+                pack.layer_telemetry.l3_enabled,
+                pack.layer_telemetry.escalated_l3_unhandled,
             );
         }
         if let Some(diff) = baseline_diff.as_ref() {

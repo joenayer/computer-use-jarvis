@@ -423,6 +423,7 @@ async fn live_bench_jsonl_loader_runs_official_tasks_and_enforces_security_caps(
             compare_baseline: None,
             fail_on_regression: false,
             thresholds: Default::default(),
+            filter: Default::default(),
         })
     );
 }

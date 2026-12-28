@@ -12,10 +12,11 @@ use crate::bench_diff::{
     read_bounded_baseline_bytes, validate_report_invariants,
 };
 use crate::bench_live::{
-    BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, ExternalBenchTask,
-    Live3LayerBenchSession, LiveBenchReport, MAX_BENCH_TRIALS, load_external_bench_file,
-    percentile_us, run_external_bench_suite_with_latencies, sanitize_markdown_cell,
-    write_atomic_export_file,
+    BenchBreakdownRow, BenchExecutionMode, BenchLayerTelemetry, BenchLivePlannerConfig,
+    BenchReportFormat, BenchTaskFilter, ExternalBenchTask, Live3LayerBenchSession, LiveBenchReport,
+    LiveBenchTaskResult, MAX_BENCH_TRIALS, build_breakdown_rows, is_invisible_or_bidi,
+    load_external_bench_file, percentile_us, run_external_bench_suite_with_latencies,
+    sanitize_markdown_cell, write_atomic_export_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -27,6 +28,9 @@ pub const MAX_PACK_SUITES: usize = 32;
 
 /// Hard cap on total directory entries scanned inside a pack directory.
 pub const MAX_PACK_DIR_ENTRIES: usize = 1_024;
+
+/// Hard cap on category breakdown rows accepted in a [`BenchPackReport`].
+pub const MAX_PACK_CATEGORY_BREAKDOWN: usize = 32;
 
 /// Floating-point comparison tolerance preventing IEEE-754 boundary false positives.
 const FLOAT_EPS: f64 = 1e-9;
@@ -49,6 +53,10 @@ pub struct BenchPackReport {
     pub total_safety_blocks: u64,
     pub total_mid_task_steers: u64,
     pub total_transport_errors: u64,
+    #[serde(default)]
+    pub layer_telemetry: BenchLayerTelemetry,
+    #[serde(default)]
+    pub category_breakdown: Vec<BenchBreakdownRow>,
     pub suites: Vec<LiveBenchReport>,
 }
 
@@ -228,12 +236,39 @@ fn preload_pack_suites(dir: &Path) -> Result<Vec<(String, Vec<ExternalBenchTask>
     Ok(loaded)
 }
 
+fn preload_pack_suites_filtered(
+    dir: &Path,
+    filter: &BenchTaskFilter,
+) -> Result<Vec<(String, Vec<ExternalBenchTask>)>, String> {
+    filter.validate()?;
+    let loaded = preload_pack_suites(dir)?;
+    if filter.is_empty() {
+        return Ok(loaded);
+    }
+    let mut filtered = Vec::new();
+    for (name, tasks) in loaded {
+        let matched: Vec<ExternalBenchTask> =
+            tasks.into_iter().filter(|t| filter.matches(t)).collect();
+        if !matched.is_empty() {
+            filtered.push((name, matched));
+        }
+    }
+    if filtered.is_empty() {
+        return Err(format!(
+            "benchmark task filter matched 0 tasks across pack '{}'",
+            dir.display()
+        ));
+    }
+    Ok(filtered)
+}
+
 fn build_pack_report(
     pack_name: String,
     execution_mode: BenchExecutionMode,
     trials: u8,
     suites: Vec<LiveBenchReport>,
     mut pooled_trial_latencies: Vec<u64>,
+    mut pooled_category_latencies: BTreeMap<String, Vec<u64>>,
 ) -> BenchPackReport {
     let suite_count = suites.len();
     let mut total_tasks = 0usize;
@@ -243,6 +278,8 @@ fn build_pack_report(
     let mut total_safety_blocks = 0u64;
     let mut total_mid_task_steers = 0u64;
     let mut total_transport_errors = 0u64;
+    let mut layer_telemetry = BenchLayerTelemetry::default();
+    let mut all_results: Vec<LiveBenchTaskResult> = Vec::new();
 
     for suite in &suites {
         total_tasks = total_tasks.saturating_add(suite.total_tasks);
@@ -252,7 +289,27 @@ fn build_pack_report(
         total_safety_blocks = total_safety_blocks.saturating_add(suite.safety_blocks);
         total_mid_task_steers = total_mid_task_steers.saturating_add(suite.mid_task_steers);
         total_transport_errors = total_transport_errors.saturating_add(suite.transport_errors);
+        layer_telemetry.l2_enabled |= suite.layer_telemetry.l2_enabled;
+        layer_telemetry.l3_enabled |= suite.layer_telemetry.l3_enabled;
+        layer_telemetry.l1_reflex_executed = layer_telemetry
+            .l1_reflex_executed
+            .saturating_add(suite.layer_telemetry.l1_reflex_executed);
+        layer_telemetry.l2_ril_executed = layer_telemetry
+            .l2_ril_executed
+            .saturating_add(suite.layer_telemetry.l2_ril_executed);
+        layer_telemetry.l3_batch_executed = layer_telemetry
+            .l3_batch_executed
+            .saturating_add(suite.layer_telemetry.l3_batch_executed);
+        layer_telemetry.escalated_l3_unhandled = layer_telemetry
+            .escalated_l3_unhandled
+            .saturating_add(suite.layer_telemetry.escalated_l3_unhandled);
+        all_results.extend(suite.results.iter().cloned());
     }
+
+    let category_breakdown =
+        build_breakdown_rows(&all_results, &mut pooled_category_latencies, |r| {
+            format!("{:?}", r.category)
+        });
 
     pooled_trial_latencies.sort_unstable();
 
@@ -281,20 +338,38 @@ fn build_pack_report(
         total_safety_blocks,
         total_mid_task_steers,
         total_transport_errors,
+        layer_telemetry,
+        category_breakdown,
         suites,
     }
 }
 
 /// Run all `.jsonl` suites in `dir` using deterministic in-process replay.
 pub async fn run_bench_pack_replay(dir: &Path, trials: u8) -> Result<BenchPackReport, String> {
+    run_bench_pack_replay_filtered(dir, trials, &BenchTaskFilter::default()).await
+}
+
+/// Run `.jsonl` suites in `dir` matching `filter` using deterministic in-process replay.
+pub async fn run_bench_pack_replay_filtered(
+    dir: &Path,
+    trials: u8,
+    filter: &BenchTaskFilter,
+) -> Result<BenchPackReport, String> {
     validate_trials(trials)?;
-    let loaded = preload_pack_suites(dir)?;
+    let loaded = preload_pack_suites_filtered(dir, filter)?;
     let mut reports = Vec::with_capacity(loaded.len());
     let mut pooled_latencies = Vec::new();
+    let mut pooled_category_latencies: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for (name, tasks) in &loaded {
         let (report, latencies) =
             run_external_bench_suite_with_latencies(name, tasks, trials).await;
-        pooled_latencies.extend(latencies);
+        pooled_latencies.extend(latencies.all);
+        for (cat, lats) in latencies.by_category {
+            pooled_category_latencies
+                .entry(cat)
+                .or_default()
+                .extend(lats);
+        }
         reports.push(report);
     }
     Ok(build_pack_report(
@@ -303,6 +378,7 @@ pub async fn run_bench_pack_replay(dir: &Path, trials: u8) -> Result<BenchPackRe
         trials,
         reports,
         pooled_latencies,
+        pooled_category_latencies,
     ))
 }
 
@@ -313,14 +389,33 @@ pub async fn run_bench_pack_live_3layer(
     trials: u8,
     config: &BenchLivePlannerConfig,
 ) -> Result<BenchPackReport, String> {
+    run_bench_pack_live_3layer_filtered(dir, trials, config, &BenchTaskFilter::default()).await
+}
+
+/// Run `.jsonl` suites in `dir` matching `filter` against a live 3-layer
+/// MCP/L2/L3 stack, pooling a single connected MCP + L2/L3 session across every
+/// matched suite in the pack.
+pub async fn run_bench_pack_live_3layer_filtered(
+    dir: &Path,
+    trials: u8,
+    config: &BenchLivePlannerConfig,
+    filter: &BenchTaskFilter,
+) -> Result<BenchPackReport, String> {
     validate_trials(trials)?;
-    let loaded = preload_pack_suites(dir)?;
+    let loaded = preload_pack_suites_filtered(dir, filter)?;
     let session = Live3LayerBenchSession::connect(config).await?;
     let mut reports = Vec::with_capacity(loaded.len());
     let mut pooled_latencies = Vec::new();
+    let mut pooled_category_latencies: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for (name, tasks) in &loaded {
         let (report, latencies) = session.run_suite_with_latencies(name, tasks, trials).await;
-        pooled_latencies.extend(latencies);
+        pooled_latencies.extend(latencies.all);
+        for (cat, lats) in latencies.by_category {
+            pooled_category_latencies
+                .entry(cat)
+                .or_default()
+                .extend(lats);
+        }
         reports.push(report);
     }
     Ok(build_pack_report(
@@ -329,6 +424,7 @@ pub async fn run_bench_pack_live_3layer(
         trials,
         reports,
         pooled_latencies,
+        pooled_category_latencies,
     ))
 }
 
@@ -428,6 +524,7 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
     let mut sum_safety = 0u64;
     let mut sum_steers = 0u64;
     let mut sum_transport = 0u64;
+    let mut expected_layer = BenchLayerTelemetry::default();
     for suite in &pack.suites {
         validate_report_invariants(suite, label)?;
         if suite.trials != pack.trials {
@@ -451,6 +548,20 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
         sum_safety = sum_safety.saturating_add(suite.safety_blocks);
         sum_steers = sum_steers.saturating_add(suite.mid_task_steers);
         sum_transport = sum_transport.saturating_add(suite.transport_errors);
+        expected_layer.l2_enabled |= suite.layer_telemetry.l2_enabled;
+        expected_layer.l3_enabled |= suite.layer_telemetry.l3_enabled;
+        expected_layer.l1_reflex_executed = expected_layer
+            .l1_reflex_executed
+            .saturating_add(suite.layer_telemetry.l1_reflex_executed);
+        expected_layer.l2_ril_executed = expected_layer
+            .l2_ril_executed
+            .saturating_add(suite.layer_telemetry.l2_ril_executed);
+        expected_layer.l3_batch_executed = expected_layer
+            .l3_batch_executed
+            .saturating_add(suite.layer_telemetry.l3_batch_executed);
+        expected_layer.escalated_l3_unhandled = expected_layer
+            .escalated_l3_unhandled
+            .saturating_add(suite.layer_telemetry.escalated_l3_unhandled);
     }
     if sum_tasks != pack.total_tasks {
         return Err(BenchDiffError::InvalidReport(format!(
@@ -513,6 +624,96 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
             "{label} pack report overall_pass_all_pct ({}) does not match count/total ({expected_pall_pct})",
             pack.overall_pass_all_pct
         )));
+    }
+    if pack.layer_telemetry != BenchLayerTelemetry::default()
+        && pack.layer_telemetry != expected_layer
+    {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report layer_telemetry does not match sum of suite layer_telemetry"
+        )));
+    }
+    if !pack.category_breakdown.is_empty() {
+        if pack.category_breakdown.len() > MAX_PACK_CATEGORY_BREAKDOWN {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown exceeds maximum limit of {MAX_PACK_CATEGORY_BREAKDOWN} rows"
+            )));
+        }
+        let mut cat_sum_tasks = 0usize;
+        let mut cat_sum_pass_at_1 = 0usize;
+        let mut cat_sum_pass_all = 0usize;
+        let mut cat_sum_vision = 0u64;
+        let mut seen_cats = HashSet::with_capacity(pack.category_breakdown.len());
+        for row in &pack.category_breakdown {
+            if row.label.trim().is_empty()
+                || row.label != row.label.trim()
+                || row
+                    .label
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible_or_bidi(c))
+            {
+                return Err(BenchDiffError::InvalidReport(format!(
+                    "{label} pack category_breakdown row has invalid label"
+                )));
+            }
+            if !seen_cats.insert(row.label.as_str()) {
+                return Err(BenchDiffError::InvalidReport(format!(
+                    "{label} pack category_breakdown contains duplicate category '{}'",
+                    sanitize_markdown_cell(&row.label)
+                )));
+            }
+            if row.total_tasks == 0
+                || row.pass_at_1_count > row.total_tasks
+                || row.pass_all_count > row.pass_at_1_count
+                || row.p50_latency_us > row.p95_latency_us
+                || !row.pass_at_1_pct.is_finite()
+                || !(0.0..=100.0).contains(&row.pass_at_1_pct)
+                || !row.pass_all_pct.is_finite()
+                || !(0.0..=100.0).contains(&row.pass_all_pct)
+            {
+                return Err(BenchDiffError::InvalidReport(format!(
+                    "{label} pack category_breakdown row '{}' has inconsistent metrics",
+                    sanitize_markdown_cell(&row.label)
+                )));
+            }
+            let expected_row_p1 = (row.pass_at_1_count as f64 / row.total_tasks as f64) * 100.0;
+            let expected_row_pall = (row.pass_all_count as f64 / row.total_tasks as f64) * 100.0;
+            if (row.pass_at_1_pct - expected_row_p1).abs() > FLOAT_EPS
+                || (row.pass_all_pct - expected_row_pall).abs() > FLOAT_EPS
+            {
+                return Err(BenchDiffError::InvalidReport(format!(
+                    "{label} pack category_breakdown row '{}' percentage does not match count/total",
+                    sanitize_markdown_cell(&row.label)
+                )));
+            }
+            cat_sum_tasks = cat_sum_tasks.saturating_add(row.total_tasks);
+            cat_sum_pass_at_1 = cat_sum_pass_at_1.saturating_add(row.pass_at_1_count);
+            cat_sum_pass_all = cat_sum_pass_all.saturating_add(row.pass_all_count);
+            cat_sum_vision = cat_sum_vision.saturating_add(row.vision_tokens);
+        }
+        if cat_sum_tasks != pack.total_tasks {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown task sum ({cat_sum_tasks}) does not match total_tasks ({})",
+                pack.total_tasks
+            )));
+        }
+        if cat_sum_pass_at_1 != pack.overall_pass_at_1_count {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown pass_at_1 sum ({cat_sum_pass_at_1}) does not match overall_pass_at_1_count ({})",
+                pack.overall_pass_at_1_count
+            )));
+        }
+        if cat_sum_pass_all != pack.overall_pass_all_count {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown pass_all sum ({cat_sum_pass_all}) does not match overall_pass_all_count ({})",
+                pack.overall_pass_all_count
+            )));
+        }
+        if cat_sum_vision != pack.total_vision_tokens {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown vision_tokens sum ({cat_sum_vision}) does not match total_vision_tokens ({})",
+                pack.total_vision_tokens
+            )));
+        }
     }
     Ok(())
 }
@@ -812,6 +1013,65 @@ pub fn render_pack_markdown(pack: &BenchPackReport) -> String {
         out,
         "| FlashCUA *(ref)* | 15 | 46.7% | 26.7% (Pass^3) | 0.94s/step | - | High (screenshots) | - | - |"
     );
+
+    let _ = writeln!(out, "\n### 3-Layer Routing Telemetry\n");
+    let _ = writeln!(out, "| Metric | Value |");
+    let _ = writeln!(out, "| --- | ---: |");
+    let _ = writeln!(
+        out,
+        "| L1 Reflex Executed | {} |",
+        pack.layer_telemetry.l1_reflex_executed
+    );
+    let _ = writeln!(
+        out,
+        "| L2 RIL Steps Executed (enabled={}) | {} |",
+        pack.layer_telemetry.l2_enabled, pack.layer_telemetry.l2_ril_executed
+    );
+    let _ = writeln!(
+        out,
+        "| L3 Batch Turns Executed (enabled={}) | {} |",
+        pack.layer_telemetry.l3_enabled, pack.layer_telemetry.l3_batch_executed
+    );
+    let _ = writeln!(
+        out,
+        "| L3 Escalated (Unhandled) | {} |",
+        pack.layer_telemetry.escalated_l3_unhandled
+    );
+    let _ = writeln!(out, "| Vision Tokens | {} |", pack.total_vision_tokens);
+    let _ = writeln!(out, "| Safety Blocks | {} |", pack.total_safety_blocks);
+    let _ = writeln!(out, "| Mid-Task Steers | {} |", pack.total_mid_task_steers);
+    let _ = writeln!(
+        out,
+        "| Transport Errors | {} |",
+        pack.total_transport_errors
+    );
+
+    if !pack.category_breakdown.is_empty() {
+        let _ = writeln!(out, "\n### Category Breakdown\n");
+        let _ = writeln!(
+            out,
+            "| Category | Tasks | Pass@1 | Pass^{} | p50 (us) | p95 (us) | Vision Tokens |",
+            pack.trials
+        );
+        let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: | ---: | ---: |");
+        for row in &pack.category_breakdown {
+            let _ = writeln!(
+                out,
+                "| {} | {} | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {} | {} | {} |",
+                sanitize_markdown_cell(&row.label),
+                row.total_tasks,
+                row.pass_at_1_pct,
+                row.pass_at_1_count,
+                row.total_tasks,
+                row.pass_all_pct,
+                row.pass_all_count,
+                row.total_tasks,
+                row.p50_latency_us,
+                row.p95_latency_us,
+                row.vision_tokens,
+            );
+        }
+    }
     out
 }
 
