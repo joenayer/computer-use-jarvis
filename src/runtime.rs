@@ -1252,6 +1252,104 @@ fn try_parse_trend_common_flag(
             common.gates.fail_on_removed_task = Some(true);
             Ok(true)
         }
+        "--min-latest-pass-at-1" => {
+            if common.gates.min_latest_pass_at_1_pct.is_some() {
+                return Err(CliError(
+                    "duplicate --min-latest-pass-at-1 flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--min-latest-pass-at-1")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --min-latest-pass-at-1 value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(format!(
+                    "--min-latest-pass-at-1 must be finite within 0..=100 (got {val})"
+                )));
+            }
+            common.gates.min_latest_pass_at_1_pct = Some(val);
+            Ok(true)
+        }
+        "--min-latest-pass-all" => {
+            if common.gates.min_latest_pass_all_pct.is_some() {
+                return Err(CliError("duplicate --min-latest-pass-all flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--min-latest-pass-all")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --min-latest-pass-all value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(format!(
+                    "--min-latest-pass-all must be finite within 0..=100 (got {val})"
+                )));
+            }
+            common.gates.min_latest_pass_all_pct = Some(val);
+            Ok(true)
+        }
+        "--max-peak-pass-at-1-drop" => {
+            if common.gates.max_peak_pass_at_1_drop_pp.is_some() {
+                return Err(CliError(
+                    "duplicate --max-peak-pass-at-1-drop flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-peak-pass-at-1-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-peak-pass-at-1-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(format!(
+                    "--max-peak-pass-at-1-drop must be finite within 0..=100 (got {val})"
+                )));
+            }
+            common.gates.max_peak_pass_at_1_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-peak-pass-all-drop" => {
+            if common.gates.max_peak_pass_all_drop_pp.is_some() {
+                return Err(CliError(
+                    "duplicate --max-peak-pass-all-drop flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-peak-pass-all-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-peak-pass-all-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(format!(
+                    "--max-peak-pass-all-drop must be finite within 0..=100 (got {val})"
+                )));
+            }
+            common.gates.max_peak_pass_all_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-latest-transport-errors" => {
+            if common.gates.max_latest_transport_errors.is_some() {
+                return Err(CliError(
+                    "duplicate --max-latest-transport-errors flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-latest-transport-errors")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-latest-transport-errors value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_latest_transport_errors = Some(val);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }

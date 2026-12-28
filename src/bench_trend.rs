@@ -83,6 +83,16 @@ pub struct TrendGateThresholds {
     pub fail_on_removed_category: Option<bool>,
     #[serde(default)]
     pub fail_on_removed_task: Option<bool>,
+    #[serde(default)]
+    pub min_latest_pass_at_1_pct: Option<f64>,
+    #[serde(default)]
+    pub min_latest_pass_all_pct: Option<f64>,
+    #[serde(default)]
+    pub max_peak_pass_at_1_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_peak_pass_all_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_latest_transport_errors: Option<u64>,
 }
 
 impl TrendGateThresholds {
@@ -149,6 +159,34 @@ impl TrendGateThresholds {
         {
             return Err(BenchDiffError::InvalidThreshold(format!(
                 "max_suite_p95_ratio must be finite and >= 1.0 (got {ratio})"
+            )));
+        }
+        if let Some(pct) = self.min_latest_pass_at_1_pct
+            && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "min_latest_pass_at_1_pct must be finite within 0.0..=100.0 (got {pct})"
+            )));
+        }
+        if let Some(pct) = self.min_latest_pass_all_pct
+            && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "min_latest_pass_all_pct must be finite within 0.0..=100.0 (got {pct})"
+            )));
+        }
+        if let Some(pp) = self.max_peak_pass_at_1_drop_pp
+            && (!pp.is_finite() || !(0.0..=100.0).contains(&pp))
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "max_peak_pass_at_1_drop_pp must be finite within 0.0..=100.0 (got {pp})"
+            )));
+        }
+        if let Some(pp) = self.max_peak_pass_all_drop_pp
+            && (!pp.is_finite() || !(0.0..=100.0).contains(&pp))
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "max_peak_pass_all_drop_pp must be finite within 0.0..=100.0 (got {pp})"
             )));
         }
         Ok(())
@@ -226,6 +264,21 @@ pub fn resolve_effective_trend_gates(
         fail_on_removed_task: cli_overrides
             .fail_on_removed_task
             .or(base.fail_on_removed_task),
+        min_latest_pass_at_1_pct: cli_overrides
+            .min_latest_pass_at_1_pct
+            .or(base.min_latest_pass_at_1_pct),
+        min_latest_pass_all_pct: cli_overrides
+            .min_latest_pass_all_pct
+            .or(base.min_latest_pass_all_pct),
+        max_peak_pass_at_1_drop_pp: cli_overrides
+            .max_peak_pass_at_1_drop_pp
+            .or(base.max_peak_pass_at_1_drop_pp),
+        max_peak_pass_all_drop_pp: cli_overrides
+            .max_peak_pass_all_drop_pp
+            .or(base.max_peak_pass_all_drop_pp),
+        max_latest_transport_errors: cli_overrides
+            .max_latest_transport_errors
+            .or(base.max_latest_transport_errors),
     };
     effective.validate()?;
     Ok(effective)
@@ -565,6 +618,68 @@ pub fn evaluate_bench_trend_gates(
             report.removed_tasks.len()
         ));
     }
+    if let Some(last) = report.points.last() {
+        if let Some(min_p1) = gates.min_latest_pass_at_1_pct
+            && last.pass_at_1_pct + TREND_FLOAT_EPS < min_p1
+        {
+            violations.push(format!(
+                "latest Pass@1 {:.1}% fell below minimum floor {:.1}%",
+                last.pass_at_1_pct, min_p1
+            ));
+        }
+        if let Some(min_all) = gates.min_latest_pass_all_pct
+            && last.pass_all_pct + TREND_FLOAT_EPS < min_all
+        {
+            violations.push(format!(
+                "latest Pass^{} {:.1}% fell below minimum floor {:.1}%",
+                report.trials, last.pass_all_pct, min_all
+            ));
+        }
+        if let Some(max_err) = gates.max_latest_transport_errors
+            && last.total_transport_errors > max_err
+        {
+            violations.push(format!(
+                "latest transport errors {} exceeded max {}",
+                last.total_transport_errors, max_err
+            ));
+        }
+    }
+    if let Some(max_peak_p1) = gates.max_peak_pass_at_1_drop_pp {
+        let peak_drop = if let Some(last) = report.points.last() {
+            let peak = report
+                .points
+                .iter()
+                .map(|p| p.pass_at_1_pct)
+                .fold(last.pass_at_1_pct, f64::max);
+            (peak - last.pass_at_1_pct).max(0.0)
+        } else {
+            report.peak_pass_at_1_drop_pp.max(0.0)
+        };
+        if peak_drop > max_peak_p1 + TREND_FLOAT_EPS {
+            violations.push(format!(
+                "peak Pass@1 drawdown {:.1}pp exceeded max {:.1}pp",
+                peak_drop, max_peak_p1
+            ));
+        }
+    }
+    if let Some(max_peak_all) = gates.max_peak_pass_all_drop_pp {
+        let peak_drop = if let Some(last) = report.points.last() {
+            let peak = report
+                .points
+                .iter()
+                .map(|p| p.pass_all_pct)
+                .fold(last.pass_all_pct, f64::max);
+            (peak - last.pass_all_pct).max(0.0)
+        } else {
+            report.peak_pass_all_drop_pp.max(0.0)
+        };
+        if peak_drop > max_peak_all + TREND_FLOAT_EPS {
+            violations.push(format!(
+                "peak Pass^{} drawdown {:.1}pp exceeded max {:.1}pp",
+                report.trials, peak_drop, max_peak_all
+            ));
+        }
+    }
     Ok(violations)
 }
 
@@ -701,6 +816,10 @@ pub struct BenchTrendReport {
     pub max_pass_at_1_pct: f64,
     pub min_p95_latency_us: u64,
     pub max_p95_latency_us: u64,
+    #[serde(default)]
+    pub peak_pass_at_1_drop_pp: f64,
+    #[serde(default)]
+    pub peak_pass_all_drop_pp: f64,
     pub flaky_tasks: Vec<FlakyTaskSummary>,
     #[serde(default)]
     pub category_trends: Vec<TrendCategorySummary>,
@@ -712,6 +831,12 @@ pub struct BenchTrendReport {
     pub removed_categories: Vec<String>,
     #[serde(default)]
     pub removed_tasks: Vec<String>,
+    #[serde(default)]
+    pub added_suites: Vec<String>,
+    #[serde(default)]
+    pub added_categories: Vec<String>,
+    #[serde(default)]
+    pub added_tasks: Vec<String>,
 }
 
 struct CategoryTrendAcc {
@@ -1100,6 +1225,7 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
     let last = &points[points.len() - 1];
     let mut min_pass_at_1_pct = first.pass_at_1_pct;
     let mut max_pass_at_1_pct = first.pass_at_1_pct;
+    let mut max_pass_all_pct = first.pass_all_pct;
     let mut min_p95_latency_us = first.p95_latency_us;
     let mut max_p95_latency_us = first.p95_latency_us;
     for p in &points[1..] {
@@ -1109,6 +1235,9 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         if p.pass_at_1_pct > max_pass_at_1_pct {
             max_pass_at_1_pct = p.pass_at_1_pct;
         }
+        if p.pass_all_pct > max_pass_all_pct {
+            max_pass_all_pct = p.pass_all_pct;
+        }
         if p.p95_latency_us < min_p95_latency_us {
             min_p95_latency_us = p.p95_latency_us;
         }
@@ -1116,6 +1245,8 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
             max_p95_latency_us = p.p95_latency_us;
         }
     }
+    let peak_pass_at_1_drop_pp = (max_pass_at_1_pct - last.pass_at_1_pct).max(0.0);
+    let peak_pass_all_drop_pp = (max_pass_all_pct - last.pass_all_pct).max(0.0);
 
     let mut flaky_tasks: Vec<FlakyTaskSummary> = task_history
         .into_iter()
@@ -1229,6 +1360,19 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         })
         .collect();
     removed_tasks.sort();
+    let added_suites: Vec<String> = latest_suites.difference(&first_suites).cloned().collect();
+    let added_categories: Vec<String> = latest_categories
+        .difference(&first_categories)
+        .cloned()
+        .collect();
+    let mut added_tasks: Vec<String> = latest_tasks
+        .difference(&first_tasks)
+        .map(|(suite_name, id)| match suite_name {
+            Some(suite) => format!("{suite}::{id}"),
+            None => id.clone(),
+        })
+        .collect();
+    added_tasks.sort();
 
     Ok(BenchTrendReport {
         artifact_kind,
@@ -1245,12 +1389,17 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         max_pass_at_1_pct,
         min_p95_latency_us,
         max_p95_latency_us,
+        peak_pass_at_1_drop_pp,
+        peak_pass_all_drop_pp,
         flaky_tasks,
         category_trends,
         suite_trends,
         removed_suites,
         removed_categories,
         removed_tasks,
+        added_suites,
+        added_categories,
+        added_tasks,
     })
 }
 
@@ -1306,11 +1455,14 @@ pub fn render_bench_trend_markdown(report: &BenchTrendReport) -> String {
     );
     let _ = writeln!(
         md,
-        "- **Range:** Pass@1 `{:.1}%..={:.1}%`, p95 `{}us..={}us`",
+        "- **Range:** Pass@1 `{:.1}%..={:.1}%`, p95 `{}us..={}us`, Peak Pass@1 Drawdown `{:.1}pp`, Peak Pass^{} Drawdown `{:.1}pp`",
         report.min_pass_at_1_pct,
         report.max_pass_at_1_pct,
         report.min_p95_latency_us,
-        report.max_p95_latency_us
+        report.max_p95_latency_us,
+        report.peak_pass_at_1_drop_pp,
+        report.trials,
+        report.peak_pass_all_drop_pp
     );
     if !report.suite_trends.is_empty() {
         let _ = writeln!(md);
@@ -1435,6 +1587,53 @@ pub fn render_bench_trend_markdown(report: &BenchTrendReport) -> String {
                 md,
                 "- **Removed Tasks ({}):** {}",
                 report.removed_tasks.len(),
+                names.join(", ")
+            );
+        }
+    }
+    if !report.added_suites.is_empty()
+        || !report.added_categories.is_empty()
+        || !report.added_tasks.is_empty()
+    {
+        let _ = writeln!(md);
+        let _ = writeln!(md, "### Coverage Additions");
+        let _ = writeln!(md);
+        if !report.added_suites.is_empty() {
+            let names: Vec<String> = report
+                .added_suites
+                .iter()
+                .map(|s| format!("`{}`", sanitize_markdown_cell(s)))
+                .collect();
+            let _ = writeln!(
+                md,
+                "- **Added Suites ({}):** {}",
+                report.added_suites.len(),
+                names.join(", ")
+            );
+        }
+        if !report.added_categories.is_empty() {
+            let names: Vec<String> = report
+                .added_categories
+                .iter()
+                .map(|s| format!("`{}`", sanitize_markdown_cell(s)))
+                .collect();
+            let _ = writeln!(
+                md,
+                "- **Added Categories ({}):** {}",
+                report.added_categories.len(),
+                names.join(", ")
+            );
+        }
+        if !report.added_tasks.is_empty() {
+            let names: Vec<String> = report
+                .added_tasks
+                .iter()
+                .map(|s| format!("`{}`", sanitize_markdown_cell(s)))
+                .collect();
+            let _ = writeln!(
+                md,
+                "- **Added Tasks ({}):** {}",
+                report.added_tasks.len(),
                 names.join(", ")
             );
         }
