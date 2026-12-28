@@ -3,6 +3,8 @@ use computer_use_jarvis::bench::{
 };
 use jarvis_audio_stt::capture::detect_default_input_backend;
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
+use jarvis_context_router_mcp::mcp_client::DEFAULT_CONNECT_TIMEOUT;
+use jarvis_context_router_mcp::url_resolver::resolve_and_pin_endpoint_with_timeout;
 use jarvis_context_router_mcp::{McpEndpointConfig, RouteDecision, route_input};
 use jarvis_hotkey_abort::global_hotkey::detect_hotkey_backend;
 use jarvis_hud_overlay::surface::detect_overlay_platform;
@@ -29,8 +31,62 @@ fn main() -> ExitCode {
         println!("computer-use-jarvis v{}", env!("CARGO_PKG_VERSION"));
         println!("Usage: computer-use-jarvis --demo <utterance or RIL command>");
         println!("       computer-use-jarvis --doctor");
+        println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         return ExitCode::SUCCESS;
+    }
+
+    if args[0] == "--live-check" {
+        let cfg = McpEndpointConfig::from_env();
+        let Some(mcp_url) = cfg.mcp_url.as_deref() else {
+            eprintln!("live-check failed: JARVIS_MCP_URL is unset");
+            return ExitCode::FAILURE;
+        };
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("failed to initialize async runtime: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let check_res: Result<(), String> = rt.block_on(async {
+            let pinned_mcp =
+                resolve_and_pin_endpoint_with_timeout(mcp_url, DEFAULT_CONNECT_TIMEOUT)
+                    .await
+                    .map_err(|e| format!("JARVIS_MCP_URL validation failed: {e}"))?;
+            println!(
+                "mcp_endpoint=ok ({} -> {} pinned addr(s))",
+                sanitize_doctor_url(mcp_url),
+                pinned_mcp.pinned_addrs.len()
+            );
+            if let Some(l2_url) = cfg.l2_endpoint.as_deref() {
+                let pinned_l2 =
+                    resolve_and_pin_endpoint_with_timeout(l2_url, DEFAULT_CONNECT_TIMEOUT)
+                        .await
+                        .map_err(|e| format!("JARVIS_L2_ENDPOINT validation failed: {e}"))?;
+                println!(
+                    "l2_endpoint=ok ({} -> {} pinned addr(s), model={})",
+                    sanitize_doctor_url(l2_url),
+                    pinned_l2.pinned_addrs.len(),
+                    cfg.l2_model
+                );
+            } else {
+                println!("l2_endpoint=optional-unset");
+            }
+            Ok(())
+        });
+        return match check_res {
+            Ok(()) => {
+                println!("audio_backend={}", detect_default_input_backend().as_str());
+                println!("hotkey_backend={}", detect_hotkey_backend().as_str());
+                println!("hud_platform={}", detect_overlay_platform().as_str());
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("live-check failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
     }
 
     if args[0] == "--bench" {
@@ -96,8 +152,19 @@ fn main() -> ExitCode {
             "l2_endpoint={}",
             cfg.l2_endpoint
                 .as_deref()
+                .map(sanitize_doctor_url)
+                .as_deref()
                 .unwrap_or("<unset: JARVIS_L2_ENDPOINT>")
         );
+        println!(
+            "l2_api_key={}",
+            if cfg.l2_api_key.is_some() {
+                "<set>"
+            } else {
+                "<unset: JARVIS_L2_API_KEY>"
+            }
+        );
+        println!("l2_model={}", cfg.l2_model);
         println!(
             "models_dir={}",
             models

@@ -227,8 +227,79 @@ fn f32_to_i16(sample: f32) -> i16 {
     (scaled as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
+/// 2nd-order Butterworth low-pass anti-aliasing biquad applied prior to linear
+/// decimation whenever `input_sample_rate_hz > TARGET_SAMPLE_RATE_HZ`.
+#[derive(Debug, Clone, Copy)]
+struct LowPassBiquad {
+    b0: f32,
+    b1: f32,
+    b2: f32,
+    a1: f32,
+    a2: f32,
+    z1: f32,
+    z2: f32,
+    initialized: bool,
+}
+
+impl LowPassBiquad {
+    fn for_decimation(input_sample_rate_hz: u32) -> Option<Self> {
+        if input_sample_rate_hz <= TARGET_SAMPLE_RATE_HZ {
+            return None;
+        }
+        // Cutoff at 0.40 * TARGET_SAMPLE_RATE_HZ (6.4 kHz, below 8 kHz Nyquist of 16 kHz)
+        // preserves the 300 Hz - 3.4 kHz voice band while strongly attenuating >8 kHz aliases.
+        let fs = input_sample_rate_hz as f64;
+        let fc = 0.40 * f64::from(TARGET_SAMPLE_RATE_HZ);
+        let w0 = 2.0 * std::f64::consts::PI * fc / fs;
+        let cos_w0 = w0.cos();
+        let sin_w0 = w0.sin();
+        let alpha = sin_w0 / std::f64::consts::SQRT_2;
+
+        let b0 = (1.0 - cos_w0) * 0.5;
+        let b1 = 1.0 - cos_w0;
+        let b2 = b0;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+
+        Some(Self {
+            b0: (b0 / a0) as f32,
+            b1: (b1 / a0) as f32,
+            b2: (b2 / a0) as f32,
+            a1: (a1 / a0) as f32,
+            a2: (a2 / a0) as f32,
+            z1: 0.0,
+            z2: 0.0,
+            initialized: false,
+        })
+    }
+
+    fn process(&mut self, x: f32) -> f32 {
+        if !self.initialized {
+            // Initialize Direct Form II Transposed state at steady-state DC for `x`
+            // so stream start / constant levels do not introduce a click transient.
+            self.z2 = (self.b2 - self.a2) * x;
+            self.z1 = (1.0 - self.b0) * x;
+            self.initialized = true;
+        }
+        let y = self.b0 * x + self.z1;
+        let new_z1 = self.b1 * x - self.a1 * y + self.z2;
+        let new_z2 = self.b2 * x - self.a2 * y;
+        self.z1 = new_z1;
+        self.z2 = new_z2;
+        y
+    }
+
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+        self.initialized = false;
+    }
+}
+
 /// Pure-Rust stereo/multi-channel downmixer and linear 16 kHz resampler with
-/// continuous cross-chunk interpolation and strict bounded buffering.
+/// 2nd-order Butterworth anti-aliasing pre-filtering, continuous cross-chunk
+/// interpolation, and strict bounded buffering.
 #[derive(Debug, Clone)]
 pub struct ResamplingPcmCapture {
     config: AudioCaptureConfig,
@@ -236,17 +307,20 @@ pub struct ResamplingPcmCapture {
     total_emitted_samples: usize,
     fractional_pos: f64,
     last_mono_sample: Option<f32>,
+    anti_alias_lpf: Option<LowPassBiquad>,
 }
 
 impl ResamplingPcmCapture {
     #[must_use]
     pub fn new(config: AudioCaptureConfig) -> Self {
+        let anti_alias_lpf = LowPassBiquad::for_decimation(config.input_sample_rate_hz);
         Self {
             config,
             pending_out: Vec::with_capacity(config.output_frame_samples() * 2),
             total_emitted_samples: 0,
             fractional_pos: 0.0,
             last_mono_sample: None,
+            anti_alias_lpf,
         }
     }
 
@@ -260,12 +334,20 @@ impl ResamplingPcmCapture {
         self.total_emitted_samples
     }
 
+    #[must_use]
+    pub fn pending_samples(&self) -> usize {
+        self.pending_out.len()
+    }
+
     /// Reset buffered audio and session sample counters for a new utterance.
     pub fn reset(&mut self) {
         self.pending_out.clear();
         self.total_emitted_samples = 0;
         self.fractional_pos = 0.0;
         self.last_mono_sample = None;
+        if let Some(ref mut lpf) = self.anti_alias_lpf {
+            lpf.reset();
+        }
     }
 
     fn projected_output_samples(&self, mono_len: usize) -> usize {
@@ -349,13 +431,24 @@ impl ResamplingPcmCapture {
     }
 
     fn resample_mono(&mut self, mono: &[f32]) -> Result<Vec<PcmFrame>, AudioCaptureError> {
+        // Run anti-aliasing low-pass filter on a local copy of filter state so
+        // BufferOverflow leaves `self.anti_alias_lpf` completely untouched.
+        let mut staged_lpf = self.anti_alias_lpf;
+        let filtered_storage: Vec<f32>;
+        let filtered: &[f32] = if let Some(ref mut lpf) = staged_lpf {
+            filtered_storage = mono.iter().map(|&s| lpf.process(s)).collect();
+            &filtered_storage
+        } else {
+            mono
+        };
+
         let step = f64::from(self.config.input_sample_rate_hz) / f64::from(TARGET_SAMPLE_RATE_HZ);
         let frame_len = self.config.output_frame_samples();
         let prev = self.last_mono_sample;
         let last_idx = if prev.is_some() {
-            mono.len()
+            filtered.len()
         } else {
-            mono.len() - 1
+            filtered.len() - 1
         };
         let last_idx_f64 = last_idx as f64;
 
@@ -365,10 +458,10 @@ impl ResamplingPcmCapture {
                     if virtual_idx == 0 {
                         p
                     } else {
-                        mono[virtual_idx - 1]
+                        filtered[virtual_idx - 1]
                     }
                 }
-                None => mono[virtual_idx],
+                None => filtered[virtual_idx],
             }
         };
 
@@ -398,7 +491,8 @@ impl ResamplingPcmCapture {
 
         self.pending_out.extend_from_slice(&staged);
         self.fractional_pos = pos - last_idx_f64;
-        self.last_mono_sample = mono.last().copied();
+        self.last_mono_sample = filtered.last().copied();
+        self.anti_alias_lpf = staged_lpf;
 
         let mut frames = Vec::new();
         while self.pending_out.len() >= frame_len {

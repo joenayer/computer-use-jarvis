@@ -8,6 +8,7 @@
 pub mod captcha;
 pub mod config;
 pub mod grounding;
+pub mod l2_live;
 pub mod l2_stream;
 pub mod mcp_client;
 pub mod privacy;
@@ -18,7 +19,7 @@ pub mod streaming;
 pub mod url_resolver;
 pub mod verifier;
 
-pub use config::{DEFAULT_L3_MODEL, McpEndpointConfig};
+pub use config::{DEFAULT_L2_MODEL, DEFAULT_L3_MODEL, McpEndpointConfig};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 

@@ -18,7 +18,7 @@ use jarvis_context_router_mcp::streaming::{
     DEFAULT_MIN_STABILITY_MS, StreamingDecision, StreamingPolicy, TranscriptChunk,
 };
 use jarvis_context_router_mcp::verifier::{FocusExpectation, PostActionVerdict, UiFrameSnapshot};
-use jarvis_hotkey_abort::{AbortLatch, AbortSignal, HotkeyEvent};
+use jarvis_hotkey_abort::{AbortSignal, HotkeyEvent, SharedAbortLatch};
 use jarvis_hud_overlay::dodge::{DodgeOutcome, HudAnchor, HudDodgePlanner, HudLayout, ScreenRect};
 use jarvis_hud_overlay::{HudSink, HudState, LatencyTelemetry, StopReceipt};
 use serde::{Deserialize, Serialize};
@@ -168,7 +168,7 @@ struct DispatchRequest<'a> {
 pub struct JarvisOrchestrator<T: McpTransport, S: HudSink> {
     client: GuardedMcpClient<T>,
     policy: StreamingPolicy,
-    abort_latch: AbortLatch,
+    abort_latch: SharedAbortLatch,
     captcha: CaptchaHandoff,
     hud_planner: HudDodgePlanner,
     hud_sink: S,
@@ -183,6 +183,16 @@ pub struct JarvisOrchestrator<T: McpTransport, S: HudSink> {
 impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
     #[must_use]
     pub fn new(transport: T, hud_sink: S, config: OrchestratorConfig) -> Self {
+        Self::with_shared_abort_latch(transport, hud_sink, config, SharedAbortLatch::default())
+    }
+
+    #[must_use]
+    pub fn with_shared_abort_latch(
+        transport: T,
+        hud_sink: S,
+        config: OrchestratorConfig,
+        abort_latch: SharedAbortLatch,
+    ) -> Self {
         let policy = StreamingPolicy {
             min_stability_ms: config.min_stability_ms,
         };
@@ -190,7 +200,7 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
         Self {
             client: GuardedMcpClient::new(transport),
             policy,
-            abort_latch: AbortLatch::default(),
+            abort_latch,
             captcha: CaptchaHandoff::new(),
             hud_planner,
             hud_sink,
@@ -201,6 +211,11 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             queued_log: VecDeque::new(),
             uncertain_log: VecDeque::new(),
         }
+    }
+
+    #[must_use]
+    pub fn shared_abort_latch(&self) -> SharedAbortLatch {
+        self.abort_latch.clone()
     }
 
     #[must_use]
@@ -259,12 +274,11 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             .confirm_voice_phrase(challenge_id, spoken_phrase)
     }
 
-    /// Process a push-to-talk or Esc hotkey event.
-    /// Returns `Some(StopReceipt)` immediately when double-Esc triggers an abort.
-    /// Clears per-session receipt logs when a fresh `PushToTalkDown` session begins.
-    pub fn handle_hotkey(&mut self, event: HotkeyEvent, now: Instant) -> Option<StopReceipt> {
-        match self.abort_latch.handle_event(event, now) {
-            Some(HotkeyEvent::AbortTriggered) => {
+    /// Apply an already-resolved hotkey transition (used when a [`SharedAbortLatch`]
+    /// is driven directly by `GlobalHotkeyRouter` so `EscPressed` is not double-counted).
+    pub fn on_hotkey_transition(&mut self, event: HotkeyEvent) -> Option<StopReceipt> {
+        match event {
+            HotkeyEvent::AbortTriggered => {
                 let receipt = self.build_stop_receipt("double-Esc abort");
                 self.hud_sink.render(
                     &HudState::Stopped {
@@ -274,7 +288,7 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                 );
                 Some(receipt)
             }
-            Some(HotkeyEvent::PushToTalkDown) => {
+            HotkeyEvent::PushToTalkDown => {
                 self.done_log.clear();
                 self.queued_log.clear();
                 self.uncertain_log.clear();
@@ -282,6 +296,16 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                 None
             }
             _ => None,
+        }
+    }
+
+    /// Process a push-to-talk or Esc hotkey event.
+    /// Returns `Some(StopReceipt)` immediately when double-Esc triggers an abort.
+    /// Clears per-session receipt logs when a fresh `PushToTalkDown` session begins.
+    pub fn handle_hotkey(&mut self, event: HotkeyEvent, now: Instant) -> Option<StopReceipt> {
+        match self.abort_latch.handle_event(event, now) {
+            Some(transition) => self.on_hotkey_transition(transition),
+            None => None,
         }
     }
 

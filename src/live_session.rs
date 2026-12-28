@@ -122,6 +122,11 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
         &self.orchestrator
     }
 
+    #[must_use]
+    pub fn abort_signal(&self) -> jarvis_hotkey_abort::AbortSignal {
+        self.orchestrator.abort_signal()
+    }
+
     /// Discard any trailing queued hotkey events after an abort fires so a
     /// buffered `PushToTalkDown` cannot silently reset the abort latch.
     fn discard_remaining_hotkeys(&mut self, max_drain: usize) {
@@ -133,17 +138,27 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
     }
 
     /// Poll pending OS hotkey events, mirroring transitions into the orchestrator.
+    /// When `hotkey_router` and `orchestrator` share a [`jarvis_hotkey_abort::SharedAbortLatch`],
+    /// transitions are applied directly without double-counting `EscPressed`.
     /// Returns `(saw_ptt_down, saw_ptt_up, aborted_now)`.
     fn drain_hotkeys(&mut self, max_events: usize) -> (bool, bool, bool) {
         let mut saw_ptt_down = false;
         let mut saw_ptt_up = false;
+        let shared = self
+            .hotkey_router
+            .shared_latch()
+            .same_instance(&self.orchestrator.shared_abort_latch());
         for drained in 0..max_events {
             let Some(raw_ev) = self.hotkey_driver.poll_event() else {
                 break;
             };
             let ev_time = raw_ev.at;
             if let Some(hk) = self.hotkey_router.process_raw(raw_ev) {
-                self.orchestrator.handle_hotkey(hk, ev_time);
+                if shared {
+                    self.orchestrator.on_hotkey_transition(hk);
+                } else {
+                    self.orchestrator.handle_hotkey(hk, ev_time);
+                }
                 match hk {
                     HotkeyEvent::PushToTalkDown => saw_ptt_down = true,
                     HotkeyEvent::PushToTalkUp => saw_ptt_up = true,

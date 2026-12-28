@@ -206,6 +206,7 @@ fn config_debug_and_serialize_never_leak_mcp_auth_token() {
         mcp_auth_token: Some("super-secret-bearer-value".to_string()),
         l2_endpoint: None,
         l3_model: "gpt-6.3-astra-low".to_string(),
+        ..McpEndpointConfig::default()
     };
     let rendered = format!("{cfg:?}");
     assert!(
@@ -342,6 +343,7 @@ async fn live_rmcp_streamable_client_connects_lists_and_guards_calls() {
         mcp_auth_token: Some("local-test-token".to_string()),
         l2_endpoint: None,
         l3_model: "gpt-6.3-astra-low".to_string(),
+        ..McpEndpointConfig::default()
     };
     let mut guarded = GuardedMcpClient::connect_from_config(&cfg)
         .await
