@@ -45,6 +45,10 @@ pub enum HudState {
         target_window: String,
         masked_regions: usize,
     },
+    Dodged {
+        anchor: dodge::HudAnchor,
+    },
+    TemporarilyHidden,
     Blocked {
         reason: String,
     },
@@ -117,6 +121,8 @@ impl ConsoleHudSink {
             } => format!(
                 "[jarvis] PREVIEW ({target_window}) | masked={masked_regions} | awaiting approval"
             ),
+            HudState::Dodged { anchor } => format!("[jarvis] DODGED -> {anchor:?}"),
+            HudState::TemporarilyHidden => "[jarvis] HUD temporarily hidden for click".to_string(),
             HudState::Blocked { reason } => format!("[jarvis] BLOCKED: {reason}"),
         };
         match telemetry {

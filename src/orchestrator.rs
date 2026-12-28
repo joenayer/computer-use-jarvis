@@ -11,7 +11,9 @@ use jarvis_context_router_mcp::mcp_client::{
     DispatchError, GuardedMcpClient, McpToolOutput, McpTransport, VerifiedDispatchContext,
 };
 use jarvis_context_router_mcp::privacy::{FirstFramePreview, redact_sensitive_snapshot};
-use jarvis_context_router_mcp::safety::{ConfirmationChallenge, TargetUiContext};
+use jarvis_context_router_mcp::safety::{
+    ConfirmationChallenge, SafetyVerdict, TargetUiContext, evaluate_tool_call,
+};
 use jarvis_context_router_mcp::streaming::{
     DEFAULT_MIN_STABILITY_MS, StreamingDecision, StreamingPolicy, TranscriptChunk,
 };
@@ -150,6 +152,15 @@ fn push_bounded(log: &mut VecDeque<String>, entry: String) {
         log.pop_front();
     }
     log.push_back(entry);
+}
+
+struct DispatchRequest<'a> {
+    layer: &'a str,
+    tool_call: &'a McpToolCall,
+    ui_ctx: Option<&'a TargetUiContext>,
+    input: &'a TurnInput<'a>,
+    turn_start: Instant,
+    strict_confirmation: bool,
 }
 
 /// Live voice-to-MCP orchestrator coordinating all 4 `computer-use-jarvis` crates.
@@ -316,6 +327,21 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
     where
         F: FnMut() -> UiFrameSnapshot,
     {
+        self.step_turn_with_post_capture(input, || (post_snapshot_fn(), None))
+            .await
+    }
+
+    /// Execute one end-to-end turn with a post-action callback that returns both
+    /// the refreshed [`UiFrameSnapshot`] and optional refreshed DOM snapshot text
+    /// so post-action CAPTCHA injections are detected immediately before any retry.
+    pub async fn step_turn_with_post_capture<F>(
+        &mut self,
+        input: &TurnInput<'_>,
+        mut post_capture_fn: F,
+    ) -> OrchestratorOutcome
+    where
+        F: FnMut() -> (UiFrameSnapshot, Option<String>),
+    {
         let turn_start = Instant::now();
 
         // 1. Honor active double-Esc abort signal before any routing or dispatch.
@@ -437,26 +463,45 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             }
             StreamingDecision::DispatchEarly { tool_call, ui_ctx } => {
                 self.dispatch_and_verify(
-                    "L1-early",
-                    &tool_call,
-                    ui_ctx.as_ref(),
-                    input,
-                    turn_start,
-                    &mut post_snapshot_fn,
+                    DispatchRequest {
+                        layer: "L1-early",
+                        tool_call: &tool_call,
+                        ui_ctx: ui_ctx.as_ref(),
+                        input,
+                        turn_start,
+                        strict_confirmation: false,
+                    },
+                    &mut post_capture_fn,
                 )
                 .await
             }
-            StreamingDecision::DispatchFinal { tool_call, ui_ctx }
-            | StreamingDecision::RequireConfirmation {
+            StreamingDecision::DispatchFinal { tool_call, ui_ctx } => {
+                self.dispatch_and_verify(
+                    DispatchRequest {
+                        layer: "L1",
+                        tool_call: &tool_call,
+                        ui_ctx: ui_ctx.as_ref(),
+                        input,
+                        turn_start,
+                        strict_confirmation: false,
+                    },
+                    &mut post_capture_fn,
+                )
+                .await
+            }
+            StreamingDecision::RequireConfirmation {
                 tool_call, ui_ctx, ..
             } => {
                 self.dispatch_and_verify(
-                    "L1",
-                    &tool_call,
-                    ui_ctx.as_ref(),
-                    input,
-                    turn_start,
-                    &mut post_snapshot_fn,
+                    DispatchRequest {
+                        layer: "L1",
+                        tool_call: &tool_call,
+                        ui_ctx: ui_ctx.as_ref(),
+                        input,
+                        turn_start,
+                        strict_confirmation: true,
+                    },
+                    &mut post_capture_fn,
                 )
                 .await
             }
@@ -465,23 +510,22 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
 
     async fn dispatch_and_verify<F>(
         &mut self,
-        layer: &str,
-        tool_call: &McpToolCall,
-        ui_ctx: Option<&TargetUiContext>,
-        input: &TurnInput<'_>,
-        turn_start: Instant,
-        post_snapshot_fn: &mut F,
+        req: DispatchRequest<'_>,
+        post_capture_fn: &mut F,
     ) -> OrchestratorOutcome
     where
-        F: FnMut() -> UiFrameSnapshot,
+        F: FnMut() -> (UiFrameSnapshot, Option<String>),
     {
-        // Auto-dodge the HUD pill BEFORE dispatching any click so the pill never intercepts it.
-        let hud_dodge = input.target_rect.map(|rect| {
-            self.hud_planner
-                .dodge_for_target(rect, self.config.hud_dodge_padding_px)
-        });
+        let DispatchRequest {
+            layer,
+            tool_call,
+            ui_ctx,
+            input,
+            turn_start,
+            strict_confirmation,
+        } = req;
 
-        // Re-check abort signal right before MCP dispatch.
+        // Re-check abort signal BEFORE touching HUD dodge or dispatching.
         if self.abort_latch.signal().is_aborted() {
             self.record_redacted_queued(&input.chunk.text);
             let receipt = self.build_stop_receipt("aborted before dispatch");
@@ -494,6 +538,57 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             return OrchestratorOutcome::Aborted { receipt };
         }
 
+        // Defense-in-depth confirmation guard: sanitize blank tokens to `None` and verify
+        // that a `RequireConfirmation` decision from `StreamingPolicy` can NEVER silently
+        // execute without a valid consumed approval token — even if a caller passes a dummy
+        // token and downstream `evaluate_tool_call` ever drifted to `Allow`.
+        let effective_token = input
+            .approval_token
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty());
+        if strict_confirmation {
+            match evaluate_tool_call(tool_call, ui_ctx) {
+                SafetyVerdict::RequireConfirmation { .. } => {}
+                SafetyVerdict::Block { reason } => {
+                    self.hud_sink.render(
+                        &HudState::Blocked {
+                            reason: reason.clone(),
+                        },
+                        None,
+                    );
+                    return OrchestratorOutcome::Blocked { reason };
+                }
+                SafetyVerdict::Allow => {
+                    let reason =
+                        "confirmation required: downstream safety policy mismatch".to_string();
+                    self.hud_sink.render(
+                        &HudState::Blocked {
+                            reason: reason.clone(),
+                        },
+                        None,
+                    );
+                    return OrchestratorOutcome::Blocked { reason };
+                }
+            }
+        }
+
+        // Auto-dodge the HUD pill BEFORE dispatching any click so the pill never intercepts it.
+        let hud_dodge = input.target_rect.map(|rect| {
+            self.hud_planner
+                .dodge_for_target(rect, self.config.hud_dodge_padding_px)
+        });
+        let mut hud_temporarily_hidden = false;
+        match hud_dodge {
+            Some(DodgeOutcome::Moved { to, .. }) => {
+                self.hud_sink.render(&HudState::Dodged { anchor: to }, None);
+            }
+            Some(DodgeOutcome::TemporarilyHidden { .. }) => {
+                hud_temporarily_hidden = true;
+                self.hud_sink.render(&HudState::TemporarilyHidden, None);
+            }
+            Some(DodgeOutcome::Clear { .. }) | None => {}
+        }
+
         let idempotent = is_idempotent_tool_call(tool_call);
         let initial_ctx = VerifiedDispatchContext {
             ui_ctx,
@@ -501,13 +596,17 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             current_snapshot: input.before_frame,
             now_ms: input.now_ms,
             idempotent,
-            approval_token: input.approval_token,
+            approval_token: effective_token,
         };
 
         let mut retries_used: u8 = 0;
         let mut last_output = match self.client.dispatch_verified(tool_call, &initial_ctx).await {
             Ok(out) => out,
             Err(DispatchError::ConfirmationRequired(challenge)) => {
+                // Restore HUD visibility so a temporarily hidden pill never stays stuck hidden.
+                if hud_temporarily_hidden {
+                    self.hud_sink.render(&HudState::Idle, None);
+                }
                 return OrchestratorOutcome::ConfirmationRequired { challenge };
             }
             Err(DispatchError::Blocked(reason)) => {
@@ -543,8 +642,8 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
         };
 
         // Post-action verification + bounded retry ONLY for idempotent no-change actions,
-        // advancing `current_snapshot` to the freshly captured `after` snapshot on retry.
-        let mut latest_snapshot = post_snapshot_fn();
+        // advancing `current_snapshot` and refreshed DOM text on retry.
+        let (mut latest_snapshot, mut latest_dom) = post_capture_fn();
         let mut post_verdict = self.client.verifier().verify_post_action(
             input.before_frame,
             &latest_snapshot,
@@ -555,9 +654,13 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             && retries_used < self.config.max_idempotent_retries
             && !self.abort_latch.signal().is_aborted()
         {
+            let retry_dom = latest_dom
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(input.raw_snapshot);
             if let Some(challenge) = self
                 .captcha
-                .inspect(latest_snapshot.url.as_deref(), input.raw_snapshot)
+                .inspect(latest_snapshot.url.as_deref(), retry_dom)
             {
                 self.hud_sink.render(
                     &HudState::CaptchaHandoff {
@@ -583,13 +686,14 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             match self.client.dispatch_verified(tool_call, &retry_ctx).await {
                 Ok(out) => {
                     last_output = out;
-                    let after = post_snapshot_fn();
+                    let (after, after_dom) = post_capture_fn();
                     post_verdict = self.client.verifier().verify_post_action(
                         &latest_snapshot,
                         &after,
                         idempotent,
                     );
                     latest_snapshot = after;
+                    latest_dom = after_dom;
                 }
                 Err(_) => {
                     post_verdict = PostActionVerdict::UncertainNoRetry;
