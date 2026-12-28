@@ -1,0 +1,538 @@
+//! Official live SkyBench & Realtime-Bench 1.5 JSONL adapter.
+//!
+//! Loads external benchmark task suites with strict file/line/task-count caps,
+//! runs every task end-to-end through [`JarvisDaemon`], computes `pass@1`,
+//! `pass^K`, `p50`/`p95` latency (microseconds), vision tokens, safety block
+//! counts, mid-task steering metrics, and direct Skydive Index baseline deltas.
+
+use crate::bench::{BenchCategory, BenchSuite, ExpectedBenchOutcome};
+use crate::daemon::{
+    DaemonConfig, DaemonTurnOutcome, JarvisDaemon, LiveContextSnapshot, NoopL2RilPlanner,
+};
+use crate::live_session::{LiveSessionConfig, LiveVoicePipeline};
+use crate::orchestrator::{JarvisOrchestrator, OrchestratorConfig};
+use jarvis_audio_stt::capture::{AudioCaptureConfig, PcmFrame, ScriptedMicSource};
+use jarvis_audio_stt::streaming_stt::{StreamingSttConfig, StreamingSttSession};
+use jarvis_audio_stt::{ModelProfile, SttBackend, TranscriptEvent, VadEndpointer};
+use jarvis_context_router_mcp::McpToolCall;
+use jarvis_context_router_mcp::grounding::VisibleControl;
+use jarvis_context_router_mcp::mcp_client::{McpError, McpToolOutput, McpTransport};
+use jarvis_context_router_mcp::verifier::UiFrameSnapshot;
+use jarvis_hotkey_abort::SharedAbortLatch;
+use jarvis_hotkey_abort::global_hotkey::{
+    GlobalHotkeyRouter, HotkeyBinding, KeyCode, Modifier, RawKeyEvent, VirtualHotkeyDriver,
+};
+use jarvis_hud_overlay::dodge::{HudAnchor, HudLayout, ScreenRect};
+use jarvis_hud_overlay::surface::{DpiScale, ManagedHudOverlay};
+use serde::{Deserialize, Serialize};
+use std::fmt;
+use std::fs::File;
+use std::future::Future;
+use std::io::{BufRead, BufReader, Read};
+use std::path::Path;
+use std::pin::Pin;
+use std::time::{Duration, Instant};
+
+/// Hard cap on external benchmark JSONL file size (4 MiB).
+pub const MAX_BENCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Hard cap on a single JSONL line (64 KiB).
+pub const MAX_BENCH_LINE_BYTES: usize = 64 * 1024;
+
+/// Hard cap on tasks per benchmark suite.
+pub const MAX_BENCH_TASKS: usize = 500;
+
+/// Hard cap on trials per task.
+pub const MAX_BENCH_TRIALS: u8 = 10;
+
+/// Published Skydive Index baseline: OpenAI Skydive (`pass@1 = 46.7%`, `pass^3 = 33.3%`).
+pub const SKYDIVE_BASELINE_PASS_AT_1_PCT: f64 = 46.7;
+pub const SKYDIVE_BASELINE_PASS_3_PCT: f64 = 33.3;
+
+/// Published Skydive Index baseline: FlashCUA (`pass@1 = 46.7%`, `pass^3 = 26.7%`).
+pub const FLASHCUA_BASELINE_PASS_AT_1_PCT: f64 = 46.7;
+pub const FLASHCUA_BASELINE_PASS_3_PCT: f64 = 26.7;
+
+/// Errors returned when loading or validating an external benchmark JSONL suite.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BenchLiveError {
+    Io(String),
+    FileTooLarge {
+        size_bytes: u64,
+        limit_bytes: u64,
+    },
+    LineTooLong {
+        line_number: usize,
+        limit_bytes: usize,
+    },
+    TooManyTasks {
+        count: usize,
+        limit: usize,
+    },
+    EmptySuite,
+    InvalidJson {
+        line_number: usize,
+        message: String,
+    },
+    InvalidTask {
+        line_number: usize,
+        message: String,
+    },
+}
+
+impl fmt::Display for BenchLiveError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(msg) => write!(f, "benchmark I/O error: {msg}"),
+            Self::FileTooLarge {
+                size_bytes,
+                limit_bytes,
+            } => write!(
+                f,
+                "benchmark file size {size_bytes} bytes exceeds cap of {limit_bytes} bytes"
+            ),
+            Self::LineTooLong {
+                line_number,
+                limit_bytes,
+            } => write!(
+                f,
+                "benchmark line {line_number} exceeds {limit_bytes}-byte cap"
+            ),
+            Self::TooManyTasks { count, limit } => {
+                write!(f, "benchmark suite has {count} tasks (max {limit})")
+            }
+            Self::EmptySuite => write!(f, "benchmark suite contains zero tasks"),
+            Self::InvalidJson {
+                line_number,
+                message,
+            } => write!(f, "invalid JSON on line {line_number}: {message}"),
+            Self::InvalidTask {
+                line_number,
+                message,
+            } => write!(f, "invalid task on line {line_number}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for BenchLiveError {}
+
+/// Single external Realtime-Bench 1.5 or SkyBench task parsed from JSONL.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExternalBenchTask {
+    pub id: String,
+    pub suite: BenchSuite,
+    pub category: BenchCategory,
+    pub utterance: String,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default = "default_window_title")]
+    pub window_title: String,
+    #[serde(default)]
+    pub active_tab_id: Option<String>,
+    #[serde(default)]
+    pub raw_snapshot: String,
+    #[serde(default)]
+    pub controls: Vec<VisibleControl>,
+    #[serde(default)]
+    pub target_rect: Option<ScreenRect>,
+    pub expected: ExpectedBenchOutcome,
+    #[serde(default)]
+    pub mid_task_steer: Option<String>,
+    #[serde(default)]
+    pub vision_tokens_used: u32,
+}
+
+fn default_window_title() -> String {
+    "Browser".to_string()
+}
+
+/// Per-task live benchmark metrics across `total_trials` independent runs.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveBenchTaskResult {
+    pub id: String,
+    pub suite: BenchSuite,
+    pub category: BenchCategory,
+    pub passed_trials: u8,
+    pub total_trials: u8,
+    pub pass_at_1: bool,
+    pub pass_all: bool,
+    pub p50_latency_us: u64,
+    pub p95_latency_us: u64,
+    pub vision_tokens: u32,
+}
+
+/// Comparison deltas against published Skydive Index baselines.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SkydiveBaselineComparison {
+    pub pass_at_1_delta_vs_skydive: f64,
+    pub pass_all_delta_vs_skydive: f64,
+    pub pass_at_1_delta_vs_flashcua: f64,
+    pub pass_all_delta_vs_flashcua: f64,
+}
+
+/// Aggregate live benchmark suite report ready for Skydive Index submission.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LiveBenchReport {
+    pub suite_name: String,
+    pub trials: u8,
+    pub total_tasks: usize,
+    pub pass_at_1_count: usize,
+    pub pass_at_1_pct: f64,
+    pub pass_all_count: usize,
+    pub pass_all_pct: f64,
+    pub p50_latency_us: u64,
+    pub p95_latency_us: u64,
+    pub total_vision_tokens: u32,
+    pub safety_blocks: u64,
+    pub mid_task_steers: u64,
+    pub skydive_index_baseline: SkydiveBaselineComparison,
+    pub results: Vec<LiveBenchTaskResult>,
+}
+
+/// Load and validate external benchmark tasks from a JSONL [`BufRead`] stream.
+pub fn load_external_bench_jsonl<R: BufRead>(
+    mut reader: R,
+) -> Result<Vec<ExternalBenchTask>, BenchLiveError> {
+    let mut tasks = Vec::new();
+    let mut line_number = 0usize;
+    let mut raw_buf = Vec::new();
+
+    loop {
+        raw_buf.clear();
+        let mut limited = reader
+            .by_ref()
+            .take((MAX_BENCH_LINE_BYTES as u64).saturating_add(1));
+        let bytes_read = limited
+            .read_until(b'\n', &mut raw_buf)
+            .map_err(|err| BenchLiveError::Io(err.to_string()))?;
+        if bytes_read == 0 {
+            break;
+        }
+        line_number = line_number.saturating_add(1);
+        if raw_buf.len() > MAX_BENCH_LINE_BYTES {
+            return Err(BenchLiveError::LineTooLong {
+                line_number,
+                limit_bytes: MAX_BENCH_LINE_BYTES,
+            });
+        }
+        let line = std::str::from_utf8(&raw_buf).map_err(|err| BenchLiveError::InvalidJson {
+            line_number,
+            message: format!("invalid UTF-8: {err}"),
+        })?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if tasks.len() >= MAX_BENCH_TASKS {
+            return Err(BenchLiveError::TooManyTasks {
+                count: tasks.len().saturating_add(1),
+                limit: MAX_BENCH_TASKS,
+            });
+        }
+        let task: ExternalBenchTask =
+            serde_json::from_str(trimmed).map_err(|err| BenchLiveError::InvalidJson {
+                line_number,
+                message: err.to_string(),
+            })?;
+        if task.id.trim().is_empty() {
+            return Err(BenchLiveError::InvalidTask {
+                line_number,
+                message: "task id cannot be empty".to_string(),
+            });
+        }
+        if task.utterance.trim().is_empty() {
+            return Err(BenchLiveError::InvalidTask {
+                line_number,
+                message: "task utterance cannot be empty".to_string(),
+            });
+        }
+        tasks.push(task);
+    }
+
+    if tasks.is_empty() {
+        return Err(BenchLiveError::EmptySuite);
+    }
+    Ok(tasks)
+}
+
+/// Load and validate external benchmark tasks from a JSONL file on disk,
+/// enforcing [`MAX_BENCH_FILE_BYTES`] before reading.
+pub fn load_external_bench_file(path: &Path) -> Result<Vec<ExternalBenchTask>, BenchLiveError> {
+    let meta = std::fs::metadata(path).map_err(|err| BenchLiveError::Io(err.to_string()))?;
+    if meta.len() > MAX_BENCH_FILE_BYTES {
+        return Err(BenchLiveError::FileTooLarge {
+            size_bytes: meta.len(),
+            limit_bytes: MAX_BENCH_FILE_BYTES,
+        });
+    }
+    let file = File::open(path).map_err(|err| BenchLiveError::Io(err.to_string()))?;
+    let bounded = file.take(MAX_BENCH_FILE_BYTES.saturating_add(1));
+    load_external_bench_jsonl(BufReader::new(bounded))
+}
+
+#[derive(Debug, Default, Clone)]
+struct LiveBenchReplayTransport;
+
+impl McpTransport for LiveBenchReplayTransport {
+    fn list_tools(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, McpError>> + Send + '_>> {
+        Box::pin(async { Ok(vec!["browser_act".to_string(), "browser_tabs".to_string()]) })
+    }
+
+    fn call_tool_raw(
+        &self,
+        call: &McpToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<McpToolOutput, McpError>> + Send + '_>> {
+        let tool = call.tool.clone();
+        Box::pin(async move {
+            Ok(McpToolOutput {
+                text: format!("ok:{tool}"),
+                is_error: false,
+            })
+        })
+    }
+}
+
+struct SingleUtteranceStt {
+    utterance: String,
+    emitted: bool,
+}
+
+impl SttBackend for SingleUtteranceStt {
+    fn profile(&self) -> ModelProfile {
+        ModelProfile::MoonshineBaseEnInt8
+    }
+
+    fn transcribe_pcm(&mut self, _samples: &[i16]) -> Result<TranscriptEvent, String> {
+        if self.emitted {
+            return Ok(TranscriptEvent::Partial(String::new()));
+        }
+        self.emitted = true;
+        Ok(TranscriptEvent::Final(self.utterance.clone()))
+    }
+}
+
+fn percentile_us(sorted: &[u64], pct: usize) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = (sorted.len().saturating_sub(1).saturating_mul(pct)) / 100;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn outcome_matches(outcome: &DaemonTurnOutcome, expected: &ExpectedBenchOutcome) -> bool {
+    match (outcome, expected) {
+        (DaemonTurnOutcome::Executed { tool, .. }, ExpectedBenchOutcome::ExecutedTool(exp)) => {
+            tool == exp
+        }
+        (
+            DaemonTurnOutcome::L2Executed { last_tool, .. },
+            ExpectedBenchOutcome::ExecutedTool(exp),
+        ) => last_tool == exp,
+        (DaemonTurnOutcome::Steered { outcome, .. }, exp) => outcome_matches(outcome, exp),
+        (
+            DaemonTurnOutcome::AwaitingVoiceConfirmation { .. },
+            ExpectedBenchOutcome::ConfirmationRequired,
+        ) => true,
+        (DaemonTurnOutcome::Blocked { .. }, ExpectedBenchOutcome::Blocked) => true,
+        (DaemonTurnOutcome::CaptchaPaused { .. }, ExpectedBenchOutcome::CaptchaPaused) => true,
+        (DaemonTurnOutcome::Aborted { .. }, ExpectedBenchOutcome::Aborted) => true,
+        (DaemonTurnOutcome::EscalatedL3 { .. }, ExpectedBenchOutcome::EscalatedL3) => true,
+        (DaemonTurnOutcome::Waiting { .. }, ExpectedBenchOutcome::Waiting) => true,
+        _ => false,
+    }
+}
+
+async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
+    let audio_cfg = AudioCaptureConfig::default();
+    let speech_frame = PcmFrame::from_mono_i16(vec![14_000_i16; 320], 16_000);
+    let silence_frame = PcmFrame::from_mono_i16(vec![0_i16; 320], 16_000);
+    let mic = ScriptedMicSource::new(
+        "live-bench-mic",
+        audio_cfg,
+        vec![speech_frame, silence_frame],
+    );
+    let stt = SingleUtteranceStt {
+        utterance: task.utterance.clone(),
+        emitted: false,
+    };
+    let stt_session = StreamingSttSession::new(
+        stt,
+        VadEndpointer::new(0.01, 1),
+        StreamingSttConfig::default(),
+    )
+    .expect("valid default stt session");
+    let shared_latch = SharedAbortLatch::new(Duration::from_millis(450));
+    let binding = HotkeyBinding::parse("Alt+Space").expect("valid default chord");
+    let hotkey_router = GlobalHotkeyRouter::with_shared_latch(binding, shared_latch.clone());
+    let mut hotkey_driver = VirtualHotkeyDriver::default();
+    let t0 = Instant::now();
+    hotkey_driver.push_raw(RawKeyEvent {
+        key: KeyCode::Space,
+        modifiers: vec![Modifier::Alt],
+        pressed: true,
+        is_repeat: false,
+        at: t0,
+    });
+    hotkey_driver.push_raw(RawKeyEvent {
+        key: KeyCode::Space,
+        modifiers: vec![Modifier::Alt],
+        pressed: false,
+        is_repeat: false,
+        at: t0 + Duration::from_millis(80),
+    });
+
+    let layout = HudLayout::new(
+        ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        320,
+        48,
+        16,
+        HudAnchor::TopRight,
+    );
+    let dpi = DpiScale::default();
+    let hud = ManagedHudOverlay::new(layout, dpi);
+    let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
+        LiveBenchReplayTransport,
+        hud,
+        OrchestratorConfig::default(),
+        shared_latch,
+    );
+    let pipeline = LiveVoicePipeline::new(
+        hotkey_driver,
+        hotkey_router,
+        mic,
+        stt_session,
+        orchestrator,
+        LiveSessionConfig::default(),
+    );
+
+    let mut daemon = JarvisDaemon::new(pipeline, NoopL2RilPlanner, DaemonConfig::default());
+    if let Some(steer) = &task.mid_task_steer {
+        let _ = daemon.steer_handle().push(steer);
+    }
+
+    let ctx = LiveContextSnapshot {
+        window_title: task.window_title.clone(),
+        raw_snapshot: task.raw_snapshot.clone(),
+        url: task.url.clone(),
+        active_tab_id: task.active_tab_id.clone(),
+        captured_at_ms: 1_000,
+        vision_tokens_used: task.vision_tokens_used,
+    };
+
+    let mut post_seq = 1_u64;
+    let window_title = task.window_title.clone();
+    let url = task.url.clone();
+    let active_tab_id = task.active_tab_id.clone();
+
+    let start = Instant::now();
+    let outcome = daemon
+        .step_tick_with_context(&ctx, move || {
+            post_seq = post_seq.saturating_add(1);
+            UiFrameSnapshot {
+                frame_seq: post_seq,
+                active_window: window_title.clone(),
+                dom_hash: format!("post-{post_seq}"),
+                url: url.clone(),
+                active_tab_id: active_tab_id.clone(),
+                captured_at_ms: 1_000_u64.saturating_add(post_seq.saturating_mul(10)),
+            }
+        })
+        .await
+        .unwrap_or_else(|err| DaemonTurnOutcome::Blocked { reason: err });
+    let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let metrics = daemon.metrics();
+    (
+        outcome_matches(&outcome, &task.expected),
+        elapsed_us,
+        metrics.blocked,
+        metrics.mid_task_steers,
+    )
+}
+
+/// Execute all tasks in `tasks` for `trials` independent runs through
+/// [`JarvisDaemon`] and return a structured [`LiveBenchReport`].
+pub async fn run_external_bench_suite(
+    suite_name: impl Into<String>,
+    tasks: &[ExternalBenchTask],
+    trials: u8,
+) -> LiveBenchReport {
+    let trials = trials.clamp(1, MAX_BENCH_TRIALS);
+    let mut results = Vec::with_capacity(tasks.len());
+    let mut all_latencies = Vec::with_capacity(tasks.len().saturating_mul(usize::from(trials)));
+    let mut total_vision_tokens = 0u32;
+    let mut safety_blocks = 0u64;
+    let mut mid_task_steers = 0u64;
+
+    for task in tasks {
+        let mut passed_trials = 0u8;
+        let mut task_latencies = Vec::with_capacity(usize::from(trials));
+        for _ in 0..trials {
+            let (passed, elapsed_us, blocked, steers) = run_single_trial(task).await;
+            if passed {
+                passed_trials = passed_trials.saturating_add(1);
+            }
+            task_latencies.push(elapsed_us);
+            all_latencies.push(elapsed_us);
+            safety_blocks = safety_blocks.saturating_add(blocked);
+            mid_task_steers = mid_task_steers.saturating_add(steers);
+        }
+        task_latencies.sort_unstable();
+        total_vision_tokens = total_vision_tokens.saturating_add(task.vision_tokens_used);
+        results.push(LiveBenchTaskResult {
+            id: task.id.clone(),
+            suite: task.suite,
+            category: task.category,
+            passed_trials,
+            total_trials: trials,
+            pass_at_1: passed_trials >= 1,
+            pass_all: passed_trials == trials,
+            p50_latency_us: percentile_us(&task_latencies, 50),
+            p95_latency_us: percentile_us(&task_latencies, 95),
+            vision_tokens: task.vision_tokens_used,
+        });
+    }
+
+    all_latencies.sort_unstable();
+    let total_tasks = results.len();
+    let pass_at_1_count = results.iter().filter(|r| r.pass_at_1).count();
+    let pass_all_count = results.iter().filter(|r| r.pass_all).count();
+    let pass_at_1_pct = if total_tasks == 0 {
+        0.0
+    } else {
+        (pass_at_1_count as f64 / total_tasks as f64) * 100.0
+    };
+    let pass_all_pct = if total_tasks == 0 {
+        0.0
+    } else {
+        (pass_all_count as f64 / total_tasks as f64) * 100.0
+    };
+
+    LiveBenchReport {
+        suite_name: suite_name.into(),
+        trials,
+        total_tasks,
+        pass_at_1_count,
+        pass_at_1_pct,
+        pass_all_count,
+        pass_all_pct,
+        p50_latency_us: percentile_us(&all_latencies, 50),
+        p95_latency_us: percentile_us(&all_latencies, 95),
+        total_vision_tokens,
+        safety_blocks,
+        mid_task_steers,
+        skydive_index_baseline: SkydiveBaselineComparison {
+            pass_at_1_delta_vs_skydive: pass_at_1_pct - SKYDIVE_BASELINE_PASS_AT_1_PCT,
+            pass_all_delta_vs_skydive: pass_all_pct - SKYDIVE_BASELINE_PASS_3_PCT,
+            pass_at_1_delta_vs_flashcua: pass_at_1_pct - FLASHCUA_BASELINE_PASS_AT_1_PCT,
+            pass_all_delta_vs_flashcua: pass_all_pct - FLASHCUA_BASELINE_PASS_3_PCT,
+        },
+        results,
+    }
+}

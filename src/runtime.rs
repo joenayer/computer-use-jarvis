@@ -77,6 +77,14 @@ impl Default for DaemonCliOptions {
     }
 }
 
+/// CLI options for `--bench-live <suite.jsonl>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchLiveCliOptions {
+    pub suite_path: String,
+    pub trials: u8,
+    pub json_output: bool,
+}
+
 /// Top-level CLI command parsed from process arguments.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliCommand {
@@ -84,6 +92,7 @@ pub enum CliCommand {
     Doctor,
     LiveCheck,
     Bench,
+    BenchLive(BenchLiveCliOptions),
     Demo(String),
     Daemon(DaemonCliOptions),
 }
@@ -97,10 +106,55 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, CliError> {
         "--doctor" => Ok(CliCommand::Doctor),
         "--live-check" => Ok(CliCommand::LiveCheck),
         "--bench" => Ok(CliCommand::Bench),
+        "--bench-live" => parse_bench_live_flags(&args[1..]).map(CliCommand::BenchLive),
         "--demo" => Ok(CliCommand::Demo(args[1..].join(" "))),
         "--daemon" => parse_daemon_flags(&args[1..]).map(CliCommand::Daemon),
         _ => Ok(CliCommand::Demo(args.join(" "))),
     }
+}
+
+fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliError> {
+    let Some(first) = args.first() else {
+        return Err(CliError(
+            "missing JSONL suite path after --bench-live".to_string(),
+        ));
+    };
+    if first.starts_with('-') || first.trim().is_empty() {
+        return Err(CliError(
+            "expected JSONL suite file path after --bench-live".to_string(),
+        ));
+    }
+    let mut opts = BenchLiveCliOptions {
+        suite_path: first.clone(),
+        trials: 3,
+        json_output: false,
+    };
+    let mut idx = 1usize;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--trials" => {
+                let raw = next_flag_value(args, &mut idx, "--trials")?;
+                let parsed: u8 = raw
+                    .parse()
+                    .map_err(|_| CliError(format!("invalid --trials value: {raw}")))?;
+                if parsed == 0 || parsed > crate::bench_live::MAX_BENCH_TRIALS {
+                    return Err(CliError(format!(
+                        "--trials must be in 1..={}",
+                        crate::bench_live::MAX_BENCH_TRIALS
+                    )));
+                }
+                opts.trials = parsed;
+            }
+            "--json" => {
+                opts.json_output = true;
+            }
+            unknown => {
+                return Err(CliError(format!("unknown --bench-live flag: {unknown}")));
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    Ok(opts)
 }
 
 fn next_flag_value<'a>(

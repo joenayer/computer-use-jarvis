@@ -1,18 +1,23 @@
 use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
+use computer_use_jarvis::bench_live::{load_external_bench_file, run_external_bench_suite};
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, parse_cli_args, run_live_daemon_with_notify,
 };
 use jarvis_audio_stt::capture::detect_default_input_backend;
+use jarvis_audio_stt::native_mic::probe_native_mic_binary;
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
 use jarvis_context_router_mcp::mcp_client::DEFAULT_CONNECT_TIMEOUT;
 use jarvis_context_router_mcp::url_resolver::resolve_and_pin_endpoint_with_timeout;
 use jarvis_context_router_mcp::{McpEndpointConfig, RouteDecision, route_input};
 use jarvis_hotkey_abort::global_hotkey::detect_hotkey_backend;
+use jarvis_hotkey_abort::native_driver::probe_native_hotkey_capabilities;
+use jarvis_hud_overlay::native_hud::probe_native_hud_capabilities;
 use jarvis_hud_overlay::surface::detect_overlay_platform;
 use jarvis_hud_overlay::{ConsoleHudSink, HudSink, HudState, LatencyTelemetry};
 use std::io::BufReader;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -50,6 +55,56 @@ fn main() -> ExitCode {
         println!("       computer-use-jarvis --doctor");
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
+        println!("       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json]");
+        return ExitCode::SUCCESS;
+    }
+
+    if let CliCommand::BenchLive(opts) = command {
+        let tasks = match load_external_bench_file(Path::new(&opts.suite_path)) {
+            Ok(tasks) => tasks,
+            Err(err) => {
+                eprintln!("bench-live failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("failed to initialize async runtime: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let report = rt.block_on(run_external_bench_suite(
+            &opts.suite_path,
+            &tasks,
+            opts.trials,
+        ));
+        if opts.json_output {
+            match serde_json::to_string_pretty(&report) {
+                Ok(json) => println!("{json}"),
+                Err(err) => {
+                    eprintln!("failed to serialize bench-live report: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else {
+            println!(
+                "{}: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={}",
+                report.suite_name,
+                report.pass_at_1_pct,
+                report.pass_at_1_count,
+                report.total_tasks,
+                report.trials,
+                report.pass_all_pct,
+                report.pass_all_count,
+                report.total_tasks,
+                report.p50_latency_us,
+                report.p95_latency_us,
+                report.total_vision_tokens,
+                report.safety_blocks,
+                report.mid_task_steers,
+            );
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -244,9 +299,30 @@ fn main() -> ExitCode {
                 .map(|m| m.models_dir.display().to_string())
                 .unwrap_or_else(|| "<unset: JARVIS_MODELS_DIR>".to_string())
         );
-        println!("audio_backend={}", detect_default_input_backend().as_str());
+        let audio_backend = detect_default_input_backend();
+        let mic_bin = probe_native_mic_binary(audio_backend);
+        let hotkey_probe = probe_native_hotkey_capabilities();
+        let hud_caps = probe_native_hud_capabilities();
+        println!("audio_backend={}", audio_backend.as_str());
+        println!(
+            "audio_capture_binary={}",
+            mic_bin
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| "<not found in PATH>".to_string())
+        );
         println!("hotkey_backend={}", detect_hotkey_backend().as_str());
+        println!(
+            "hotkey_evdev_present={} hotkey_display_session={}",
+            hotkey_probe.evdev_dir_present, hotkey_probe.display_session_present
+        );
         println!("hud_platform={}", detect_overlay_platform().as_str());
+        println!(
+            "hud_display_available={} hud_click_through={} hud_auto_dodge={}",
+            hud_caps.display_available,
+            hud_caps.supports_click_through,
+            hud_caps.supports_auto_dodge
+        );
         return ExitCode::SUCCESS;
     }
 

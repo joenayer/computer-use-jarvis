@@ -10,6 +10,7 @@ description = "Cross-platform HUD state machine and latency telemetry renderer f
 
 [dependencies]
 serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true
