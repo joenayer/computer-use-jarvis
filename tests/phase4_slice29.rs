@@ -360,6 +360,7 @@ fn evaluate_bench_trend_gates_enforces_flaky_pass_drop_and_p95_ratio() {
         max_pass_at_1_drop_pp: Some(1.0),
         max_pass_all_drop_pp: Some(1.0),
         max_p95_ratio: Some(1.5),
+        ..Default::default()
     };
     let violations = evaluate_bench_trend_gates(&trend, &strict).expect("eval strict");
     assert_eq!(violations.len(), 4, "violations={violations:?}");
@@ -370,6 +371,7 @@ fn evaluate_bench_trend_gates_enforces_flaky_pass_drop_and_p95_ratio() {
         max_pass_at_1_drop_pp: Some(10.0),
         max_pass_all_drop_pp: Some(10.0),
         max_p95_ratio: Some(2.0),
+        ..Default::default()
     };
     assert!(
         evaluate_bench_trend_gates(&trend, &relaxed)

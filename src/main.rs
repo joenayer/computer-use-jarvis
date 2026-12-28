@@ -19,7 +19,8 @@ use computer_use_jarvis::bench_pack::{
 };
 use computer_use_jarvis::bench_trend::{
     TrendGateThresholds, analyze_bench_trend_files, discover_trend_report_files,
-    evaluate_bench_trend_gates, export_bench_trend_report, render_bench_trend_markdown,
+    evaluate_bench_trend_gates, export_bench_trend_report, load_trend_gate_thresholds_file,
+    render_bench_trend_markdown, resolve_effective_trend_gates,
 };
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
@@ -174,24 +175,44 @@ fn run_bench_trend_command(
     out_path: Option<&str>,
     report_format: Option<BenchReportFormat>,
     fail_on_flaky: bool,
+    trend_policy_path: Option<&str>,
     gates: &TrendGateThresholds,
 ) -> ExitCode {
-    if let Err(err) = gates.validate() {
-        eprintln!(
-            "bench-trend gates failed: {}",
-            sanitize_hud_text(&err.to_string())
-        );
-        return ExitCode::FAILURE;
-    }
+    let loaded_policy = match trend_policy_path {
+        Some(path) => match load_trend_gate_thresholds_file(Path::new(path)) {
+            Ok(policy) => Some(policy),
+            Err(err) => {
+                eprintln!(
+                    "bench-trend policy failed: {}",
+                    sanitize_hud_text(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
+    let effective_gates = match resolve_effective_trend_gates(loaded_policy.as_ref(), gates) {
+        Ok(g) => g,
+        Err(err) => {
+            eprintln!(
+                "bench-trend gates failed: {}",
+                sanitize_hud_text(&err.to_string())
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     if let Some(out) = out_path {
         let labels: Vec<String> = (0..report_paths.len())
             .map(|idx| format!("report[{idx}]"))
             .collect();
-        let others: Vec<(&str, &Path)> = labels
+        let mut others: Vec<(&str, &Path)> = labels
             .iter()
             .zip(report_paths.iter())
             .map(|(label, path)| (label.as_str(), path.as_path()))
             .collect();
+        if let Some(tp) = trend_policy_path {
+            others.push(("--trend-policy", Path::new(tp)));
+        }
         if let Err(err) = ensure_distinct_export_path(Path::new(out), &others) {
             eprintln!("bench-trend export failed: {}", sanitize_hud_text(&err));
             return ExitCode::FAILURE;
@@ -212,7 +233,7 @@ fn run_bench_trend_command(
             return ExitCode::FAILURE;
         }
     };
-    let drift_violations = match evaluate_bench_trend_gates(&trend, gates) {
+    let drift_violations = match evaluate_bench_trend_gates(&trend, &effective_gates) {
         Ok(v) => v,
         Err(err) => {
             eprintln!(
@@ -324,10 +345,10 @@ fn main() -> ExitCode {
             "       computer-use-jarvis --bench-diff <baseline.json> <current.json> [--json] [--diff-out PATH] [--format json|markdown] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-suite] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N]"
         );
         println!(
-            "       computer-use-jarvis --bench-trend <run1.json> <run2.json> [<run3.json> ...] [--json] [--out PATH] [--format json|markdown] [--fail-on-flaky] [--max-flaky-tasks N] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO]"
+            "       computer-use-jarvis --bench-trend <run1.json> <run2.json> [<run3.json> ...] [--json] [--out PATH] [--format json|markdown] [--fail-on-flaky] [--trend-policy PATH] [--max-flaky-tasks N] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-p95-ratio RATIO]"
         );
         println!(
-            "       computer-use-jarvis --bench-trend-dir <dir> [--last N] [--json] [--out PATH] [--format json|markdown] [--fail-on-flaky] [--max-flaky-tasks N] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO]"
+            "       computer-use-jarvis --bench-trend-dir <dir> [--last N] [--json] [--out PATH] [--format json|markdown] [--fail-on-flaky] [--trend-policy PATH] [--max-flaky-tasks N] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-p95-ratio RATIO]"
         );
         return ExitCode::SUCCESS;
     }
@@ -922,6 +943,7 @@ fn main() -> ExitCode {
             opts.out_path.as_deref(),
             opts.report_format,
             opts.fail_on_flaky,
+            opts.trend_policy_path.as_deref(),
             &opts.gates,
         );
     }
@@ -944,6 +966,7 @@ fn main() -> ExitCode {
             opts.out_path.as_deref(),
             opts.report_format,
             opts.fail_on_flaky,
+            opts.trend_policy_path.as_deref(),
             &opts.gates,
         );
     }
