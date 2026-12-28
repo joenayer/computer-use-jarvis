@@ -1,7 +1,7 @@
 //! Native OS global hotkey chord parser, key-repeat debounced router,
 //! platform backend detection, and virtual driver for headless CI/tests.
 
-use crate::{AbortLatch, AbortSignal, HotkeyEvent};
+use crate::{AbortLatch, AbortSignal, HotkeyEvent, SharedAbortLatch};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::fmt;
@@ -264,18 +264,28 @@ impl OsHotkeyDriver for VirtualHotkeyDriver {
 #[derive(Debug)]
 pub struct GlobalHotkeyRouter {
     ptt_binding: HotkeyBinding,
-    latch: AbortLatch,
+    latch: SharedAbortLatch,
     ptt_held: bool,
 }
 
 impl GlobalHotkeyRouter {
     #[must_use]
     pub fn new(ptt_binding: HotkeyBinding, latch: AbortLatch) -> Self {
+        Self::with_shared_latch(ptt_binding, SharedAbortLatch::from_latch(latch))
+    }
+
+    #[must_use]
+    pub fn with_shared_latch(ptt_binding: HotkeyBinding, latch: SharedAbortLatch) -> Self {
         Self {
             ptt_binding,
             latch,
             ptt_held: false,
         }
+    }
+
+    #[must_use]
+    pub fn shared_latch(&self) -> SharedAbortLatch {
+        self.latch.clone()
     }
 
     #[must_use]

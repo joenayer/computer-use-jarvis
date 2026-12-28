@@ -3,8 +3,8 @@
 pub mod global_hotkey;
 
 use serde::{Deserialize, Serialize};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Default window for detecting a double-Esc abort gesture.
@@ -119,6 +119,66 @@ impl AbortLatch {
         self.last_esc = None;
         self.ptt_active = false;
         self.signal.reset();
+    }
+}
+
+/// Thread-safe shared [`AbortLatch`] handle so `GlobalHotkeyRouter` and
+/// `JarvisOrchestrator` share a single authoritative abort/PTT state machine
+/// without dual-latch drift.
+#[derive(Debug, Clone)]
+pub struct SharedAbortLatch {
+    inner: Arc<Mutex<AbortLatch>>,
+    signal: AbortSignal,
+}
+
+impl Default for SharedAbortLatch {
+    fn default() -> Self {
+        Self::new(DEFAULT_DOUBLE_ESC_WINDOW)
+    }
+}
+
+impl SharedAbortLatch {
+    #[must_use]
+    pub fn new(window: Duration) -> Self {
+        Self::from_latch(AbortLatch::new(window))
+    }
+
+    #[must_use]
+    pub fn from_latch(latch: AbortLatch) -> Self {
+        let signal = latch.signal();
+        Self {
+            inner: Arc::new(Mutex::new(latch)),
+            signal,
+        }
+    }
+
+    #[must_use]
+    pub fn signal(&self) -> AbortSignal {
+        self.signal.clone()
+    }
+
+    #[must_use]
+    pub fn same_instance(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    #[must_use]
+    pub fn is_ptt_active(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_ptt_active()
+    }
+
+    pub fn handle_event(&self, event: HotkeyEvent, now: Instant) -> Option<HotkeyEvent> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .handle_event(event, now)
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
 

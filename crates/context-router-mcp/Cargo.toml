@@ -9,6 +9,7 @@ rust-version.workspace = true
 description = "3-layer latency router (L1 local reflexes, L2 RIL compiler, L3 Astra-low batch), fail-closed safety guard, and MCP config."
 
 [dependencies]
+jarvis-hotkey-abort.workspace = true
 reqwest.workspace = true
 rmcp.workspace = true
 serde.workspace = true
