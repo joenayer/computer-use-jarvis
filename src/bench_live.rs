@@ -1,13 +1,15 @@
 //! Official live SkyBench & Realtime-Bench 1.5 JSONL adapter.
 //!
-//! Loads external benchmark task suites with strict file/line/task-count caps,
-//! runs every task end-to-end through [`JarvisDaemon`], computes `pass@1`,
-//! `pass^K`, `p50`/`p95` latency (microseconds), vision tokens, safety block
-//! counts, mid-task steering metrics, and direct Skydive Index baseline deltas.
+//! Loads external benchmark task suites with strict file/line/task-count/symlink
+//! caps, runs every task end-to-end through [`JarvisDaemon`], computes strict
+//! trial-0 `pass@1`, `pass^K`, `p50`/`p95` latency (microseconds), vision
+//! tokens, safety block counts, mid-task steering metrics, and direct Skydive
+//! Index baseline deltas.
 
 use crate::bench::{BenchCategory, BenchSuite, ExpectedBenchOutcome};
 use crate::daemon::{
     DaemonConfig, DaemonTurnOutcome, JarvisDaemon, LiveContextSnapshot, NoopL2RilPlanner,
+    VoiceSteerQueue,
 };
 use crate::live_session::{LiveSessionConfig, LiveVoicePipeline};
 use crate::orchestrator::{JarvisOrchestrator, OrchestratorConfig};
@@ -22,8 +24,8 @@ use jarvis_hotkey_abort::SharedAbortLatch;
 use jarvis_hotkey_abort::global_hotkey::{
     GlobalHotkeyRouter, HotkeyBinding, KeyCode, Modifier, RawKeyEvent, VirtualHotkeyDriver,
 };
-use jarvis_hud_overlay::dodge::{HudAnchor, HudLayout, ScreenRect};
-use jarvis_hud_overlay::surface::{DpiScale, ManagedHudOverlay};
+use jarvis_hud_overlay::dodge::{HudAnchor, HudDodgePlanner, HudLayout, ScreenRect};
+use jarvis_hud_overlay::surface::{DpiScale, HudOverlaySurface, ManagedHudOverlay};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::File;
@@ -41,6 +43,10 @@ pub const MAX_BENCH_LINE_BYTES: usize = 64 * 1024;
 
 /// Hard cap on tasks per benchmark suite.
 pub const MAX_BENCH_TASKS: usize = 500;
+
+/// Hard cap on total physical lines (including blank/comment lines) read from
+/// a benchmark JSONL stream to prevent unbounded skip-loops.
+pub const MAX_BENCH_TOTAL_LINES: usize = 5_000;
 
 /// Hard cap on trials per task.
 pub const MAX_BENCH_TRIALS: u8 = 10;
@@ -64,6 +70,10 @@ pub enum BenchLiveError {
     LineTooLong {
         line_number: usize,
         limit_bytes: usize,
+    },
+    TooManyLines {
+        lines: usize,
+        limit: usize,
     },
     TooManyTasks {
         count: usize,
@@ -98,6 +108,9 @@ impl fmt::Display for BenchLiveError {
                 f,
                 "benchmark line {line_number} exceeds {limit_bytes}-byte cap"
             ),
+            Self::TooManyLines { lines, limit } => {
+                write!(f, "benchmark stream has {lines} lines (max {limit})")
+            }
             Self::TooManyTasks { count, limit } => {
                 write!(f, "benchmark suite has {count} tasks (max {limit})")
             }
@@ -154,7 +167,9 @@ pub struct LiveBenchTaskResult {
     pub category: BenchCategory,
     pub passed_trials: u8,
     pub total_trials: u8,
+    /// Strict single-attempt pass rate (trial 0 passed).
     pub pass_at_1: bool,
+    /// Strict all-trials pass (`passed_trials == total_trials`).
     pub pass_all: bool,
     pub p50_latency_us: u64,
     pub p95_latency_us: u64,
@@ -171,6 +186,9 @@ pub struct SkydiveBaselineComparison {
 }
 
 /// Aggregate live benchmark suite report ready for Skydive Index submission.
+///
+/// `total_vision_tokens`, `safety_blocks`, and `mid_task_steers` are all
+/// accumulated across every executed trial (`total_tasks * trials`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveBenchReport {
     pub suite_name: String,
@@ -182,19 +200,20 @@ pub struct LiveBenchReport {
     pub pass_all_pct: f64,
     pub p50_latency_us: u64,
     pub p95_latency_us: u64,
-    pub total_vision_tokens: u32,
+    pub total_vision_tokens: u64,
     pub safety_blocks: u64,
     pub mid_task_steers: u64,
     pub skydive_index_baseline: SkydiveBaselineComparison,
     pub results: Vec<LiveBenchTaskResult>,
 }
 
-/// Load and validate external benchmark tasks from a JSONL [`BufRead`] stream.
-pub fn load_external_bench_jsonl<R: BufRead>(
+fn load_external_bench_jsonl_with_byte_cap<R: BufRead>(
     mut reader: R,
+    max_total_bytes: u64,
 ) -> Result<Vec<ExternalBenchTask>, BenchLiveError> {
     let mut tasks = Vec::new();
     let mut line_number = 0usize;
+    let mut total_bytes_read = 0u64;
     let mut raw_buf = Vec::new();
 
     loop {
@@ -208,7 +227,20 @@ pub fn load_external_bench_jsonl<R: BufRead>(
         if bytes_read == 0 {
             break;
         }
+        total_bytes_read = total_bytes_read.saturating_add(bytes_read as u64);
+        if total_bytes_read > max_total_bytes {
+            return Err(BenchLiveError::FileTooLarge {
+                size_bytes: total_bytes_read,
+                limit_bytes: max_total_bytes,
+            });
+        }
         line_number = line_number.saturating_add(1);
+        if line_number > MAX_BENCH_TOTAL_LINES {
+            return Err(BenchLiveError::TooManyLines {
+                lines: line_number,
+                limit: MAX_BENCH_TOTAL_LINES,
+            });
+        }
         if raw_buf.len() > MAX_BENCH_LINE_BYTES {
             return Err(BenchLiveError::LineTooLong {
                 line_number,
@@ -246,6 +278,15 @@ pub fn load_external_bench_jsonl<R: BufRead>(
                 message: "task utterance cannot be empty".to_string(),
             });
         }
+        if let Some(steer) = &task.mid_task_steer {
+            let validator = VoiceSteerQueue::new();
+            validator
+                .push(steer)
+                .map_err(|err| BenchLiveError::InvalidTask {
+                    line_number,
+                    message: format!("invalid mid_task_steer: {err}"),
+                })?;
+        }
         tasks.push(task);
     }
 
@@ -255,19 +296,48 @@ pub fn load_external_bench_jsonl<R: BufRead>(
     Ok(tasks)
 }
 
-/// Load and validate external benchmark tasks from a JSONL file on disk,
-/// enforcing [`MAX_BENCH_FILE_BYTES`] before reading.
+/// Load and validate external benchmark tasks from a JSONL [`BufRead`] stream.
+pub fn load_external_bench_jsonl<R: BufRead>(
+    reader: R,
+) -> Result<Vec<ExternalBenchTask>, BenchLiveError> {
+    load_external_bench_jsonl_with_byte_cap(reader, MAX_BENCH_FILE_BYTES)
+}
+
+/// Load and validate external benchmark tasks from a regular JSONL file on disk.
+///
+/// Rejects symlinks, FIFOs/named pipes, directories, and special devices before
+/// opening, re-validates `file.metadata()` on the open handle, and enforces
+/// cumulative [`MAX_BENCH_FILE_BYTES`] during streaming so post-open growth
+/// returns [`BenchLiveError::FileTooLarge`] rather than silently truncating.
 pub fn load_external_bench_file(path: &Path) -> Result<Vec<ExternalBenchTask>, BenchLiveError> {
-    let meta = std::fs::metadata(path).map_err(|err| BenchLiveError::Io(err.to_string()))?;
-    if meta.len() > MAX_BENCH_FILE_BYTES {
+    let symlink_meta =
+        std::fs::symlink_metadata(path).map_err(|err| BenchLiveError::Io(err.to_string()))?;
+    if symlink_meta.file_type().is_symlink() {
+        return Err(BenchLiveError::Io(
+            "symlinks are not allowed for benchmark suite files".to_string(),
+        ));
+    }
+    if !symlink_meta.file_type().is_file() {
+        return Err(BenchLiveError::Io(
+            "benchmark suite path must be a regular file".to_string(),
+        ));
+    }
+    let file = File::open(path).map_err(|err| BenchLiveError::Io(err.to_string()))?;
+    let open_meta = file
+        .metadata()
+        .map_err(|err| BenchLiveError::Io(err.to_string()))?;
+    if !open_meta.is_file() {
+        return Err(BenchLiveError::Io(
+            "opened benchmark suite descriptor is not a regular file".to_string(),
+        ));
+    }
+    if open_meta.len() > MAX_BENCH_FILE_BYTES {
         return Err(BenchLiveError::FileTooLarge {
-            size_bytes: meta.len(),
+            size_bytes: open_meta.len(),
             limit_bytes: MAX_BENCH_FILE_BYTES,
         });
     }
-    let file = File::open(path).map_err(|err| BenchLiveError::Io(err.to_string()))?;
-    let bounded = file.take(MAX_BENCH_FILE_BYTES.saturating_add(1));
-    load_external_bench_jsonl(BufReader::new(bounded))
+    load_external_bench_jsonl_with_byte_cap(BufReader::new(file), MAX_BENCH_FILE_BYTES)
 }
 
 #[derive(Debug, Default, Clone)]
@@ -344,6 +414,21 @@ fn outcome_matches(outcome: &DaemonTurnOutcome, expected: &ExpectedBenchOutcome)
     }
 }
 
+fn resolve_task_snapshot(task: &ExternalBenchTask) -> String {
+    if !task.raw_snapshot.trim().is_empty() {
+        return task.raw_snapshot.clone();
+    }
+    if task.controls.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::with_capacity(task.controls.len());
+    for ctrl in &task.controls {
+        let role = ctrl.role.as_deref().unwrap_or("control");
+        lines.push(format!("[{}] {} \"{}\"", ctrl.index, role, ctrl.label));
+    }
+    lines.join("\n")
+}
+
 async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
     let audio_cfg = AudioCaptureConfig::default();
     let speech_frame = PcmFrame::from_mono_i16(vec![14_000_i16; 320], 16_000);
@@ -396,7 +481,11 @@ async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
         HudAnchor::TopRight,
     );
     let dpi = DpiScale::default();
-    let hud = ManagedHudOverlay::new(layout, dpi);
+    let mut hud = ManagedHudOverlay::new(layout, dpi);
+    if let Some(target_rect) = task.target_rect {
+        let mut planner = HudDodgePlanner::new(layout);
+        hud.apply_dodge(planner.dodge_for_target(target_rect, 8));
+    }
     let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
         LiveBenchReplayTransport,
         hud,
@@ -413,13 +502,15 @@ async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
     );
 
     let mut daemon = JarvisDaemon::new(pipeline, NoopL2RilPlanner, DaemonConfig::default());
-    if let Some(steer) = &task.mid_task_steer {
-        let _ = daemon.steer_handle().push(steer);
+    if let Some(steer) = &task.mid_task_steer
+        && daemon.steer_handle().push(steer).is_err()
+    {
+        return (false, 0, 1, 0);
     }
 
     let ctx = LiveContextSnapshot {
         window_title: task.window_title.clone(),
-        raw_snapshot: task.raw_snapshot.clone(),
+        raw_snapshot: resolve_task_snapshot(task),
         url: task.url.clone(),
         active_tab_id: task.active_tab_id.clone(),
         captured_at_ms: 1_000,
@@ -466,32 +557,37 @@ pub async fn run_external_bench_suite(
     let trials = trials.clamp(1, MAX_BENCH_TRIALS);
     let mut results = Vec::with_capacity(tasks.len());
     let mut all_latencies = Vec::with_capacity(tasks.len().saturating_mul(usize::from(trials)));
-    let mut total_vision_tokens = 0u32;
+    let mut total_vision_tokens = 0u64;
     let mut safety_blocks = 0u64;
     let mut mid_task_steers = 0u64;
 
     for task in tasks {
         let mut passed_trials = 0u8;
+        let mut first_trial_passed = false;
         let mut task_latencies = Vec::with_capacity(usize::from(trials));
-        for _ in 0..trials {
+        for trial_idx in 0..trials {
             let (passed, elapsed_us, blocked, steers) = run_single_trial(task).await;
             if passed {
                 passed_trials = passed_trials.saturating_add(1);
+                if trial_idx == 0 {
+                    first_trial_passed = true;
+                }
             }
             task_latencies.push(elapsed_us);
             all_latencies.push(elapsed_us);
+            total_vision_tokens =
+                total_vision_tokens.saturating_add(u64::from(task.vision_tokens_used));
             safety_blocks = safety_blocks.saturating_add(blocked);
             mid_task_steers = mid_task_steers.saturating_add(steers);
         }
         task_latencies.sort_unstable();
-        total_vision_tokens = total_vision_tokens.saturating_add(task.vision_tokens_used);
         results.push(LiveBenchTaskResult {
             id: task.id.clone(),
             suite: task.suite,
             category: task.category,
             passed_trials,
             total_trials: trials,
-            pass_at_1: passed_trials >= 1,
+            pass_at_1: first_trial_passed,
             pass_all: passed_trials == trials,
             p50_latency_us: percentile_us(&task_latencies, 50),
             p95_latency_us: percentile_us(&task_latencies, 95),

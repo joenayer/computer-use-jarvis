@@ -1,5 +1,6 @@
 //! Native OS global hotkey and double-Esc abort drivers:
 //! - Safe 100% zero-`unsafe` Linux `evdev` (`struct input_event`, 24-byte 64-bit layout) decoder
+//! - Per-scancode modifier tracking + `SYN_DROPPED` / `reset()` stuck-modifier recovery
 //! - Cross-platform line-protocol key-event parser (`DOWN Ctrl+Space`, `UP Escape`, etc.)
 //! - Non-invasive host capability probe safe for headless CI environments.
 
@@ -15,6 +16,12 @@ use std::time::Instant;
 /// Size in bytes of a 64-bit Linux `struct input_event` (`tv_sec: i64`, `tv_usec: i64`,
 /// `type: u16`, `code: u16`, `value: i32`).
 pub const LINUX_INPUT_EVENT_SIZE_64: usize = 24;
+
+/// Linux `EV_SYN` synchronization event type constant.
+pub const LINUX_EV_SYN: u16 = 0;
+
+/// Linux `SYN_DROPPED` event code indicating kernel ring-buffer overrun.
+pub const LINUX_SYN_DROPPED: u16 = 3;
 
 /// Linux `EV_KEY` event type constant.
 pub const LINUX_EV_KEY: u16 = 1;
@@ -112,11 +119,13 @@ pub const fn linux_keycode_to_hotkey(code: u16) -> Option<LinuxKeyTarget> {
     }
 }
 
-/// Stateful Linux `evdev` key-event decoder tracking active modifiers and
-/// forwarding primary key transitions directly into [`GlobalHotkeyRouter`].
+/// Stateful Linux `evdev` key-event decoder tracking individual physical
+/// modifier scancodes (so releasing Left-Ctrl while holding Right-Ctrl keeps
+/// `Modifier::Ctrl` active), recovering from `SYN_DROPPED`, and forwarding
+/// primary key transitions directly into [`GlobalHotkeyRouter`].
 #[derive(Debug, Default, Clone)]
 pub struct LinuxEvdevKeyDecoder {
-    held_modifiers: BTreeSet<Modifier>,
+    held_modifier_codes: BTreeSet<u16>,
 }
 
 impl LinuxEvdevKeyDecoder {
@@ -125,9 +134,21 @@ impl LinuxEvdevKeyDecoder {
         Self::default()
     }
 
+    /// Clear all held modifier state (invoked automatically on `SYN_DROPPED`
+    /// or manually on focus/device recovery).
+    pub fn reset(&mut self) {
+        self.held_modifier_codes.clear();
+    }
+
     #[must_use]
     pub fn active_modifiers(&self) -> Vec<Modifier> {
-        self.held_modifiers.iter().copied().collect()
+        let mut mods = BTreeSet::new();
+        for &code in &self.held_modifier_codes {
+            if let Some(LinuxKeyTarget::Modifier(modifier)) = linux_keycode_to_hotkey(code) {
+                mods.insert(modifier);
+            }
+        }
+        mods.into_iter().collect()
     }
 
     /// Process a decoded [`LinuxInputEvent`] and feed any resulting
@@ -138,18 +159,22 @@ impl LinuxEvdevKeyDecoder {
         now: Instant,
         router: &mut GlobalHotkeyRouter,
     ) -> Option<HotkeyEvent> {
+        if ev.event_type == LINUX_EV_SYN && ev.code == LINUX_SYN_DROPPED {
+            self.reset();
+            return None;
+        }
         if ev.event_type != LINUX_EV_KEY {
             return None;
         }
         let target = linux_keycode_to_hotkey(ev.code)?;
         match target {
-            LinuxKeyTarget::Modifier(modifier) => {
+            LinuxKeyTarget::Modifier(_) => {
                 match ev.value {
                     1 | 2 => {
-                        self.held_modifiers.insert(modifier);
+                        self.held_modifier_codes.insert(ev.code);
                     }
                     0 => {
-                        self.held_modifiers.remove(&modifier);
+                        self.held_modifier_codes.remove(&ev.code);
                     }
                     _ => {}
                 }

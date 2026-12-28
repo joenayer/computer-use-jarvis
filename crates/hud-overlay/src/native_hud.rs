@@ -1,15 +1,16 @@
 //! Native OS HUD overlay driver:
 //! - Structured versioned JSONL IPC envelope (`HudIpcEnvelope`) for native
 //!   desktop overlay helpers (Wayland layer-shell, Windows layered window, macOS NSPanel)
-//! - ANSI-safe single-line terminal status-bar renderer
+//! - Full ANSI/C1/BiDi sanitization of both `rendered_line` and structured `HudState` fields
+//! - Suppression of redundant no-op dodge/restore emissions
 //! - Non-invasive display/overlay capability probe.
 
 use crate::dodge::{DodgeOutcome, HudAnchor, HudLayout, ScreenRect};
 use crate::surface::{
     DpiScale, HudOverlayFrame, HudOverlaySurface, ManagedHudOverlay, OverlayPlatform,
-    detect_overlay_platform,
+    detect_overlay_platform, sanitize_hud_text,
 };
-use crate::{HudSink, HudState, LatencyTelemetry};
+use crate::{HudSink, HudState, LatencyTelemetry, StopReceipt};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 
@@ -42,6 +43,56 @@ pub struct HudIpcEnvelope {
     pub rendered_line: String,
 }
 
+/// Sanitize every string field inside [`HudState`] through [`sanitize_hud_text`]
+/// so JSONL IPC consumers never receive unsanitized ANSI/C1/BiDi escapes or
+/// unbounded strings.
+#[must_use]
+pub fn sanitize_hud_state(state: &HudState) -> HudState {
+    match state {
+        HudState::Idle => HudState::Idle,
+        HudState::Listening => HudState::Listening,
+        HudState::Routing { transcript } => HudState::Routing {
+            transcript: sanitize_hud_text(transcript),
+        },
+        HudState::Executing { layer, summary } => HudState::Executing {
+            layer: sanitize_hud_text(layer),
+            summary: sanitize_hud_text(summary),
+        },
+        HudState::Aborted => HudState::Aborted,
+        HudState::Stopped { receipt } => HudState::Stopped {
+            receipt: StopReceipt {
+                reason: sanitize_hud_text(&receipt.reason),
+                done: receipt.done.iter().map(|s| sanitize_hud_text(s)).collect(),
+                queued: receipt
+                    .queued
+                    .iter()
+                    .map(|s| sanitize_hud_text(s))
+                    .collect(),
+                uncertain: receipt
+                    .uncertain
+                    .iter()
+                    .map(|s| sanitize_hud_text(s))
+                    .collect(),
+            },
+        },
+        HudState::CaptchaHandoff { challenge } => HudState::CaptchaHandoff {
+            challenge: sanitize_hud_text(challenge),
+        },
+        HudState::FirstFramePreview {
+            target_window,
+            masked_regions,
+        } => HudState::FirstFramePreview {
+            target_window: sanitize_hud_text(target_window),
+            masked_regions: *masked_regions,
+        },
+        HudState::Dodged { anchor } => HudState::Dodged { anchor: *anchor },
+        HudState::TemporarilyHidden => HudState::TemporarilyHidden,
+        HudState::Blocked { reason } => HudState::Blocked {
+            reason: sanitize_hud_text(reason),
+        },
+    }
+}
+
 /// Non-invasive snapshot of host OS HUD overlay capabilities.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NativeHudCapabilities {
@@ -70,6 +121,7 @@ pub struct NativeHudDriver<W: Write> {
     overlay: ManagedHudOverlay,
     writer: W,
     mode: HudOutputMode,
+    emitted_seq: u64,
     write_errors: u64,
 }
 
@@ -80,14 +132,15 @@ impl<W: Write> NativeHudDriver<W> {
             overlay: ManagedHudOverlay::new(layout, dpi),
             writer,
             mode,
+            emitted_seq: 0,
             write_errors: 0,
         }
     }
 
-    /// Monotonic count of rendered/emitted HUD frames.
+    /// Monotonic sequence number of emitted HUD frames.
     #[must_use]
     pub const fn frame_seq(&self) -> u64 {
-        self.overlay.total_recorded()
+        self.emitted_seq
     }
 
     /// Count of non-fatal I/O write errors encountered while emitting frames.
@@ -101,19 +154,20 @@ impl<W: Write> NativeHudDriver<W> {
         let frame = self.overlay.current_frame();
         HudIpcEnvelope {
             schema_version: HUD_IPC_SCHEMA_VERSION,
-            frame_seq: self.overlay.total_recorded(),
+            frame_seq: self.emitted_seq,
             platform: self.overlay.platform(),
             anchor: frame.anchor,
             rect: frame.rect,
             visible: frame.visible,
             click_through: frame.click_through,
-            state: frame.state.clone(),
+            state: sanitize_hud_state(&frame.state),
             telemetry: frame.telemetry,
             rendered_line: frame.rendered_line.clone(),
         }
     }
 
     fn emit_current(&mut self) {
+        self.emitted_seq = self.emitted_seq.saturating_add(1);
         let res = match self.mode {
             HudOutputMode::JsonlIpc => {
                 let env = self.current_envelope();
@@ -153,12 +207,30 @@ impl<W: Write> HudOverlaySurface for NativeHudDriver<W> {
     }
 
     fn apply_dodge(&mut self, outcome: DodgeOutcome) {
+        let before = {
+            let f = self.overlay.current_frame();
+            (f.anchor, f.rect, f.visible, f.state.clone())
+        };
         self.overlay.apply_dodge(outcome);
-        self.emit_current();
+        let after = self.overlay.current_frame();
+        if (after.anchor, after.rect, after.visible, &after.state)
+            != (before.0, before.1, before.2, &before.3)
+        {
+            self.emit_current();
+        }
     }
 
     fn restore_anchor(&mut self) {
+        let before = {
+            let f = self.overlay.current_frame();
+            (f.anchor, f.rect, f.visible, f.state.clone())
+        };
         self.overlay.restore_anchor();
-        self.emit_current();
+        let after = self.overlay.current_frame();
+        if (after.anchor, after.rect, after.visible, &after.state)
+            != (before.0, before.1, before.2, &before.3)
+        {
+            self.emit_current();
+        }
     }
 }

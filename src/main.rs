@@ -14,7 +14,7 @@ use jarvis_context_router_mcp::{McpEndpointConfig, RouteDecision, route_input};
 use jarvis_hotkey_abort::global_hotkey::detect_hotkey_backend;
 use jarvis_hotkey_abort::native_driver::probe_native_hotkey_capabilities;
 use jarvis_hud_overlay::native_hud::probe_native_hud_capabilities;
-use jarvis_hud_overlay::surface::detect_overlay_platform;
+use jarvis_hud_overlay::surface::{detect_overlay_platform, sanitize_hud_text};
 use jarvis_hud_overlay::{ConsoleHudSink, HudSink, HudState, LatencyTelemetry};
 use std::io::BufReader;
 use std::path::Path;
@@ -90,7 +90,7 @@ fn main() -> ExitCode {
         } else {
             println!(
                 "{}: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={}",
-                report.suite_name,
+                sanitize_hud_text(&report.suite_name),
                 report.pass_at_1_pct,
                 report.pass_at_1_count,
                 report.total_tasks,

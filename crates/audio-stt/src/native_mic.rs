@@ -8,11 +8,25 @@ use crate::capture::{
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 use std::path::PathBuf;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 /// Maximum raw read chunk size per iteration (64 KiB) to bound memory usage
 /// while streaming live PCM from a microphone pipe.
 pub const MAX_PCM_READ_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum bounded time spent waiting for a killed capture child process to
+/// exit on drop.
+pub const DEFAULT_DROP_WAIT_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Poll interval while waiting for live microphone chunks so `is_aborted()` is
+/// evaluated within ~10 ms even if the audio device stalls.
+const LIVE_CHUNK_POLL_INTERVAL: Duration = Duration::from_millis(10);
+
+/// Bounded in-flight PCM chunk queue depth between reader thread and consumer.
+const LIVE_CHUNK_CHANNEL_CAPACITY: usize = 32;
 
 /// Structured command specification for capturing raw signed 16-bit
 /// little-endian PCM audio on the host OS without shell interpolation.
@@ -115,8 +129,27 @@ pub fn build_native_mic_command(
     })
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 /// Probe `PATH` for the native microphone capture binary associated with
-/// `backend` without spawning any process.
+/// `backend` without spawning any process. Skips empty/relative `PATH`
+/// segments and verifies executable permissions on Unix.
 #[must_use]
 pub fn probe_native_mic_binary(backend: AudioBackendKind) -> Option<PathBuf> {
     let program = match backend {
@@ -128,14 +161,17 @@ pub fn probe_native_mic_binary(backend: AudioBackendKind) -> Option<PathBuf> {
     };
     let path_var = std::env::var_os("PATH")?;
     for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
         let candidate = dir.join(program);
-        if candidate.is_file() {
+        if is_executable_file(&candidate) {
             return Some(candidate);
         }
         #[cfg(target_os = "windows")]
         {
             let exe = dir.join(format!("{program}.exe"));
-            if exe.is_file() {
+            if is_executable_file(&exe) {
                 return Some(exe);
             }
         }
@@ -143,9 +179,27 @@ pub fn probe_native_mic_binary(backend: AudioBackendKind) -> Option<PathBuf> {
     None
 }
 
+fn decode_pcm16_le_chunk(chunk: &[u8], carry_in: Option<u8>) -> (Vec<i16>, Option<u8>) {
+    if chunk.is_empty() {
+        return (Vec::new(), carry_in);
+    }
+    let mut slice = chunk;
+    let mut samples = Vec::with_capacity(chunk.len().div_ceil(2));
+    if let Some(prev) = carry_in {
+        samples.push(i16::from_le_bytes([prev, slice[0]]));
+        slice = &slice[1..];
+    }
+    let (pairs, rem) = slice.as_chunks::<2>();
+    for &pair in pairs {
+        samples.push(i16::from_le_bytes(pair));
+    }
+    let next_carry = rem.first().copied();
+    (samples, next_carry)
+}
+
 /// Streaming raw signed 16-bit little-endian PCM reader that handles odd-byte
-/// chunk boundaries, downmixes/resamples to 16 kHz mono [`PcmFrame`]s, enforces
-/// `AudioCaptureConfig::max_samples`, and honors an abort predicate.
+/// chunk boundaries atomically, downmixes/resamples to 16 kHz mono [`PcmFrame`]s,
+/// enforces `AudioCaptureConfig::max_samples`, and honors an abort predicate.
 pub struct Pcm16StreamCapture<R: Read> {
     reader: R,
     resampler: ResamplingPcmCapture,
@@ -173,6 +227,12 @@ impl<R: Read> Pcm16StreamCapture<R> {
     #[must_use]
     pub const fn total_emitted_samples(&self) -> usize {
         self.resampler.total_emitted_samples()
+    }
+
+    /// Inspect whether a single trailing odd byte is currently buffered.
+    #[must_use]
+    pub const fn has_carry_byte(&self) -> bool {
+        self.carry_byte.is_some()
     }
 
     /// Reset resampler buffers and byte carry state for a fresh utterance.
@@ -206,48 +266,49 @@ impl<R: Read> Pcm16StreamCapture<R> {
             if bytes_read == 0 {
                 break;
             }
-            let mut slice = &self.read_buf[..bytes_read];
-            let mut samples = Vec::with_capacity(bytes_read.div_ceil(2));
-
-            if let Some(prev) = self.carry_byte.take() {
-                samples.push(i16::from_le_bytes([prev, slice[0]]));
-                slice = &slice[1..];
-            }
-
-            let (pairs, rem) = slice.as_chunks::<2>();
-            for &pair in pairs {
-                samples.push(i16::from_le_bytes(pair));
-            }
-            if let Some(&tail) = rem.first() {
-                self.carry_byte = Some(tail);
-            }
-
+            let (samples, next_carry) =
+                decode_pcm16_le_chunk(&self.read_buf[..bytes_read], self.carry_byte);
             if !samples.is_empty() {
                 let mut frames = self.resampler.push_interleaved_i16(&samples)?;
                 out.append(&mut frames);
             }
+            // Commit carry_byte only after resampler succeeds so BufferOverflow
+            // leaves carry_byte and resampler state completely untouched.
+            self.carry_byte = next_carry;
         }
         Ok(out)
     }
 }
 
 /// Drop-guarded native OS microphone subprocess (`pw-record` / `arecord` /
-/// `ffmpeg` / `rec`) streaming live PCM16 frames directly into [`Pcm16StreamCapture`].
+/// `ffmpeg` / `rec`) streaming live PCM16 frames through a bounded background
+/// reader channel so `is_aborted()` interrupts within ~10 ms even on stalled
+/// audio devices.
 pub struct NativeMicProcess {
     spec: NativeMicBackendSpec,
+    resolved_binary: PathBuf,
     child: Child,
-    stream: Pcm16StreamCapture<ChildStdout>,
+    rx: Receiver<Result<Vec<u8>, String>>,
+    reader_thread: Option<JoinHandle<()>>,
+    resampler: ResamplingPcmCapture,
+    carry_byte: Option<u8>,
 }
 
 impl NativeMicProcess {
-    /// Spawn the native OS capture command directly via `Command::new`
-    /// (zero shell interpolation) and attach stdout to [`Pcm16StreamCapture`].
+    /// Spawn the native OS capture command directly via its verified absolute
+    /// path (zero shell interpolation, no relative `PATH` lookup).
     pub fn spawn(
         backend: AudioBackendKind,
         config: AudioCaptureConfig,
     ) -> Result<Self, AudioCaptureError> {
         let spec = build_native_mic_command(backend, &config)?;
-        let mut child = Command::new(&spec.program)
+        let resolved_binary = probe_native_mic_binary(backend).ok_or_else(|| {
+            AudioCaptureError::DeviceUnavailable(format!(
+                "capture binary '{}' not found in absolute PATH directories",
+                spec.program
+            ))
+        })?;
+        let mut child = Command::new(&resolved_binary)
             .args(&spec.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -256,18 +317,48 @@ impl NativeMicProcess {
             .map_err(|err| {
                 AudioCaptureError::DeviceUnavailable(format!(
                     "failed to spawn {}: {err}",
-                    spec.program
+                    resolved_binary.display()
                 ))
             })?;
-        let stdout = child.stdout.take().ok_or_else(|| {
+        let mut stdout = child.stdout.take().ok_or_else(|| {
             let _ = child.kill();
             let _ = child.wait();
             AudioCaptureError::DeviceUnavailable("capture process stdout unavailable".to_string())
         })?;
+
+        let frame_bytes = (config.input_sample_rate_hz as usize)
+            .saturating_mul(usize::from(config.channels))
+            .saturating_mul(usize::from(config.frame_ms))
+            .saturating_mul(2)
+            / 1000;
+        let chunk_bytes = frame_bytes.clamp(64, MAX_PCM_READ_CHUNK_BYTES);
+        let (tx, rx) = mpsc::sync_channel::<Result<Vec<u8>, String>>(LIVE_CHUNK_CHANNEL_CAPACITY);
+        let reader_thread = thread::spawn(move || {
+            let mut buf = vec![0u8; chunk_bytes];
+            loop {
+                match stdout.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if tx.send(Ok(buf[..n].to_vec())).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err.to_string()));
+                        break;
+                    }
+                }
+            }
+        });
+
         Ok(Self {
             spec,
+            resolved_binary,
             child,
-            stream: Pcm16StreamCapture::new(stdout, config),
+            rx,
+            reader_thread: Some(reader_thread),
+            resampler: ResamplingPcmCapture::new(config),
+            carry_byte: None,
         })
     }
 
@@ -276,22 +367,73 @@ impl NativeMicProcess {
         &self.spec
     }
 
-    /// Read up to `target_frames` live PCM frames, terminating early on abort.
+    #[must_use]
+    pub fn resolved_binary(&self) -> &std::path::Path {
+        &self.resolved_binary
+    }
+
+    /// Read at least `target_frames` live PCM frames (or fewer on EOF),
+    /// polling every 10 ms so `is_aborted()` interrupts stalled devices promptly.
     pub fn read_frames_until<F>(
         &mut self,
         target_frames: usize,
-        is_aborted: F,
+        mut is_aborted: F,
     ) -> Result<Vec<PcmFrame>, AudioCaptureError>
     where
         F: FnMut() -> bool,
     {
-        self.stream.read_frames_until(target_frames, is_aborted)
+        if is_aborted() {
+            return Err(AudioCaptureError::Aborted);
+        }
+        let mut out = Vec::new();
+        while out.len() < target_frames {
+            if is_aborted() {
+                return Err(AudioCaptureError::Aborted);
+            }
+            match self.rx.recv_timeout(LIVE_CHUNK_POLL_INTERVAL) {
+                Ok(Ok(chunk)) => {
+                    let (samples, next_carry) = decode_pcm16_le_chunk(&chunk, self.carry_byte);
+                    if !samples.is_empty() {
+                        let mut frames = self.resampler.push_interleaved_i16(&samples)?;
+                        out.append(&mut frames);
+                    }
+                    self.carry_byte = next_carry;
+                }
+                Ok(Err(err)) => {
+                    return Err(AudioCaptureError::DeviceUnavailable(format!(
+                        "pcm stream read error: {err}"
+                    )));
+                }
+                Err(RecvTimeoutError::Timeout) => continue,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        Ok(out)
+    }
+
+    /// Terminate the capture child process and wait up to `timeout` for exit.
+    pub fn stop_with_timeout(&mut self, timeout: Duration) {
+        let _ = self.child.kill();
+        let deadline = Instant::now() + timeout;
+        loop {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(5));
+                }
+            }
+        }
     }
 }
 
 impl Drop for NativeMicProcess {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        self.stop_with_timeout(DEFAULT_DROP_WAIT_TIMEOUT);
+        // Drop the reader handle without blocking forever if the OS pipe
+        // remains held by an uninterruptible process.
+        let _ = self.reader_thread.take();
     }
 }
