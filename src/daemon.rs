@@ -64,22 +64,22 @@ impl VoiceSteerQueue {
     }
 
     /// Validate, sanitize, and enqueue a mid-task voice steering utterance.
-    /// Fails closed on blank input, control characters, oversized utterances,
-    /// or when the queue has reached [`MAX_STEER_QUEUE`].
-    pub fn push(&self, utterance: impl Into<String>) -> Result<(), String> {
-        let raw = utterance.into();
+    /// Fails closed on oversized raw input, control characters (before trimming),
+    /// blank input, or when the queue has reached [`MAX_STEER_QUEUE`].
+    pub fn push(&self, utterance: impl AsRef<str>) -> Result<(), String> {
+        let raw = utterance.as_ref();
+        if raw.len() > MAX_STEER_UTTERANCE_BYTES {
+            return Err(format!(
+                "steer utterance ({} bytes) exceeds limit ({MAX_STEER_UTTERANCE_BYTES} bytes)",
+                raw.len()
+            ));
+        }
+        if raw.chars().any(char::is_control) {
+            return Err("steer utterance must not contain control characters".to_string());
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("steer utterance must not be empty".to_string());
-        }
-        if trimmed.len() > MAX_STEER_UTTERANCE_BYTES {
-            return Err(format!(
-                "steer utterance ({} bytes) exceeds limit ({MAX_STEER_UTTERANCE_BYTES} bytes)",
-                trimmed.len()
-            ));
-        }
-        if trimmed.chars().any(char::is_control) {
-            return Err("steer utterance must not contain control characters".to_string());
         }
         let mut queue = self
             .inner
@@ -573,15 +573,29 @@ impl<T: McpTransport> ContextSnapshotProvider for McpContextProvider<T> {
     }
 }
 
-struct SyncDaemonPostCapture<F>(F);
+struct SyncDaemonPostCapture<F> {
+    f: F,
+    latest: Option<UiFrameSnapshot>,
+}
+
+impl<F> SyncDaemonPostCapture<F> {
+    const fn new(f: F) -> Self {
+        Self { f, latest: None }
+    }
+}
 
 impl<F> AsyncPostCapture for SyncDaemonPostCapture<F>
 where
     F: FnMut() -> UiFrameSnapshot,
 {
     fn capture_post(&mut self, _before_frame_seq: u64) -> PostCaptureFuture<'_> {
-        let snap = (self.0)();
+        let snap = (self.f)();
+        self.latest = Some(snap.clone());
         Box::pin(std::future::ready(Ok((snap, None))))
+    }
+
+    fn latest_post_context(&self) -> Option<(UiFrameSnapshot, Option<String>)> {
+        self.latest.clone().map(|snap| (snap, None))
     }
 }
 
@@ -589,18 +603,45 @@ struct LiveContextPostCapture<'p, C> {
     provider: &'p mut C,
     now_ms: u64,
     highest_seq: u64,
+    post_count: u64,
+    latest: Option<(UiFrameSnapshot, Option<String>)>,
 }
 
 impl<C: ContextSnapshotProvider> AsyncPostCapture for LiveContextPostCapture<'_, C> {
     fn capture_post(&mut self, before_frame_seq: u64) -> PostCaptureFuture<'_> {
         self.highest_seq = self.highest_seq.max(before_frame_seq).saturating_add(1);
+        self.post_count = self.post_count.saturating_add(1);
         let target_seq = self.highest_seq;
-        let post_now_ms = self.now_ms.saturating_add(10);
+        let post_now_ms = self
+            .now_ms
+            .saturating_add(self.post_count.saturating_mul(10));
         Box::pin(async move {
             let (mut snap, dom) = self.provider.capture_after_with_dom(post_now_ms).await?;
             snap.frame_seq = snap.frame_seq.max(target_seq);
+            self.latest = Some((snap.clone(), dom.clone()));
             Ok((snap, dom))
         })
+    }
+
+    fn latest_post_context(&self) -> Option<(UiFrameSnapshot, Option<String>)> {
+        self.latest.clone()
+    }
+}
+
+fn refresh_context_from_post<PC: AsyncPostCapture + ?Sized>(
+    base: &LiveContextSnapshot,
+    post_capture: &PC,
+) -> LiveContextSnapshot {
+    let Some((snap, dom)) = post_capture.latest_post_context() else {
+        return base.clone();
+    };
+    LiveContextSnapshot {
+        window_title: snap.active_window,
+        raw_snapshot: dom.unwrap_or_else(|| base.raw_snapshot.clone()),
+        url: snap.url.or_else(|| base.url.clone()),
+        active_tab_id: snap.active_tab_id.or_else(|| base.active_tab_id.clone()),
+        captured_at_ms: base.captured_at_ms.max(snap.captured_at_ms),
+        vision_tokens_used: base.vision_tokens_used,
     }
 }
 
@@ -620,6 +661,17 @@ struct L2PlanExecution<'a> {
     controls: &'a [VisibleControl],
     focus: &'a FocusExpectation,
     approved_step: Option<(usize, &'a str)>,
+}
+
+struct ApprovedL2Plan<'a> {
+    steps: &'a [PlannedL2Step],
+    ui_ctxs: &'a [Option<TargetUiContext>],
+    confirm_step_idx: usize,
+    prompt: &'a str,
+    approval_token: &'a str,
+    ctx: &'a LiveContextSnapshot,
+    controls: &'a [VisibleControl],
+    focus: &'a FocusExpectation,
 }
 
 /// Auditable per-tick outcome emitted by [`JarvisDaemon::step_tick`].
@@ -852,6 +904,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         match outcome {
             OrchestratorOutcome::Aborted { receipt } => {
                 self.pending_confirmation = None;
+                self.steer_queue.clear();
                 self.metrics.aborts = self.metrics.aborts.saturating_add(1);
                 DaemonTurnOutcome::Aborted { receipt }
             }
@@ -964,7 +1017,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
     where
         F: FnMut() -> UiFrameSnapshot,
     {
-        let mut sync_post = SyncDaemonPostCapture(post_capture);
+        let mut sync_post = SyncDaemonPostCapture::new(post_capture);
         self.step_tick_with_async_post(ctx, &mut sync_post).await
     }
 
@@ -984,6 +1037,8 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             provider: ctx_provider,
             now_ms,
             highest_seq: self.pipeline.current_frame_seq(),
+            post_count: 0,
+            latest: None,
         };
         let outcome = self
             .step_tick_with_async_post(&before_ctx, &mut live_post)
@@ -1012,6 +1067,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         let chunk = match self.pipeline.poll_voice_chunk()? {
             VoicePollResult::Aborted => {
                 self.pending_confirmation = None;
+                self.steer_queue.clear();
                 let aborted = self
                     .pipeline
                     .emit_aborted(window_title, raw_snapshot, now_ms)
@@ -1026,6 +1082,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     active_tab_id,
                     now_ms,
                 ) {
+                    self.steer_queue.clear();
                     return Ok(DaemonTurnOutcome::ConfirmationExpired {
                         reason: expired_reason,
                     });
@@ -1040,6 +1097,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             if let Some(expired_reason) =
                 self.check_pending_expiry(window_title, raw_snapshot, url, active_tab_id, now_ms)
             {
+                self.steer_queue.clear();
                 return Ok(DaemonTurnOutcome::ConfirmationExpired {
                     reason: expired_reason,
                 });
@@ -1057,6 +1115,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             match classify_confirmation_intent(&chunk.text, &expected_phrase, chunk.is_final) {
                 VoiceConfirmationIntent::Deny => {
                     self.pending_confirmation = None;
+                    self.steer_queue.clear();
                     self.metrics.confirmations_denied =
                         self.metrics.confirmations_denied.saturating_add(1);
                     self.pipeline.orchestrator_mut().render_idle_hud();
@@ -1064,6 +1123,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 }
                 VoiceConfirmationIntent::Unrelated => {
                     self.pending_confirmation = None;
+                    self.steer_queue.clear();
                     self.metrics.confirmations_unrelated =
                         self.metrics.confirmations_unrelated.saturating_add(1);
                     self.pipeline.orchestrator_mut().render_idle_hud();
@@ -1083,6 +1143,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     {
                         Ok(tok) => tok,
                         Err(reason) => {
+                            self.steer_queue.clear();
                             self.metrics.confirmations_expired =
                                 self.metrics.confirmations_expired.saturating_add(1);
                             self.pipeline.orchestrator_mut().render_idle_hud();
@@ -1126,6 +1187,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                                 self.metrics.confirmations_approved =
                                     self.metrics.confirmations_approved.saturating_add(1);
                             }
+                            self.steer_queue.clear();
                             return Ok(self.record_outcome_and_map(outcome, None, ctx));
                         }
                         PendingActionKind::PlannedL2Plan {
@@ -1134,123 +1196,21 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                             confirm_step_idx,
                             prompt,
                         } => {
-                            if steps.len() != ui_ctxs.len() || confirm_step_idx >= steps.len() {
-                                self.metrics.confirmations_expired =
-                                    self.metrics.confirmations_expired.saturating_add(1);
-                                self.pipeline.orchestrator_mut().render_idle_hud();
-                                return Ok(DaemonTurnOutcome::ConfirmationExpired {
-                                    reason: "pending L2 plan state invalid before approval"
-                                        .to_string(),
-                                });
-                            }
-                            let mut fresh_ui_ctxs = Vec::with_capacity(steps.len());
-                            for (step, expected_ctx) in steps.iter().zip(ui_ctxs.iter()) {
-                                let fresh_ctx = match resolve_l2_ui_context(&step.call, &controls) {
-                                    Ok(c) => c,
-                                    Err(reason) => {
-                                        self.metrics.confirmations_expired =
-                                            self.metrics.confirmations_expired.saturating_add(1);
-                                        self.pipeline.orchestrator_mut().render_idle_hud();
-                                        return Ok(DaemonTurnOutcome::ConfirmationExpired {
-                                            reason,
-                                        });
-                                    }
-                                };
-                                if &fresh_ctx != expected_ctx {
-                                    self.metrics.confirmations_expired =
-                                        self.metrics.confirmations_expired.saturating_add(1);
-                                    self.pipeline.orchestrator_mut().render_idle_hud();
-                                    return Ok(DaemonTurnOutcome::ConfirmationExpired {
-                                        reason: "L2 target control context changed before approval"
-                                            .to_string(),
-                                    });
-                                }
-                                fresh_ui_ctxs.push(fresh_ctx);
-                            }
-
-                            if steps.len() == 1 {
-                                let before = self.build_before_frame(
-                                    window_title,
-                                    raw_snapshot,
-                                    url,
-                                    active_tab_id,
-                                    now_ms,
-                                );
-                                let input = TurnInput {
-                                    chunk: TranscriptChunk {
-                                        text: steps[0].call.tool.clone(),
-                                        is_final: true,
-                                        stability_ms: u32::MAX,
-                                    },
-                                    raw_snapshot,
-                                    controls: &controls,
-                                    target_rect: None,
-                                    expected_focus: &focus,
-                                    before_frame: &before,
-                                    now_ms,
-                                    approval_token: Some(approval_token.as_str()),
-                                };
-                                let outcome = self
-                                    .pipeline
-                                    .orchestrator_mut()
-                                    .dispatch_planned_l2_call_async_post(
-                                        &steps[0].call,
-                                        fresh_ui_ctxs[0].as_ref(),
-                                        &input,
-                                        steps[0].force_confirmation,
-                                        &[],
-                                        post_capture,
-                                    )
-                                    .await;
-                                if matches!(outcome, OrchestratorOutcome::Executed { .. }) {
-                                    self.metrics.confirmations_approved =
-                                        self.metrics.confirmations_approved.saturating_add(1);
-                                }
-                                return Ok(self.record_outcome_and_map(outcome, None, ctx));
-                            }
-
-                            let approved_exec = self
-                                .execute_l2_plan(
-                                    L2PlanExecution {
-                                        plan: &steps,
-                                        resolved_ui_ctxs: &fresh_ui_ctxs,
+                            return self
+                                .handle_approved_l2_plan(
+                                    ApprovedL2Plan {
+                                        steps: &steps,
+                                        ui_ctxs: &ui_ctxs,
+                                        confirm_step_idx,
                                         prompt: &prompt,
+                                        approval_token: &approval_token,
                                         ctx,
                                         controls: &controls,
                                         focus: &focus,
-                                        approved_step: Some((
-                                            confirm_step_idx,
-                                            approval_token.as_str(),
-                                        )),
                                     },
                                     post_capture,
                                 )
                                 .await;
-                            match approved_exec {
-                                L2PlanOutcome::Finished(outcome) => return Ok(outcome),
-                                L2PlanOutcome::SteerRequested {
-                                    steps_completed,
-                                    utterance,
-                                } => {
-                                    self.metrics.mid_task_steers =
-                                        self.metrics.mid_task_steers.saturating_add(1);
-                                    let steer_chunk = TranscriptChunk {
-                                        text: utterance.clone(),
-                                        is_final: true,
-                                        stability_ms: u32::MAX,
-                                    };
-                                    let inner = self
-                                        .route_with_steering(
-                                            steer_chunk,
-                                            ctx,
-                                            post_capture,
-                                            1,
-                                            vec![(steps_completed, utterance)],
-                                        )
-                                        .await?;
-                                    return Ok(inner);
-                                }
-                            }
                         }
                     }
                 }
@@ -1259,6 +1219,151 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
 
         self.route_with_steering(chunk, ctx, post_capture, 0, Vec::new())
             .await
+    }
+
+    async fn handle_approved_l2_plan<PC>(
+        &mut self,
+        approved: ApprovedL2Plan<'_>,
+        post_capture: &mut PC,
+    ) -> Result<DaemonTurnOutcome, String>
+    where
+        PC: AsyncPostCapture + ?Sized,
+    {
+        let ApprovedL2Plan {
+            steps,
+            ui_ctxs,
+            confirm_step_idx,
+            prompt,
+            approval_token,
+            ctx,
+            controls,
+            focus,
+        } = approved;
+
+        if steps.len() != ui_ctxs.len() || confirm_step_idx >= steps.len() {
+            self.steer_queue.clear();
+            self.metrics.confirmations_expired =
+                self.metrics.confirmations_expired.saturating_add(1);
+            self.pipeline.orchestrator_mut().render_idle_hud();
+            return Ok(DaemonTurnOutcome::ConfirmationExpired {
+                reason: "pending L2 plan state invalid before approval".to_string(),
+            });
+        }
+        let mut fresh_ui_ctxs = Vec::with_capacity(steps.len());
+        for (step, expected_ctx) in steps.iter().zip(ui_ctxs.iter()) {
+            let fresh_ctx = match resolve_l2_ui_context(&step.call, controls) {
+                Ok(c) => c,
+                Err(reason) => {
+                    self.steer_queue.clear();
+                    self.metrics.confirmations_expired =
+                        self.metrics.confirmations_expired.saturating_add(1);
+                    self.pipeline.orchestrator_mut().render_idle_hud();
+                    return Ok(DaemonTurnOutcome::ConfirmationExpired { reason });
+                }
+            };
+            if &fresh_ctx != expected_ctx {
+                self.steer_queue.clear();
+                self.metrics.confirmations_expired =
+                    self.metrics.confirmations_expired.saturating_add(1);
+                self.pipeline.orchestrator_mut().render_idle_hud();
+                return Ok(DaemonTurnOutcome::ConfirmationExpired {
+                    reason: "L2 target control context changed before approval".to_string(),
+                });
+            }
+            fresh_ui_ctxs.push(fresh_ctx);
+        }
+
+        if steps.len() == 1 {
+            if let Some(steer_text) = self.steer_queue.pop()
+                && let Some(kw) = contains_barge_in(&steer_text)
+            {
+                let aborted = self.pipeline.orchestrator_mut().abort_with_queued(
+                    &format!("mid-task voice barge-in (`{kw}`)"),
+                    &[steps[0].call.tool.as_str()],
+                );
+                return Ok(self.record_outcome_and_map(aborted, None, ctx));
+            }
+            let before = self.build_before_frame(
+                ctx.window_title.as_str(),
+                ctx.raw_snapshot.as_str(),
+                ctx.url.as_deref(),
+                ctx.active_tab_id.as_deref(),
+                ctx.captured_at_ms,
+            );
+            let input = TurnInput {
+                chunk: TranscriptChunk {
+                    text: steps[0].call.tool.clone(),
+                    is_final: true,
+                    stability_ms: u32::MAX,
+                },
+                raw_snapshot: ctx.raw_snapshot.as_str(),
+                controls,
+                target_rect: None,
+                expected_focus: focus,
+                before_frame: &before,
+                now_ms: ctx.captured_at_ms,
+                approval_token: Some(approval_token),
+            };
+            let outcome = self
+                .pipeline
+                .orchestrator_mut()
+                .dispatch_planned_l2_call_async_post(
+                    &steps[0].call,
+                    fresh_ui_ctxs[0].as_ref(),
+                    &input,
+                    steps[0].force_confirmation,
+                    &[],
+                    post_capture,
+                )
+                .await;
+            if matches!(outcome, OrchestratorOutcome::Executed { .. }) {
+                self.metrics.confirmations_approved =
+                    self.metrics.confirmations_approved.saturating_add(1);
+            }
+            self.steer_queue.clear();
+            return Ok(self.record_outcome_and_map(outcome, None, ctx));
+        }
+
+        let approved_exec = self
+            .execute_l2_plan(
+                L2PlanExecution {
+                    plan: steps,
+                    resolved_ui_ctxs: &fresh_ui_ctxs,
+                    prompt,
+                    ctx,
+                    controls,
+                    focus,
+                    approved_step: Some((confirm_step_idx, approval_token)),
+                },
+                post_capture,
+            )
+            .await;
+        match approved_exec {
+            L2PlanOutcome::Finished(outcome) => {
+                self.steer_queue.clear();
+                Ok(outcome)
+            }
+            L2PlanOutcome::SteerRequested {
+                steps_completed,
+                utterance,
+            } => {
+                let refreshed_ctx = refresh_context_from_post(ctx, post_capture);
+                self.metrics.mid_task_steers = self.metrics.mid_task_steers.saturating_add(1);
+                let steer_chunk = TranscriptChunk {
+                    text: utterance.clone(),
+                    is_final: true,
+                    stability_ms: u32::MAX,
+                };
+                self.route_with_steering(
+                    steer_chunk,
+                    &refreshed_ctx,
+                    post_capture,
+                    1,
+                    vec![(steps_completed, utterance)],
+                )
+                .await
+            }
+        }
     }
 
     async fn route_with_steering<PC>(
@@ -1272,20 +1377,21 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
     where
         PC: AsyncPostCapture + ?Sized,
     {
-        let window_title = ctx.window_title.as_str();
-        let raw_snapshot = ctx.raw_snapshot.as_str();
-        let url = ctx.url.as_deref();
-        let active_tab_id = ctx.active_tab_id.as_deref();
-        let now_ms = ctx.captured_at_ms;
-        let controls = parse_snapshot_controls(raw_snapshot);
-        let focus = FocusExpectation {
-            window_title: Some(window_title.to_string()),
-            tab_id: active_tab_id.map(str::to_string),
-        };
-
+        let mut active_ctx = ctx.clone();
         let mut current_chunk = initial_chunk;
 
         let final_outcome = loop {
+            let window_title = active_ctx.window_title.as_str();
+            let raw_snapshot = active_ctx.raw_snapshot.as_str();
+            let url = active_ctx.url.as_deref();
+            let active_tab_id = active_ctx.active_tab_id.as_deref();
+            let now_ms = active_ctx.captured_at_ms;
+            let controls = parse_snapshot_controls(raw_snapshot);
+            let focus = FocusExpectation {
+                window_title: Some(window_title.to_string()),
+                tab_id: active_tab_id.map(str::to_string),
+            };
+
             let utterance_text = current_chunk.text.clone();
             let before =
                 self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
@@ -1313,7 +1419,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 break self.record_outcome_and_map(
                     outcome,
                     Some(PendingActionKind::VoiceUtterance(utterance_text)),
-                    ctx,
+                    &active_ctx,
                 );
             };
 
@@ -1324,7 +1430,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     .pipeline
                     .emit_aborted(window_title, raw_snapshot, now_ms)
                     .await;
-                break self.record_outcome_and_map(aborted, None, ctx);
+                break self.record_outcome_and_map(aborted, None, &active_ctx);
             }
 
             let plan = match self
@@ -1339,7 +1445,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                             .pipeline
                             .emit_aborted(window_title, raw_snapshot, now_ms)
                             .await;
-                        break self.record_outcome_and_map(aborted, None, ctx);
+                        break self.record_outcome_and_map(aborted, None, &active_ctx);
                     }
                     self.metrics.blocked = self.metrics.blocked.saturating_add(1);
                     break DaemonTurnOutcome::Blocked {
@@ -1435,13 +1541,17 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         post_capture,
                     )
                     .await;
-                let pending_kind = Some(PendingActionKind::PlannedL2Plan {
+                let pending_kind = matches!(
+                    confirm_out,
+                    OrchestratorOutcome::ConfirmationRequired { .. }
+                )
+                .then_some(PendingActionKind::PlannedL2Plan {
                     steps: plan,
                     ui_ctxs: resolved_ui_ctxs,
                     confirm_step_idx: confirm_idx,
                     prompt,
                 });
-                break self.record_outcome_and_map(confirm_out, pending_kind, ctx);
+                break self.record_outcome_and_map(confirm_out, pending_kind, &active_ctx);
             }
 
             match self
@@ -1450,7 +1560,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         plan: &plan,
                         resolved_ui_ctxs: &resolved_ui_ctxs,
                         prompt: &prompt,
-                        ctx,
+                        ctx: &active_ctx,
                         controls: &controls,
                         focus: &focus,
                         approved_step: None,
@@ -1472,6 +1582,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                             ),
                         };
                     }
+                    active_ctx = refresh_context_from_post(&active_ctx, post_capture);
                     steer_depth = steer_depth.saturating_add(1);
                     self.metrics.mid_task_steers = self.metrics.mid_task_steers.saturating_add(1);
                     steer_trail.push((steps_completed, utterance.clone()));
@@ -1483,6 +1594,10 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 }
             }
         };
+
+        // Drain any remaining queued utterances at turn completion so stale
+        // steers or barge-ins can never leak into a subsequent unrelated turn.
+        self.steer_queue.clear();
 
         if matches!(final_outcome, DaemonTurnOutcome::Aborted { .. }) {
             return Ok(final_outcome);
@@ -1591,16 +1706,20 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 }
                 OrchestratorOutcome::Aborted { receipt } => {
                     self.pending_confirmation = None;
+                    self.steer_queue.clear();
                     self.metrics.aborts = self.metrics.aborts.saturating_add(1);
                     return L2PlanOutcome::Finished(DaemonTurnOutcome::Aborted { receipt });
                 }
                 other => {
-                    let pending_kind = Some(PendingActionKind::PlannedL2Plan {
-                        steps: plan[idx..].to_vec(),
-                        ui_ctxs: resolved_ui_ctxs[idx..].to_vec(),
-                        confirm_step_idx: 0,
-                        prompt: prompt.to_string(),
-                    });
+                    let pending_kind =
+                        matches!(other, OrchestratorOutcome::ConfirmationRequired { .. }).then(
+                            || PendingActionKind::PlannedL2Plan {
+                                steps: plan[idx..].to_vec(),
+                                ui_ctxs: resolved_ui_ctxs[idx..].to_vec(),
+                                confirm_step_idx: 0,
+                                prompt: prompt.to_string(),
+                            },
+                        );
                     return L2PlanOutcome::Finished(self.record_outcome_and_map(
                         other,
                         pending_kind,

@@ -39,6 +39,13 @@ pub type PostCaptureFuture<'a> =
 /// after each dispatch and retry attempt.
 pub trait AsyncPostCapture {
     fn capture_post(&mut self, before_frame_seq: u64) -> PostCaptureFuture<'_>;
+
+    /// Return the most recently captured post-action `(UiFrameSnapshot, Option<String>)`
+    /// when tracked by the provider, enabling mid-task voice steering to ground
+    /// against fresh DOM/window/URL state rather than the pre-turn snapshot.
+    fn latest_post_context(&self) -> Option<PostCaptureFrame> {
+        None
+    }
 }
 
 struct SyncPostCapture<F>(F);
