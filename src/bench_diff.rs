@@ -5,6 +5,8 @@
 //! deltas against a fresh run, evaluates configurable [`RegressionThresholds`],
 //! and renders sanitized Markdown diff tables for CI and Skydive Index tracking.
 
+#[cfg(unix)]
+use crate::bench_live::unix_no_follow_nonblock_flags;
 use crate::bench_live::{
     LiveBenchReport, MAX_BENCH_TRIALS, sanitize_markdown_cell, validate_safe_file_path,
 };
@@ -20,45 +22,6 @@ pub const MAX_BASELINE_REPORT_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Floating-point comparison tolerance preventing IEEE-754 boundary false positives.
 const FLOAT_EPS: f64 = 1e-9;
-
-#[cfg(unix)]
-const fn unix_no_follow_nonblock_flags() -> i32 {
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    {
-        // O_NOFOLLOW (0o100_000 = 0x8000) | O_NONBLOCK (0o004_000 = 0x800)
-        0o100_000 | 0o004_000
-    }
-    #[cfg(all(
-        target_os = "linux",
-        not(any(target_arch = "aarch64", target_arch = "arm"))
-    ))]
-    {
-        // O_NOFOLLOW (0o400_000 = 0x20000) | O_NONBLOCK (0o004_000 = 0x800)
-        0o400_000 | 0o004_000
-    }
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    ))]
-    {
-        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
-        0x0100 | 0x0004
-    }
-    #[cfg(not(any(
-        target_os = "linux",
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "netbsd",
-        target_os = "openbsd"
-    )))]
-    {
-        0
-    }
-}
 
 /// Errors returned when loading a baseline report or evaluating regression gates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,16 +87,20 @@ impl Default for RegressionThresholds {
 }
 
 impl RegressionThresholds {
-    /// Validate threshold bounds (fail-closed on `NaN`, `Inf`, negative drops, or ratio `< 1.0`).
+    /// Validate threshold bounds (fail-closed on `NaN`, `Inf`, out-of-range drops, or ratio `< 1.0`).
     pub fn validate(&self) -> Result<(), BenchDiffError> {
-        if !self.max_pass_at_1_drop_pp.is_finite() || self.max_pass_at_1_drop_pp < 0.0 {
+        if !self.max_pass_at_1_drop_pp.is_finite()
+            || !(0.0..=100.0).contains(&self.max_pass_at_1_drop_pp)
+        {
             return Err(BenchDiffError::InvalidThreshold(
-                "max_pass_at_1_drop_pp must be finite and >= 0.0".to_string(),
+                "max_pass_at_1_drop_pp must be finite in 0.0..=100.0".to_string(),
             ));
         }
-        if !self.max_pass_all_drop_pp.is_finite() || self.max_pass_all_drop_pp < 0.0 {
+        if !self.max_pass_all_drop_pp.is_finite()
+            || !(0.0..=100.0).contains(&self.max_pass_all_drop_pp)
+        {
             return Err(BenchDiffError::InvalidThreshold(
-                "max_pass_all_drop_pp must be finite and >= 0.0".to_string(),
+                "max_pass_all_drop_pp must be finite in 0.0..=100.0".to_string(),
             ));
         }
         if let Some(ratio) = self.max_p95_latency_ratio

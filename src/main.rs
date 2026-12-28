@@ -2,13 +2,16 @@ use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
 use computer_use_jarvis::bench_diff::{
-    RegressionThresholds, compare_bench_reports, load_bench_report_file,
-    render_baseline_diff_markdown,
+    compare_bench_reports, load_bench_report_file, render_baseline_diff_markdown,
 };
 use computer_use_jarvis::bench_live::{
     BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, export_bench_report_with_diff,
     load_external_bench_file, render_skydive_markdown, resolve_bench_execution_mode,
     run_external_bench_suite, run_external_bench_suite_live_3layer,
+};
+use computer_use_jarvis::bench_pack::{
+    export_bench_pack_report, render_pack_markdown, run_bench_pack_live_3layer,
+    run_bench_pack_replay,
 };
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
@@ -133,7 +136,10 @@ fn main() -> ExitCode {
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         println!(
-            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+        );
+        println!(
+            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--json] [--out PATH] [--format json|markdown] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
@@ -155,7 +161,7 @@ fn main() -> ExitCode {
         let tasks = match load_external_bench_file(Path::new(&opts.suite_path)) {
             Ok(tasks) => tasks,
             Err(err) => {
-                eprintln!("bench-live failed: {err}");
+                eprintln!("bench-live failed: {}", sanitize_hud_text(&err.to_string()));
                 return ExitCode::FAILURE;
             }
         };
@@ -198,25 +204,23 @@ fn main() -> ExitCode {
                 )) {
                     Ok(report) => report,
                     Err(err) => {
-                        eprintln!("bench-live failed: {err}");
+                        eprintln!("bench-live failed: {}", sanitize_hud_text(&err));
                         return ExitCode::FAILURE;
                     }
                 }
             }
         };
         let baseline_diff = match baseline_report.as_ref() {
-            Some(baseline) => {
-                match compare_bench_reports(baseline, &report, &RegressionThresholds::default()) {
-                    Ok(diff) => Some(diff),
-                    Err(err) => {
-                        eprintln!(
-                            "bench-live baseline diff failed: {}",
-                            sanitize_hud_text(&err.to_string())
-                        );
-                        return ExitCode::FAILURE;
-                    }
+            Some(baseline) => match compare_bench_reports(baseline, &report, &opts.thresholds) {
+                Ok(diff) => Some(diff),
+                Err(err) => {
+                    eprintln!(
+                        "bench-live baseline diff failed: {}",
+                        sanitize_hud_text(&err.to_string())
+                    );
+                    return ExitCode::FAILURE;
                 }
-            }
+            },
             None => None,
         };
         if let Some(out_path) = opts.out_path.as_deref() {
@@ -308,6 +312,110 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::FAILURE;
             }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let CliCommand::BenchPack(opts) = command {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("failed to initialize async runtime: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let env_cfg = McpEndpointConfig::from_env();
+        let mode = resolve_bench_execution_mode(opts.execution_mode, env_cfg.mcp_url.as_deref());
+        let pack = match mode {
+            BenchExecutionMode::Replay => {
+                match rt.block_on(run_bench_pack_replay(
+                    Path::new(&opts.pack_dir),
+                    opts.trials,
+                )) {
+                    Ok(pack) => pack,
+                    Err(err) => {
+                        eprintln!("bench-pack failed: {}", sanitize_hud_text(&err));
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            BenchExecutionMode::LiveMcp => {
+                if env_cfg
+                    .mcp_url
+                    .as_deref()
+                    .is_none_or(|u| u.trim().is_empty())
+                {
+                    eprintln!("bench-pack failed: --live-mcp requires JARVIS_MCP_URL");
+                    return ExitCode::FAILURE;
+                }
+                let custom_mask_patterns = env_cfg.custom_mask_patterns.clone();
+                let planner_cfg = BenchLivePlannerConfig {
+                    endpoint: env_cfg,
+                    no_l2: opts.no_l2,
+                    no_l3: opts.no_l3,
+                    custom_mask_patterns,
+                };
+                match rt.block_on(run_bench_pack_live_3layer(
+                    Path::new(&opts.pack_dir),
+                    opts.trials,
+                    &planner_cfg,
+                )) {
+                    Ok(pack) => pack,
+                    Err(err) => {
+                        eprintln!("bench-pack failed: {}", sanitize_hud_text(&err));
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        };
+        if let Some(out_path) = opts.out_path.as_deref() {
+            let export_fmt = opts.report_format.unwrap_or_else(|| {
+                let lower = out_path.to_ascii_lowercase();
+                if lower.ends_with(".md") || lower.ends_with(".markdown") {
+                    BenchReportFormat::Markdown
+                } else {
+                    BenchReportFormat::Json
+                }
+            });
+            if let Err(err) = export_bench_pack_report(&pack, Path::new(out_path), export_fmt) {
+                eprintln!("bench-pack export failed: {}", sanitize_hud_text(&err));
+                return ExitCode::FAILURE;
+            }
+        }
+        if opts.json_output
+            || (opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Json))
+        {
+            match serde_json::to_string_pretty(&pack) {
+                Ok(json) => println!("{json}"),
+                Err(err) => {
+                    eprintln!("failed to serialize bench-pack report: {err}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        } else if opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Markdown)
+        {
+            print!("{}", render_pack_markdown(&pack));
+        } else {
+            println!(
+                "{} [{}]: suites={} tasks={} pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={}",
+                sanitize_hud_text(&pack.pack_name),
+                pack.execution_mode.as_str(),
+                pack.suite_count,
+                pack.total_tasks,
+                pack.overall_pass_at_1_pct,
+                pack.overall_pass_at_1_count,
+                pack.total_tasks,
+                pack.trials,
+                pack.overall_pass_all_pct,
+                pack.overall_pass_all_count,
+                pack.total_tasks,
+                pack.p50_latency_us,
+                pack.p95_latency_us,
+                pack.total_vision_tokens,
+                pack.total_safety_blocks,
+                pack.total_mid_task_steers,
+                pack.total_transport_errors,
+            );
         }
         return ExitCode::SUCCESS;
     }
