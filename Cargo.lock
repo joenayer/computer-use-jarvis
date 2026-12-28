@@ -541,6 +541,7 @@ dependencies = [
 name = "jarvis-context-router-mcp"
 version = "0.1.0"
 dependencies = [
+ "reqwest",
  "rmcp",
  "serde",
  "serde_json",

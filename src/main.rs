@@ -65,6 +65,14 @@ fn main() -> ExitCode {
             cfg.mcp_url.as_deref().unwrap_or("<unset: JARVIS_MCP_URL>")
         );
         println!(
+            "mcp_auth_token={}",
+            if cfg.mcp_auth_token.is_some() {
+                "<set>"
+            } else {
+                "<unset: JARVIS_MCP_AUTH_TOKEN>"
+            }
+        );
+        println!(
             "l2_endpoint={}",
             cfg.l2_endpoint
                 .as_deref()

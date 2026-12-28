@@ -2,25 +2,32 @@
 //! `computer-use-mini` with fail-closed safety, target-bound single-use confirmation
 //! gating, and pre-action focus/idempotency verification.
 
+use crate::config::McpEndpointConfig;
 use crate::safety::{
     ConfirmationChallenge, ConfirmationGate, SafetyVerdict, TargetUiContext,
     compute_action_fingerprint, compute_origin_bound_fingerprint, evaluate_tool_call,
     guard_tool_call,
 };
+use crate::url_resolver::{PinnedEndpoint, resolve_and_pin_endpoint};
 use crate::verifier::{ActionVerifier, FocusExpectation, PreActionFailure, UiFrameSnapshot};
 use crate::{DeltaContext, McpToolCall};
 use rmcp::ServiceExt;
 use rmcp::model::CallToolRequestParams;
 use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::StreamableHttpClientTransport;
+use rmcp::transport::streamable_http_client::StreamableHttpClientTransportConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::time::Duration;
 
 /// Default maximum frame age (ms) enforced by [`GuardedMcpClient`].
 pub const DEFAULT_MAX_FRAME_AGE_MS: u64 = 1_500;
+
+/// Default connect timeout enforced on live `rmcp` Streamable HTTP connections.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Normalized text result returned by an MCP tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,17 +92,107 @@ pub trait McpTransport: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<McpToolOutput, McpError>> + Send + '_>>;
 }
 
-/// Live Streamable HTTP MCP client backed by `rmcp 3.17.0` (`default-features = false`).
+/// Connection options for [`RmcpStreamableClient::connect_with_options`].
+#[derive(Clone, PartialEq, Eq)]
+pub struct RmcpConnectOptions {
+    /// Optional Bearer token (without the `Bearer ` prefix); redacted in `Debug`.
+    pub auth_token: Option<String>,
+    /// TCP/TLS connect timeout for the DNS-pinned HTTP client.
+    pub connect_timeout: Duration,
+    /// Allow stateless Streamable HTTP servers that do not require an SSE session.
+    pub allow_stateless: bool,
+}
+
+impl Default for RmcpConnectOptions {
+    fn default() -> Self {
+        Self {
+            auth_token: None,
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            allow_stateless: true,
+        }
+    }
+}
+
+impl fmt::Debug for RmcpConnectOptions {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RmcpConnectOptions")
+            .field(
+                "auth_token",
+                &self.auth_token.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("connect_timeout", &self.connect_timeout)
+            .field("allow_stateless", &self.allow_stateless)
+            .finish()
+    }
+}
+
+/// Build a hardened `reqwest::Client` with DNS-pinned connect-time addresses,
+/// redirects disabled (blocking redirect SSRF), proxy bypass disabled, and an
+/// explicit connect timeout.
+pub fn build_pinned_http_client(
+    pinned: &PinnedEndpoint,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, McpError> {
+    reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .connect_timeout(connect_timeout)
+        .resolve_to_addrs(&pinned.endpoint.host, &pinned.pinned_addrs)
+        .build()
+        .map_err(|e| McpError::Transport(format!("failed to build pinned HTTP client: {e}")))
+}
+
+/// Live Streamable HTTP MCP client backed by `rmcp 3.17.0` (`default-features = false`)
+/// with DNS-pinned IP validation at connect time.
 pub struct RmcpStreamableClient {
     service: RunningService<RoleClient, ()>,
 }
 
 impl RmcpStreamableClient {
-    /// Connect to a `computer-use-mini` Streamable HTTP MCP endpoint (e.g. `JARVIS_MCP_URL`).
+    /// Connect to a `computer-use-mini` Streamable HTTP MCP endpoint with default
+    /// DNS-pinned safety options.
     pub async fn connect(uri: impl Into<String>) -> Result<Self, McpError> {
-        let transport = StreamableHttpClientTransport::from_uri(uri.into());
+        Self::connect_with_options(uri, RmcpConnectOptions::default()).await
+    }
+
+    /// Connect to a `computer-use-mini` Streamable HTTP MCP endpoint after validating
+    /// the URL, resolving and pinning its IP addresses against SSRF/DNS-rebinding,
+    /// disabling redirects/proxies, and applying optional Bearer auth.
+    pub async fn connect_with_options(
+        uri: impl Into<String>,
+        options: RmcpConnectOptions,
+    ) -> Result<Self, McpError> {
+        let uri_str = uri.into();
+        let pinned = resolve_and_pin_endpoint(&uri_str)
+            .await
+            .map_err(|e| McpError::Transport(format!("endpoint validation failed: {e}")))?;
+        let http_client = build_pinned_http_client(&pinned, options.connect_timeout)?;
+
+        let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(pinned.endpoint.url);
+        transport_cfg.allow_stateless = options.allow_stateless;
+        if let Some(token) = options
+            .auth_token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+        {
+            transport_cfg = transport_cfg.auth_header(token);
+        }
+
+        let transport = StreamableHttpClientTransport::with_client(http_client, transport_cfg);
         let service = ().serve(transport).await.map_err(|e| McpError::Transport(e.to_string()))?;
         Ok(Self { service })
+    }
+
+    /// Connect using [`McpEndpointConfig`] (`JARVIS_MCP_URL` and optional `JARVIS_MCP_AUTH_TOKEN`).
+    pub async fn connect_from_config(cfg: &McpEndpointConfig) -> Result<Self, McpError> {
+        let url = cfg.mcp_url.as_deref().ok_or_else(|| {
+            McpError::InvalidArguments("JARVIS_MCP_URL is not configured".to_string())
+        })?;
+        let options = RmcpConnectOptions {
+            auth_token: cfg.mcp_auth_token.clone(),
+            ..RmcpConnectOptions::default()
+        };
+        Self::connect_with_options(url, options).await
     }
 }
 
@@ -175,6 +272,24 @@ pub struct GuardedMcpClient<T: McpTransport> {
     transport: T,
     gate: ConfirmationGate,
     verifier: ActionVerifier,
+}
+
+impl GuardedMcpClient<RmcpStreamableClient> {
+    /// Connect a live DNS-pinned `rmcp 3.17.0` Streamable HTTP client wrapped in
+    /// [`GuardedMcpClient`] with fail-closed safety and pre-action verification.
+    pub async fn connect_rmcp(
+        uri: impl Into<String>,
+        options: RmcpConnectOptions,
+    ) -> Result<Self, McpError> {
+        let transport = RmcpStreamableClient::connect_with_options(uri, options).await?;
+        Ok(Self::new(transport))
+    }
+
+    /// Connect a live DNS-pinned `GuardedMcpClient` from [`McpEndpointConfig`].
+    pub async fn connect_from_config(cfg: &McpEndpointConfig) -> Result<Self, McpError> {
+        let transport = RmcpStreamableClient::connect_from_config(cfg).await?;
+        Ok(Self::new(transport))
+    }
 }
 
 impl<T: McpTransport> GuardedMcpClient<T> {

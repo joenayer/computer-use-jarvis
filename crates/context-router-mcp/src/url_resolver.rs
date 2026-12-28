@@ -10,7 +10,7 @@ use crate::McpToolCall;
 use serde_json::json;
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 const NAV_PREFIXES: &[&str] = &["navigate to ", "browse to ", "go to ", "visit ", "open "];
 
@@ -200,6 +200,42 @@ fn is_forbidden_v4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
         || is_cgnat_v4(v4)
 }
 
+fn is_forbidden_v6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
+    if !allow_loopback && v6.is_loopback() {
+        return true;
+    }
+    let segs = v6.segments();
+    let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
+    let is_ipv4_compat = segs[..6] == [0; 6] && !v6.is_loopback();
+    if v6.is_unspecified()
+        || v6.is_multicast()
+        || is_link_local
+        || is_ula
+        || is_nat64
+        || is_ipv4_compat
+    {
+        return true;
+    }
+    if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+        return is_forbidden_v4(mapped_v4, false);
+    }
+    false
+}
+
+/// Returns `true` if `ip` belongs to a forbidden SSRF/internal range
+/// (RFC 1918, CGNAT `100.64.0.0/10`, link-local, unspecified, broadcast,
+/// multicast, IPv6 ULA `fc00::/7`, NAT64 `64:ff9b::/96`, IPv4-compat,
+/// IPv4-mapped private/loopback, and loopback when `allow_loopback` is `false`).
+#[must_use]
+pub fn is_forbidden_ip_addr(ip: IpAddr, allow_loopback: bool) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_forbidden_v4(v4, allow_loopback),
+        IpAddr::V6(v6) => is_forbidden_v6(v6, allow_loopback),
+    }
+}
+
 fn is_forbidden_ip_host(host: &str) -> bool {
     let trimmed = host
         .strip_prefix('[')
@@ -212,25 +248,123 @@ fn is_forbidden_ip_host(host: &str) -> bool {
         return is_forbidden_v4(v4, true);
     }
     if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
-        let segs = v6.segments();
-        let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
-        let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-        let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
-        let is_ipv4_compat = segs[..6] == [0; 6] && !v6.is_loopback();
-        if v6.is_unspecified()
-            || v6.is_multicast()
-            || is_link_local
-            || is_ula
-            || is_nat64
-            || is_ipv4_compat
-        {
-            return true;
-        }
-        if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-            return is_forbidden_v4(mapped_v4, false);
-        }
+        return is_forbidden_v6(v6, true);
     }
     false
+}
+
+/// Parsed and validated MCP endpoint URL ready for DNS resolution and IP pinning.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedEndpoint {
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub is_loopback: bool,
+}
+
+/// MCP endpoint paired with DNS-validated, connect-time pinned socket addresses.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PinnedEndpoint {
+    pub endpoint: ValidatedEndpoint,
+    pub pinned_addrs: Vec<SocketAddr>,
+}
+
+/// Validate an MCP endpoint URL (`https://` or loopback `http://`) and extract
+/// normalized scheme, host, port, and loopback status for DNS pinning.
+pub fn validate_mcp_endpoint_url(url: &str) -> Result<ValidatedEndpoint, UrlResolveError> {
+    let safe_url = validate_safe_url(url)?;
+    let (scheme_raw, rest) = safe_url
+        .split_once(':')
+        .ok_or_else(|| UrlResolveError::InvalidUrl("missing URL scheme".to_string()))?;
+    let scheme = scheme_raw.to_ascii_lowercase();
+    let after_slashes = rest
+        .strip_prefix("//")
+        .ok_or_else(|| UrlResolveError::InvalidUrl("malformed URL authority".to_string()))?;
+    let authority = extract_authority(after_slashes);
+    let (host, port_opt) = parse_authority(authority)?;
+    let default_port = if scheme == "https" { 443 } else { 80 };
+    let port = port_opt.unwrap_or(default_port);
+    let is_loopback = is_exact_loopback_host(host);
+    let host = host.to_string();
+    Ok(ValidatedEndpoint {
+        url: safe_url,
+        scheme,
+        host,
+        port,
+        is_loopback,
+    })
+}
+
+/// Validate every resolved DNS address for `endpoint` and return pinned
+/// [`SocketAddr`] entries normalized to `endpoint.port`.
+///
+/// Fails closed if `resolved` is empty or if ANY resolved address violates the
+/// endpoint's loopback or public-only IP policy (blocking DNS rebinding).
+pub fn filter_and_pin_addrs(
+    endpoint: &ValidatedEndpoint,
+    resolved: &[SocketAddr],
+) -> Result<Vec<SocketAddr>, UrlResolveError> {
+    if resolved.is_empty() {
+        return Err(UrlResolveError::InvalidUrl(format!(
+            "DNS resolution returned no addresses for `{}`",
+            endpoint.host
+        )));
+    }
+
+    let mut pinned = Vec::with_capacity(resolved.len());
+    for addr in resolved {
+        let ip = addr.ip();
+        if endpoint.is_loopback {
+            let strict_loopback = match ip {
+                IpAddr::V4(v4) => v4.is_loopback(),
+                IpAddr::V6(v6) => v6.is_loopback(),
+            };
+            if !strict_loopback {
+                return Err(UrlResolveError::InvalidUrl(format!(
+                    "loopback endpoint `{}` resolved to non-loopback IP `{ip}`",
+                    endpoint.host
+                )));
+            }
+        } else if is_forbidden_ip_addr(ip, false) {
+            return Err(UrlResolveError::InvalidUrl(format!(
+                "endpoint `{}` resolved to forbidden IP `{ip}`",
+                endpoint.host
+            )));
+        }
+
+        let normalized = SocketAddr::new(ip, endpoint.port);
+        if !pinned.contains(&normalized) {
+            pinned.push(normalized);
+        }
+    }
+
+    Ok(pinned)
+}
+
+/// Validate an MCP endpoint URL, resolve its host via DNS, and pin validated IPs
+/// at connect time to prevent DNS-rebinding SSRF.
+pub async fn resolve_and_pin_endpoint(url: &str) -> Result<PinnedEndpoint, UrlResolveError> {
+    let endpoint = validate_mcp_endpoint_url(url)?;
+    let resolved: Vec<SocketAddr> = if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
+        vec![SocketAddr::new(ip, endpoint.port)]
+    } else {
+        tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+            .await
+            .map_err(|e| {
+                UrlResolveError::InvalidUrl(format!(
+                    "DNS lookup failed for `{}`: {e}",
+                    endpoint.host
+                ))
+            })?
+            .collect()
+    };
+
+    let pinned_addrs = filter_and_pin_addrs(&endpoint, &resolved)?;
+    Ok(PinnedEndpoint {
+        endpoint,
+        pinned_addrs,
+    })
 }
 
 /// Validate that a URL uses an allowed scheme (`https://` or loopback `http://`)
