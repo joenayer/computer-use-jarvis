@@ -161,6 +161,12 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if effective_thresholds.fail_on_removed_suite {
+            eprintln!(
+                "bench-live thresholds policy failed: fail_on_removed_suite is only valid with --bench-pack"
+            );
+            return ExitCode::FAILURE;
+        }
         let baseline_report = match opts.compare_baseline.as_deref() {
             Some(path) => match load_bench_report_file(Path::new(path)) {
                 Ok(report) => Some(report),

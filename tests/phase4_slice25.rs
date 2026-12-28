@@ -323,13 +323,156 @@ fn binary_cli_enforces_checked_in_policy_file_and_ci_uses_thresholds_file() {
     assert!(!bad.status.success());
     let stderr = String::from_utf8_lossy(&bad.stderr);
     assert!(
-        stderr.contains("thresholds policy") || stderr.contains("invalid baseline"),
-        "expected policy load error, got: {stderr}"
+        stderr.contains("thresholds policy") && !stderr.contains("baseline report"),
+        "expected clean thresholds policy error without baseline wording, got: {stderr}"
     );
 
     // 4. CI workflow uses --thresholds-file baselines/replay_pack_policy.json
     let ci_yml = fs::read_to_string(".github/workflows/ci.yml").expect("read ci.yml");
     assert!(ci_yml.contains("--thresholds-file baselines/replay_pack_policy.json"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bench_live_rejects_fail_on_removed_suite_from_thresholds_file() {
+    let bin = env!("CARGO_BIN_EXE_computer-use-jarvis");
+    let out = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            "baselines/replay_pack_t2.json",
+            "--thresholds-file",
+            "baselines/replay_pack_policy.json",
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run bench-live with pack policy");
+    assert!(
+        !out.status.success(),
+        "expected --bench-live to reject fail_on_removed_suite=true from policy file"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("fail_on_removed_suite is only valid with --bench-pack"),
+        "expected explicit fail_on_removed_suite error, got: {stderr}"
+    );
+}
+
+#[test]
+fn binary_cli_override_relaxes_failing_policy_and_legacy_cli_options_deserialize() {
+    let bin = env!("CARGO_BIN_EXE_computer-use-jarvis");
+    let dir = temp_dir("cli_override_e2e");
+
+    // Create a baseline where skybench_core has a lower pass@1/pass^2 or higher latency?
+    // Even simpler: export a fresh replay report, mutate baseline pass@1 to 100% while
+    // keeping a strict policy with max_p95_latency_ratio=1.000 against a baseline with p95=1us
+    // (current replay p95 is >1us), so policy alone FAILS and CLI --max-p95-ratio 100000.0 PASSES.
+    let base_path = dir.join("base_live.json");
+    let export = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--out",
+            base_path.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("export live baseline");
+    assert!(
+        export.status.success(),
+        "export failed: {}",
+        String::from_utf8_lossy(&export.stderr)
+    );
+
+    let mut base_json: serde_json::Value =
+        serde_json::from_slice(&fs::read(&base_path).unwrap()).expect("parse exported baseline");
+    base_json["p50_latency_us"] = serde_json::json!(1);
+    base_json["p95_latency_us"] = serde_json::json!(1);
+    fs::write(&base_path, serde_json::to_vec_pretty(&base_json).unwrap()).unwrap();
+
+    let strict_policy = dir.join("strict_p95.json");
+    fs::write(&strict_policy, r#"{"max_p95_latency_ratio": 1.0}"#).unwrap();
+
+    // Policy alone must FAIL
+    let fail = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().unwrap(),
+            "--thresholds-file",
+            strict_policy.to_str().unwrap(),
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run with strict p95 policy");
+    assert!(
+        !fail.status.success(),
+        "expected strict p95 policy to fail against 1us baseline"
+    );
+
+    // Same policy + CLI --max-p95-ratio override must PASS
+    let pass = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().unwrap(),
+            "--thresholds-file",
+            strict_policy.to_str().unwrap(),
+            "--max-p95-ratio",
+            "1000000.0",
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run with CLI p95 override");
+    assert!(
+        pass.status.success(),
+        "expected CLI override to relax policy; stderr={}",
+        String::from_utf8_lossy(&pass.stderr)
+    );
+
+    // Legacy serde(default) backwards-compat for BenchLiveCliOptions & BenchPackCliOptions
+    let legacy_live = r#"{
+        "suite_path": "suites/skybench_core.jsonl",
+        "trials": 2,
+        "json_output": false,
+        "execution_mode": null,
+        "no_l2": false,
+        "no_l3": false
+    }"#;
+    let parsed_live: computer_use_jarvis::runtime::BenchLiveCliOptions =
+        serde_json::from_str(legacy_live).expect("deserialize legacy BenchLiveCliOptions");
+    assert_eq!(parsed_live.thresholds_file, None);
+    assert!(parsed_live.threshold_overrides.is_empty());
+
+    let legacy_pack = r#"{
+        "pack_dir": "suites",
+        "trials": 2,
+        "json_output": false,
+        "execution_mode": null,
+        "no_l2": false,
+        "no_l3": false
+    }"#;
+    let parsed_pack: computer_use_jarvis::runtime::BenchPackCliOptions =
+        serde_json::from_str(legacy_pack).expect("deserialize legacy BenchPackCliOptions");
+    assert_eq!(parsed_pack.thresholds_file, None);
+    assert!(parsed_pack.threshold_overrides.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
 }

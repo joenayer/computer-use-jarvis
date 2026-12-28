@@ -46,17 +46,17 @@ pub enum BenchDiffError {
 impl fmt::Display for BenchDiffError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPath(msg) => write!(f, "invalid baseline path: {msg}"),
-            Self::Io(msg) => write!(f, "baseline I/O error: {msg}"),
+            Self::InvalidPath(msg) => write!(f, "invalid path: {msg}"),
+            Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::FileTooLarge {
                 size_bytes,
                 limit_bytes,
             } => write!(
                 f,
-                "baseline report size {size_bytes} bytes exceeds cap of {limit_bytes} bytes"
+                "file size {size_bytes} bytes exceeds cap of {limit_bytes} bytes"
             ),
-            Self::InvalidJson(msg) => write!(f, "invalid baseline report JSON: {msg}"),
-            Self::InvalidReport(msg) => write!(f, "invalid baseline report: {msg}"),
+            Self::InvalidJson(msg) => write!(f, "invalid JSON: {msg}"),
+            Self::InvalidReport(msg) => write!(f, "invalid benchmark report: {msg}"),
             Self::IncompatibleReports(msg) => write!(f, "incompatible benchmark reports: {msg}"),
             Self::InvalidThreshold(msg) => write!(f, "invalid regression threshold: {msg}"),
         }
@@ -186,7 +186,10 @@ impl RegressionThresholds {
 /// policy file (`--thresholds-file <path.json>`).
 ///
 /// Only fields explicitly supplied on the command line are `Some(...)`; omitted
-/// fields preserve the value loaded from the policy file.
+/// fields preserve the value loaded from the policy file. On the CLI, boolean
+/// removal gates (`--fail-on-removed-category`, `--fail-on-removed-suite`,
+/// `--fail-on-removed-task`) are tighten-only (`Some(true)`) so ad-hoc CLI flags
+/// cannot accidentally disable a checked-in CI coverage gate.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ThresholdOverrides {
     #[serde(default)]
@@ -219,18 +222,7 @@ impl ThresholdOverrides {
     /// Returns `true` when no individual threshold flag was explicitly supplied.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.max_pass_at_1_drop_pp.is_none()
-            && self.max_pass_all_drop_pp.is_none()
-            && self.max_transport_error_increase.is_none()
-            && self.max_vision_token_increase.is_none()
-            && self.max_p95_latency_ratio.is_none()
-            && self.max_category_pass_at_1_drop_pp.is_none()
-            && self.max_category_pass_all_drop_pp.is_none()
-            && self.max_category_p95_latency_ratio.is_none()
-            && self.max_category_vision_token_increase.is_none()
-            && self.fail_on_removed_category.is_none()
-            && self.fail_on_removed_suite.is_none()
-            && self.fail_on_removed_task.is_none()
+        *self == Self::default()
     }
 
     /// Return a new [`RegressionThresholds`] starting from `base` and applying
