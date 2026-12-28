@@ -1,6 +1,9 @@
 use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
+use computer_use_jarvis::runtime::{
+    CliCommand, DaemonRuntimeConfig, parse_cli_args, run_live_daemon_with_notify,
+};
 use jarvis_audio_stt::capture::detect_default_input_backend;
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
 use jarvis_context_router_mcp::mcp_client::DEFAULT_CONNECT_TIMEOUT;
@@ -9,7 +12,10 @@ use jarvis_context_router_mcp::{McpEndpointConfig, RouteDecision, route_input};
 use jarvis_hotkey_abort::global_hotkey::detect_hotkey_backend;
 use jarvis_hud_overlay::surface::detect_overlay_platform;
 use jarvis_hud_overlay::{ConsoleHudSink, HudSink, HudState, LatencyTelemetry};
+use std::io::BufReader;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 fn sanitize_doctor_url(raw: &str) -> String {
@@ -27,16 +33,66 @@ fn sanitize_doctor_url(raw: &str) -> String {
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
+    let command = match parse_cli_args(&args) {
+        Ok(cmd) => cmd,
+        Err(err) => {
+            eprintln!("invalid arguments: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    if matches!(command, CliCommand::Help) {
         println!("computer-use-jarvis v{}", env!("CARGO_PKG_VERSION"));
         println!("Usage: computer-use-jarvis --demo <utterance or RIL command>");
+        println!(
+            "       computer-use-jarvis --daemon --stdin-voice [--max-turns N] [--confirmation-ttl-ms MS] [--max-l2-actions N] [--ptt-chord CHORD] [--json-hud] [--no-l2]"
+        );
         println!("       computer-use-jarvis --doctor");
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         return ExitCode::SUCCESS;
     }
 
-    if args[0] == "--live-check" {
+    if let CliCommand::Daemon(cli_opts) = command {
+        let runtime_cfg = DaemonRuntimeConfig::from_env_and_cli(cli_opts);
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("failed to initialize async runtime: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(tokio::sync::Notify::new());
+        let shutdown_signal = Arc::clone(&shutdown);
+        let notify_signal = Arc::clone(&shutdown_notify);
+        let res = rt.block_on(async move {
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    shutdown_signal.store(true, Ordering::Release);
+                    notify_signal.notify_waiters();
+                }
+            });
+            let reader = BufReader::new(std::io::stdin());
+            let stdout = std::io::stdout();
+            run_live_daemon_with_notify(&runtime_cfg, reader, stdout, shutdown, shutdown_notify)
+                .await
+        });
+        return match res {
+            Ok(summary) => {
+                if let Ok(json) = serde_json::to_string(&summary) {
+                    eprintln!("daemon_summary={json}");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(err) => {
+                eprintln!("daemon failed: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    if matches!(command, CliCommand::LiveCheck) {
         let cfg = McpEndpointConfig::from_env();
         let Some(mcp_url) = cfg.mcp_url.as_deref() else {
             eprintln!("live-check failed: JARVIS_MCP_URL is unset");
@@ -89,7 +145,7 @@ fn main() -> ExitCode {
         };
     }
 
-    if args[0] == "--bench" {
+    if matches!(command, CliCommand::Bench) {
         let rt = match tokio::runtime::Runtime::new() {
             Ok(rt) => rt,
             Err(err) => {
@@ -129,7 +185,7 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    if args[0] == "--doctor" {
+    if matches!(command, CliCommand::Doctor) {
         let cfg = McpEndpointConfig::from_env();
         let models = ModelPaths::from_env(ModelProfile::MoonshineBaseEnInt8);
         println!(
@@ -194,10 +250,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
-    let input = if args[0] == "--demo" {
-        args[1..].join(" ")
-    } else {
-        args.join(" ")
+    let input = match command {
+        CliCommand::Demo(text) => text,
+        _ => String::new(),
     };
 
     let start = Instant::now();
