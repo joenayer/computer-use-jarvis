@@ -61,6 +61,14 @@ impl Default for LiveSessionConfig {
     }
 }
 
+/// Outcome of draining hotkeys, audio frames, and streaming STT for one turn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VoicePollResult {
+    Aborted,
+    Waiting(String),
+    Chunk(TranscriptChunk),
+}
+
 /// Complete end-to-end live voice pipeline coordinating OS hotkeys, PCM audio
 /// capture, streaming STT, safety/routing orchestrator, and managed HUD overlay.
 #[derive(Debug)]
@@ -123,6 +131,17 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
     }
 
     #[must_use]
+    pub fn orchestrator_mut(&mut self) -> &mut JarvisOrchestrator<T, ManagedHudOverlay> {
+        &mut self.orchestrator
+    }
+
+    #[must_use]
+    pub fn next_frame_seq(&mut self) -> u64 {
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        self.frame_seq
+    }
+
+    #[must_use]
     pub fn abort_signal(&self) -> jarvis_hotkey_abort::AbortSignal {
         self.orchestrator.abort_signal()
     }
@@ -173,7 +192,9 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
         (saw_ptt_down, saw_ptt_up, false)
     }
 
-    async fn emit_aborted(
+    /// Emit a fail-closed `OrchestratorOutcome::Aborted` with a flushed STT session
+    /// and a populated `StopReceipt`.
+    pub async fn emit_aborted(
         &mut self,
         window_title: &str,
         raw_snapshot: &str,
@@ -192,7 +213,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
             active_window: window_title.to_string(),
             active_tab_id: None,
             url: None,
-            dom_hash: format!("len:{}", raw_snapshot.len()),
+            dom_hash: crate::daemon::snapshot_content_hash(raw_snapshot),
         };
         let after = before.clone();
         let input = TurnInput {
@@ -212,25 +233,9 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
         self.orchestrator.step_turn(&input, || after.clone()).await
     }
 
-    /// Execute one live voice turn:
-    /// 1. Drain pending OS hotkey events through [`GlobalHotkeyRouter`] and
-    ///    mirror them into [`JarvisOrchestrator::handle_hotkey`].
-    /// 2. If double-Esc abort fired, discard trailing queued hotkeys, flush STT
-    ///    with `aborted = true`, and return `OrchestratorOutcome::Aborted` with zero MCP calls.
-    /// 3. Read bounded PCM frames from `mic` into [`StreamingSttSession`],
-    ///    re-polling `hotkey_driver` on every frame for immediate mid-turn abort.
-    /// 4. Dispatch the resulting transcript chunk through [`JarvisOrchestrator::step_turn`]
-    ///    using the caller-supplied `post_capture` live snapshot provider.
-    pub async fn step_turn<F>(
-        &mut self,
-        window_title: &str,
-        raw_snapshot: &str,
-        now_ms: u64,
-        post_capture: F,
-    ) -> Result<OrchestratorOutcome, String>
-    where
-        F: FnMut() -> UiFrameSnapshot,
-    {
+    /// Poll hotkeys, audio frames, and streaming STT to produce the next
+    /// [`VoicePollResult`] without yet dispatching to the orchestrator.
+    pub fn poll_voice_chunk(&mut self) -> Result<VoicePollResult, String> {
         let max_hotkeys = self
             .config
             .max_hotkey_events_per_turn
@@ -246,13 +251,13 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
             || self.hotkey_router.abort_signal().is_aborted()
             || self.orchestrator.abort_signal().is_aborted();
         if is_aborted {
-            return Ok(self.emit_aborted(window_title, raw_snapshot, now_ms).await);
+            return Ok(VoicePollResult::Aborted);
         }
 
         if !saw_ptt_down && !self.hotkey_router.is_ptt_held() && self.stt.buffered_samples() == 0 {
-            return Ok(OrchestratorOutcome::Waiting {
-                reason: "awaiting push-to-talk".to_string(),
-            });
+            return Ok(VoicePollResult::Waiting(
+                "awaiting push-to-talk".to_string(),
+            ));
         }
 
         let mut latest_chunk = None;
@@ -265,7 +270,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
                 || self.hotkey_router.abort_signal().is_aborted()
                 || self.orchestrator.abort_signal().is_aborted()
             {
-                return Ok(self.emit_aborted(window_title, raw_snapshot, now_ms).await);
+                return Ok(VoicePollResult::Aborted);
             }
 
             let frame = self.mic.read_frame().map_err(|err| err.to_string())?;
@@ -289,9 +294,45 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
         }
 
         let Some(stt_chunk) = latest_chunk else {
-            return Ok(OrchestratorOutcome::Waiting {
-                reason: "no transcript chunk emitted".to_string(),
-            });
+            return Ok(VoicePollResult::Waiting(
+                "no transcript chunk emitted".to_string(),
+            ));
+        };
+
+        Ok(VoicePollResult::Chunk(TranscriptChunk {
+            text: stt_chunk.text,
+            is_final: stt_chunk.is_final,
+            stability_ms: stt_chunk.stability_ms,
+        }))
+    }
+
+    /// Execute one live voice turn:
+    /// 1. Drain pending OS hotkey events through [`GlobalHotkeyRouter`] and
+    ///    mirror them into [`JarvisOrchestrator::handle_hotkey`].
+    /// 2. If double-Esc abort fired, discard trailing queued hotkeys, flush STT
+    ///    with `aborted = true`, and return `OrchestratorOutcome::Aborted` with zero MCP calls.
+    /// 3. Read bounded PCM frames from `mic` into [`StreamingSttSession`],
+    ///    re-polling `hotkey_driver` on every frame for immediate mid-turn abort.
+    /// 4. Dispatch the resulting transcript chunk through [`JarvisOrchestrator::step_turn`]
+    ///    using the caller-supplied `post_capture` live snapshot provider.
+    pub async fn step_turn<F>(
+        &mut self,
+        window_title: &str,
+        raw_snapshot: &str,
+        now_ms: u64,
+        post_capture: F,
+    ) -> Result<OrchestratorOutcome, String>
+    where
+        F: FnMut() -> UiFrameSnapshot,
+    {
+        let chunk = match self.poll_voice_chunk()? {
+            VoicePollResult::Aborted => {
+                return Ok(self.emit_aborted(window_title, raw_snapshot, now_ms).await);
+            }
+            VoicePollResult::Waiting(reason) => {
+                return Ok(OrchestratorOutcome::Waiting { reason });
+            }
+            VoicePollResult::Chunk(chunk) => chunk,
         };
 
         let controls = parse_snapshot_controls(raw_snapshot);
@@ -306,14 +347,10 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
             active_window: window_title.to_string(),
             active_tab_id: None,
             url: None,
-            dom_hash: format!("len:{}", raw_snapshot.len()),
+            dom_hash: crate::daemon::snapshot_content_hash(raw_snapshot),
         };
         let input = TurnInput {
-            chunk: TranscriptChunk {
-                text: stt_chunk.text,
-                is_final: stt_chunk.is_final,
-                stability_ms: stt_chunk.stability_ms,
-            },
+            chunk,
             raw_snapshot,
             controls: &controls,
             target_rect: None,
