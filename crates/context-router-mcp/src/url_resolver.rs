@@ -183,7 +183,9 @@ fn extract_authority(after_slashes: &str) -> &str {
     &after_slashes[..end]
 }
 
-fn validate_safe_url(url: &str) -> Result<String, UrlResolveError> {
+/// Validate that a URL uses an allowed scheme (`https://` or loopback `http://`)
+/// and passes strict authority, port, userinfo, backslash, and punycode checks.
+pub fn validate_safe_url(url: &str) -> Result<String, UrlResolveError> {
     if url
         .chars()
         .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
