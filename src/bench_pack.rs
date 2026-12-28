@@ -705,6 +705,23 @@ fn derive_pack_category_rows_from_suites(suites: &[LiveBenchReport]) -> Vec<Benc
         .collect()
 }
 
+fn pack_has_shared_categories(
+    baseline_suites: &[LiveBenchReport],
+    current_suites: &[LiveBenchReport],
+) -> bool {
+    for suites in [baseline_suites, current_suites] {
+        let mut seen = HashSet::new();
+        for suite in suites {
+            for row in derive_category_rows_from_report(suite) {
+                if !seen.insert(row.label) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn derive_pack_category_rows(pack: &BenchPackReport) -> Vec<BenchBreakdownRow> {
     if !pack.category_breakdown.is_empty() {
         return pack.category_breakdown.clone();
@@ -750,9 +767,15 @@ pub fn compare_bench_pack_reports(
             added_suites.push((*name).to_string());
         }
     }
+    let has_shared_categories = pack_has_shared_categories(&baseline.suites, &current.suites);
     let suite_thresholds = RegressionThresholds {
         fail_on_removed_category: false,
         fail_on_removed_suite: false,
+        max_category_pass_all_drop_pp: if has_shared_categories {
+            thresholds.max_category_pass_all_drop_pp
+        } else {
+            None
+        },
         ..thresholds.clone()
     };
     for (name, base_suite) in &base_map {
@@ -844,6 +867,22 @@ pub fn compare_bench_pack_reports(
                 "pack suite {} was removed from benchmark pack",
                 sanitize_markdown_cell(suite)
             ));
+        }
+    }
+    if thresholds.fail_on_removed_task {
+        for suite_name in &removed_suites {
+            if let Some(base_suite) = base_map.get(suite_name.as_str()) {
+                let mut task_ids: Vec<&str> =
+                    base_suite.results.iter().map(|r| r.id.as_str()).collect();
+                task_ids.sort_unstable();
+                for task_id in task_ids {
+                    regression_reasons.push(format!(
+                        "suite {}: task {} was removed from benchmark suite",
+                        sanitize_markdown_cell(suite_name),
+                        sanitize_markdown_cell(task_id)
+                    ));
+                }
+            }
         }
     }
 

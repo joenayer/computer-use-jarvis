@@ -472,8 +472,9 @@ fn main() -> ExitCode {
         }
         if let Some(diff) = baseline_diff.as_ref() {
             let status = if diff.regressed { "REGRESSION" } else { "PASS" };
+            let removed_tasks: usize = diff.suite_diffs.iter().map(|s| s.removed_tasks.len()).sum();
             let summary_line = format!(
-                "pack-baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} suites_compared={} added_suites={} removed_suites={} added_cats={} removed_cats={}",
+                "pack-baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} suites_compared={} added_suites={} removed_suites={} added_cats={} removed_cats={} removed_tasks={}",
                 diff.pass_at_1_delta_pp,
                 diff.current_trials,
                 diff.pass_all_delta_pp,
@@ -486,6 +487,7 @@ fn main() -> ExitCode {
                 diff.removed_suites.len(),
                 diff.added_categories.len(),
                 diff.removed_categories.len(),
+                removed_tasks,
             );
             if opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Markdown) {
                 print!("{}", render_pack_baseline_diff_markdown(diff));

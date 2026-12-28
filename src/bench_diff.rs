@@ -287,6 +287,8 @@ pub(crate) fn validate_report_invariants(
         )));
     }
     let mut seen_ids = HashSet::with_capacity(report.results.len());
+    let mut actual_pass_at_1 = 0usize;
+    let mut actual_pass_all = 0usize;
     for res in &report.results {
         if res.id.trim().is_empty() {
             return Err(BenchDiffError::InvalidReport(format!(
@@ -299,6 +301,44 @@ pub(crate) fn validate_report_invariants(
                 sanitize_markdown_cell(&res.id)
             )));
         }
+        if res.pass_at_1 {
+            actual_pass_at_1 = actual_pass_at_1.saturating_add(1);
+        }
+        if res.pass_all {
+            actual_pass_all = actual_pass_all.saturating_add(1);
+        }
+    }
+    if actual_pass_at_1 != report.pass_at_1_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report pass_at_1_count ({}) does not match results ({actual_pass_at_1})",
+            report.pass_at_1_count
+        )));
+    }
+    if actual_pass_all != report.pass_all_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report pass_all_count ({}) does not match results ({actual_pass_all})",
+            report.pass_all_count
+        )));
+    }
+    let (expected_p1_pct, expected_pall_pct) = if report.total_tasks == 0 {
+        (0.0, 0.0)
+    } else {
+        (
+            (report.pass_at_1_count as f64 / report.total_tasks as f64) * 100.0,
+            (report.pass_all_count as f64 / report.total_tasks as f64) * 100.0,
+        )
+    };
+    if (report.pass_at_1_pct - expected_p1_pct).abs() > FLOAT_EPS {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report pass_at_1_pct ({}) does not match count/total ({expected_p1_pct})",
+            report.pass_at_1_pct
+        )));
+    }
+    if (report.pass_all_pct - expected_pall_pct).abs() > FLOAT_EPS {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report pass_all_pct ({}) does not match count/total ({expected_pall_pct})",
+            report.pass_all_pct
+        )));
     }
     if !report.category_breakdown.is_empty() {
         let expected_rows = derive_category_rows_from_results(&report.results);
