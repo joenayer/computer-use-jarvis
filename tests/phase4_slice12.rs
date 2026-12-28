@@ -608,6 +608,22 @@ async fn native_daemon_line_protocol_terminal_status_bar_and_stray_space_release
     assert!(!hud_text.trim_start().starts_with('{'));
 }
 
+struct CountingHudWriter {
+    inner: Vec<u8>,
+    writes: Arc<AtomicUsize>,
+}
+
+impl std::io::Write for CountingHudWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.writes.fetch_add(1, Ordering::SeqCst);
+        std::io::Write::write(&mut self.inner, buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        std::io::Write::flush(&mut self.inner)
+    }
+}
+
 #[tokio::test]
 async fn native_daemon_streams_live_events_without_eof_and_exits_on_shutdown_notify() {
     let (mcp_url, _recorded_tools, browser_act_calls) =
@@ -645,19 +661,23 @@ async fn native_daemon_streams_live_events_without_eof_and_exits_on_shutdown_not
     let stt = ScriptedTestStt::with_utterances(&["scroll down"]);
     let shutdown = Arc::new(AtomicBool::new(false));
     let notify = Arc::new(tokio::sync::Notify::new());
+    let hud_writes = Arc::new(AtomicUsize::new(0));
 
     let shutdown_bg = Arc::clone(&shutdown);
     let notify_bg = Arc::clone(&notify);
-    let calls_bg = Arc::clone(&browser_act_calls);
+    let hud_writes_bg = Arc::clone(&hud_writes);
 
     let daemon_task = tokio::spawn(async move {
-        let mut hud_out = Vec::new();
+        let hud_out = CountingHudWriter {
+            inner: Vec::new(),
+            writes: hud_writes_bg,
+        };
         run_native_daemon_with_drivers(
             &cfg,
             pcm_capture,
             NativeHotkeyEventStream::LineProtocol(reader),
             stt,
-            &mut hud_out,
+            hud_out,
             shutdown_bg,
             notify_bg,
         )
@@ -668,16 +688,17 @@ async fn native_daemon_streams_live_events_without_eof_and_exits_on_shutdown_not
     tx.send(b"DOWN Alt+Space\nUP Space\n".to_vec())
         .expect("send live hotkey turn");
 
-    // Wait for the live turn to execute BEFORE EOF.
+    // Wait for the live turn to finish (HUD render runs strictly after
+    // `turns_executed += 1`) BEFORE EOF.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while calls_bg.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+    while hud_writes.load(Ordering::SeqCst) == 0 && tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert_eq!(
-        calls_bg.load(Ordering::SeqCst),
-        1,
-        "turn must execute on live non-EOF stream"
+    assert!(
+        hud_writes.load(Ordering::SeqCst) >= 1,
+        "turn must complete and emit HUD on live non-EOF stream"
     );
+    assert_eq!(browser_act_calls.load(Ordering::SeqCst), 1);
 
     // Trigger Ctrl+C shutdown while `tx` is still open (no EOF).
     shutdown.store(true, Ordering::Release);
