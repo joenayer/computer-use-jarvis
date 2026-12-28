@@ -156,6 +156,27 @@ pub struct BenchPackCliOptions {
     pub filter: BenchTaskFilter,
 }
 
+/// CLI options for `--bench-diff <baseline.json> <current.json>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchDiffCliOptions {
+    pub baseline_path: String,
+    pub current_path: String,
+    #[serde(default)]
+    pub json_output: bool,
+    #[serde(default)]
+    pub diff_out_path: Option<String>,
+    #[serde(default)]
+    pub report_format: Option<BenchReportFormat>,
+    #[serde(default)]
+    pub thresholds_file: Option<String>,
+    #[serde(default)]
+    pub fail_on_regression: bool,
+    #[serde(default)]
+    pub thresholds: RegressionThresholds,
+    #[serde(default)]
+    pub threshold_overrides: ThresholdOverrides,
+}
+
 /// Top-level CLI command parsed from process arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
@@ -165,6 +186,7 @@ pub enum CliCommand {
     Bench,
     BenchLive(BenchLiveCliOptions),
     BenchPack(BenchPackCliOptions),
+    BenchDiff(BenchDiffCliOptions),
     Demo(String),
     Daemon(DaemonCliOptions),
 }
@@ -180,6 +202,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, CliError> {
         "--bench" => Ok(CliCommand::Bench),
         "--bench-live" => parse_bench_live_flags(&args[1..]).map(CliCommand::BenchLive),
         "--bench-pack" => parse_bench_pack_flags(&args[1..]).map(CliCommand::BenchPack),
+        "--bench-diff" => parse_bench_diff_flags(&args[1..]).map(CliCommand::BenchDiff),
         "--demo" => Ok(CliCommand::Demo(args[1..].join(" "))),
         "--daemon" => parse_daemon_flags(&args[1..]).map(CliCommand::Daemon),
         _ => Ok(CliCommand::Demo(args.join(" "))),
@@ -709,6 +732,343 @@ fn parse_bench_pack_flags(args: &[String]) -> Result<BenchPackCliOptions, CliErr
         threshold_overrides: common.threshold_overrides,
         filter: common.filter,
     })
+}
+
+fn parse_bench_diff_flags(args: &[String]) -> Result<BenchDiffCliOptions, CliError> {
+    let Some(baseline) = args.first() else {
+        return Err(CliError(
+            "missing baseline and current report paths after --bench-diff".to_string(),
+        ));
+    };
+    if baseline.starts_with('-') || baseline.trim().is_empty() {
+        return Err(CliError(
+            "expected baseline report JSON path after --bench-diff".to_string(),
+        ));
+    }
+    let Some(current) = args.get(1) else {
+        return Err(CliError(
+            "missing current report JSON path after --bench-diff <baseline.json>".to_string(),
+        ));
+    };
+    if current.starts_with('-') || current.trim().is_empty() {
+        return Err(CliError(
+            "expected current report JSON path after --bench-diff <baseline.json>".to_string(),
+        ));
+    }
+
+    let mut opts = BenchDiffCliOptions {
+        baseline_path: baseline.clone(),
+        current_path: current.clone(),
+        json_output: false,
+        diff_out_path: None,
+        report_format: None,
+        thresholds_file: None,
+        fail_on_regression: false,
+        thresholds: RegressionThresholds::default(),
+        threshold_overrides: ThresholdOverrides::default(),
+    };
+    let mut idx = 2usize;
+    let mut pass_at_1_drop_set = false;
+    let mut pass_all_drop_set = false;
+    let mut category_pass_at_1_drop_set = false;
+    let mut category_pass_all_drop_set = false;
+    let mut category_p95_ratio_set = false;
+    let mut category_vision_increase_set = false;
+    let mut fail_on_removed_category_set = false;
+    let mut fail_on_removed_suite_set = false;
+    let mut fail_on_removed_task_set = false;
+    let mut p95_ratio_set = false;
+    let mut vision_increase_set = false;
+    let mut transport_errors_set = false;
+
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--json" => {
+                if opts.json_output {
+                    return Err(CliError("duplicate --json flag".to_string()));
+                }
+                opts.json_output = true;
+            }
+            "--diff-out" => {
+                if opts.diff_out_path.is_some() {
+                    return Err(CliError("duplicate --diff-out flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--diff-out")?;
+                if raw.trim().is_empty() || raw.starts_with('-') {
+                    return Err(CliError(format!(
+                        "invalid --diff-out path: {}",
+                        sanitize_hud_text(raw)
+                    )));
+                }
+                opts.diff_out_path = Some(raw.to_string());
+            }
+            "--format" => {
+                if opts.report_format.is_some() {
+                    return Err(CliError("duplicate --format flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--format")?;
+                let fmt = BenchReportFormat::parse(raw).map_err(CliError)?;
+                opts.report_format = Some(fmt);
+            }
+            "--thresholds-file" => {
+                if opts.thresholds_file.is_some() {
+                    return Err(CliError("duplicate --thresholds-file flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--thresholds-file")?;
+                if raw.trim().is_empty() || raw.starts_with('-') {
+                    return Err(CliError(format!(
+                        "invalid --thresholds-file path: {}",
+                        sanitize_hud_text(raw)
+                    )));
+                }
+                opts.thresholds_file = Some(raw.to_string());
+            }
+            "--fail-on-regression" => {
+                if opts.fail_on_regression {
+                    return Err(CliError("duplicate --fail-on-regression flag".to_string()));
+                }
+                opts.fail_on_regression = true;
+            }
+            "--max-pass-at-1-drop" => {
+                if pass_at_1_drop_set {
+                    return Err(CliError("duplicate --max-pass-at-1-drop flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-pass-at-1-drop")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-pass-at-1-drop value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                    return Err(CliError(
+                        "--max-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_pass_at_1_drop_pp = val;
+                opts.threshold_overrides.max_pass_at_1_drop_pp = Some(val);
+                pass_at_1_drop_set = true;
+            }
+            "--max-pass-all-drop" => {
+                if pass_all_drop_set {
+                    return Err(CliError("duplicate --max-pass-all-drop flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-pass-all-drop")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-pass-all-drop value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                    return Err(CliError(
+                        "--max-pass-all-drop must be finite in 0.0..=100.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_pass_all_drop_pp = val;
+                opts.threshold_overrides.max_pass_all_drop_pp = Some(val);
+                pass_all_drop_set = true;
+            }
+            "--max-category-pass-at-1-drop" => {
+                if category_pass_at_1_drop_set {
+                    return Err(CliError(
+                        "duplicate --max-category-pass-at-1-drop flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-category-pass-at-1-drop")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-category-pass-at-1-drop value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                    return Err(CliError(
+                        "--max-category-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_category_pass_at_1_drop_pp = Some(val);
+                opts.threshold_overrides.max_category_pass_at_1_drop_pp = Some(val);
+                category_pass_at_1_drop_set = true;
+            }
+            "--max-category-pass-all-drop" => {
+                if category_pass_all_drop_set {
+                    return Err(CliError(
+                        "duplicate --max-category-pass-all-drop flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-category-pass-all-drop")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-category-pass-all-drop value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                    return Err(CliError(
+                        "--max-category-pass-all-drop must be finite in 0.0..=100.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_category_pass_all_drop_pp = Some(val);
+                opts.threshold_overrides.max_category_pass_all_drop_pp = Some(val);
+                category_pass_all_drop_set = true;
+            }
+            "--max-category-p95-ratio" => {
+                if category_p95_ratio_set {
+                    return Err(CliError(
+                        "duplicate --max-category-p95-ratio flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-category-p95-ratio")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-category-p95-ratio value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || val < 1.0 {
+                    return Err(CliError(
+                        "--max-category-p95-ratio must be finite and >= 1.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_category_p95_latency_ratio = Some(val);
+                opts.threshold_overrides.max_category_p95_latency_ratio = Some(val);
+                category_p95_ratio_set = true;
+            }
+            "--max-category-vision-increase" => {
+                if category_vision_increase_set {
+                    return Err(CliError(
+                        "duplicate --max-category-vision-increase flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-category-vision-increase")?;
+                let val: u64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-category-vision-increase value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                opts.thresholds.max_category_vision_token_increase = Some(val);
+                opts.threshold_overrides.max_category_vision_token_increase = Some(val);
+                category_vision_increase_set = true;
+            }
+            "--fail-on-removed-category" => {
+                if fail_on_removed_category_set {
+                    return Err(CliError(
+                        "duplicate --fail-on-removed-category flag".to_string(),
+                    ));
+                }
+                opts.thresholds.fail_on_removed_category = true;
+                opts.threshold_overrides.fail_on_removed_category = Some(true);
+                fail_on_removed_category_set = true;
+            }
+            "--fail-on-removed-suite" => {
+                if fail_on_removed_suite_set {
+                    return Err(CliError(
+                        "duplicate --fail-on-removed-suite flag".to_string(),
+                    ));
+                }
+                opts.thresholds.fail_on_removed_suite = true;
+                opts.threshold_overrides.fail_on_removed_suite = Some(true);
+                fail_on_removed_suite_set = true;
+            }
+            "--fail-on-removed-task" => {
+                if fail_on_removed_task_set {
+                    return Err(CliError(
+                        "duplicate --fail-on-removed-task flag".to_string(),
+                    ));
+                }
+                opts.thresholds.fail_on_removed_task = true;
+                opts.threshold_overrides.fail_on_removed_task = Some(true);
+                fail_on_removed_task_set = true;
+            }
+            "--max-p95-ratio" => {
+                if p95_ratio_set {
+                    return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-p95-ratio")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-p95-ratio value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || val < 1.0 {
+                    return Err(CliError(
+                        "--max-p95-ratio must be finite and >= 1.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_p95_latency_ratio = Some(val);
+                opts.threshold_overrides.max_p95_latency_ratio = Some(val);
+                p95_ratio_set = true;
+            }
+            "--max-vision-increase" => {
+                if vision_increase_set {
+                    return Err(CliError("duplicate --max-vision-increase flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-vision-increase")?;
+                let val: u64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-vision-increase value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                opts.thresholds.max_vision_token_increase = val;
+                opts.threshold_overrides.max_vision_token_increase = Some(val);
+                vision_increase_set = true;
+            }
+            "--max-transport-errors" => {
+                if transport_errors_set {
+                    return Err(CliError(
+                        "duplicate --max-transport-errors flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-transport-errors")?;
+                let val: u64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-transport-errors value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                opts.thresholds.max_transport_error_increase = val;
+                opts.threshold_overrides.max_transport_error_increase = Some(val);
+                transport_errors_set = true;
+            }
+            unknown => {
+                return Err(CliError(format!(
+                    "unknown --bench-diff flag: {}",
+                    sanitize_hud_text(unknown)
+                )));
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+
+    if opts.json_output && opts.report_format == Some(BenchReportFormat::Markdown) {
+        return Err(CliError(
+            "cannot combine --json and --format markdown".to_string(),
+        ));
+    }
+    if let Some(diff_out) = opts.diff_out_path.as_deref() {
+        let diff_path = std::path::Path::new(diff_out);
+        for (label, other) in [
+            ("baseline", Some(opts.baseline_path.as_str())),
+            ("current", Some(opts.current_path.as_str())),
+            ("--thresholds-file", opts.thresholds_file.as_deref()),
+        ] {
+            if let Some(other_path) = other
+                && diff_path == std::path::Path::new(other_path)
+            {
+                return Err(CliError(format!(
+                    "--diff-out cannot use the same path as {label}"
+                )));
+            }
+        }
+    }
+    opts.thresholds
+        .validate()
+        .map_err(|err| CliError(err.to_string()))?;
+    Ok(opts)
 }
 
 fn next_flag_value<'a>(

@@ -1221,3 +1221,109 @@ pub fn export_pack_baseline_diff(
     };
     write_atomic_export_file(path, payload.as_bytes())
 }
+
+/// Result of an offline comparison between two exported benchmark artifacts
+/// (either two single-suite [`LiveBenchReport`] files or two [`BenchPackReport`]
+/// files).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "artifact_kind", rename_all = "snake_case")]
+pub enum OfflineBenchDiff {
+    Suite(Box<BenchBaselineDiff>),
+    Pack(Box<BenchPackBaselineDiff>),
+}
+
+impl OfflineBenchDiff {
+    /// Whether the compared run regressed under the active thresholds.
+    #[must_use]
+    pub fn is_regressed(&self) -> bool {
+        match self {
+            Self::Suite(d) => d.regressed,
+            Self::Pack(d) => d.regressed,
+        }
+    }
+
+    /// Human-readable regression failure reasons (empty when passing).
+    #[must_use]
+    pub fn regression_reasons(&self) -> &[String] {
+        match self {
+            Self::Suite(d) => &d.regression_reasons,
+            Self::Pack(d) => &d.regression_reasons,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BenchArtifactKind {
+    Suite,
+    Pack,
+}
+
+fn classify_bench_artifact_json(bytes: &[u8]) -> Result<BenchArtifactKind, BenchDiffError> {
+    let val: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|err| BenchDiffError::InvalidJson(err.to_string()))?;
+    let Some(obj) = val.as_object() else {
+        return Err(BenchDiffError::InvalidJson(
+            "benchmark report artifact must be a JSON object".to_string(),
+        ));
+    };
+    let is_pack = obj.contains_key("pack_name") && obj.contains_key("suites");
+    let is_suite = obj.contains_key("suite_name") && obj.contains_key("results");
+    match (is_suite, is_pack) {
+        (true, false) => Ok(BenchArtifactKind::Suite),
+        (false, true) => Ok(BenchArtifactKind::Pack),
+        _ => Err(BenchDiffError::InvalidJson(
+            "unrecognized benchmark report artifact (expected LiveBenchReport or BenchPackReport)"
+                .to_string(),
+        )),
+    }
+}
+
+/// Compare two previously exported benchmark JSON artifacts (`baseline_path` vs
+/// `current_path`) offline, auto-detecting whether the pair consists of two
+/// [`LiveBenchReport`] files or two [`BenchPackReport`] files.
+///
+/// Reads each file once via hardened bounded I/O (`O_NOFOLLOW | O_NONBLOCK`,
+/// TOCTOU `fstat` verification on Unix, and [`crate::bench_diff::MAX_BASELINE_REPORT_BYTES`]
+/// size cap) and fails closed on mismatched artifact kinds, invalid thresholds,
+/// or violated report invariants.
+pub fn compare_bench_artifact_files(
+    baseline_path: &Path,
+    current_path: &Path,
+    thresholds: &RegressionThresholds,
+) -> Result<OfflineBenchDiff, BenchDiffError> {
+    thresholds.validate()?;
+    let base_bytes = read_bounded_baseline_bytes(baseline_path)?;
+    let curr_bytes = read_bounded_baseline_bytes(current_path)?;
+
+    let base_kind = classify_bench_artifact_json(&base_bytes)?;
+    let curr_kind = classify_bench_artifact_json(&curr_bytes)?;
+    if base_kind != curr_kind {
+        return Err(BenchDiffError::IncompatibleReports(
+            "cannot compare a single-suite report against a benchmark pack report".to_string(),
+        ));
+    }
+
+    match base_kind {
+        BenchArtifactKind::Suite => {
+            if thresholds.fail_on_removed_suite {
+                return Err(BenchDiffError::InvalidThreshold(
+                    "fail_on_removed_suite is only valid for benchmark pack reports".to_string(),
+                ));
+            }
+            let base: LiveBenchReport = serde_json::from_slice(&base_bytes)
+                .map_err(|err| BenchDiffError::InvalidJson(err.to_string()))?;
+            let curr: LiveBenchReport = serde_json::from_slice(&curr_bytes)
+                .map_err(|err| BenchDiffError::InvalidJson(err.to_string()))?;
+            let diff = compare_bench_reports(&base, &curr, thresholds)?;
+            Ok(OfflineBenchDiff::Suite(Box::new(diff)))
+        }
+        BenchArtifactKind::Pack => {
+            let base: BenchPackReport = serde_json::from_slice(&base_bytes)
+                .map_err(|err| BenchDiffError::InvalidJson(err.to_string()))?;
+            let curr: BenchPackReport = serde_json::from_slice(&curr_bytes)
+                .map_err(|err| BenchDiffError::InvalidJson(err.to_string()))?;
+            let diff = compare_bench_pack_reports(&base, &curr, thresholds)?;
+            Ok(OfflineBenchDiff::Pack(Box::new(diff)))
+        }
+    }
+}
