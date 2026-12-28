@@ -46,3 +46,5 @@ jobs:
         run: cargo test --workspace
       - name: Benchmark Pack Replay Gate
         run: cargo run -- --bench-pack suites --trials 2 --replay --compare-baseline baselines/replay_pack_t2.json --thresholds-file baselines/replay_pack_policy.json --fail-on-regression
+      - name: Benchmark Trend Policy Smoke Gate
+        run: cargo run -- --bench-trend baselines/replay_pack_t2.json baselines/replay_pack_t2.json --trend-policy baselines/trend_policy.json --fail-on-flaky

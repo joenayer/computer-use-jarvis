@@ -1065,6 +1065,57 @@ fn try_parse_trend_common_flag(
             common.gates.max_category_pass_all_drop_pp = Some(val);
             Ok(true)
         }
+        "--max-vision-increase" => {
+            if common.gates.max_vision_tokens_increase.is_some() {
+                return Err(CliError("duplicate --max-vision-increase flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-vision-increase")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-vision-increase value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_vision_tokens_increase = Some(val);
+            Ok(true)
+        }
+        "--max-category-p95-ratio" => {
+            if common.gates.max_category_p95_ratio.is_some() {
+                return Err(CliError(
+                    "duplicate --max-category-p95-ratio flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-category-p95-ratio")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-category-p95-ratio value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || val < 1.0 {
+                return Err(CliError(
+                    "--max-category-p95-ratio must be finite and >= 1.0".to_string(),
+                ));
+            }
+            common.gates.max_category_p95_ratio = Some(val);
+            Ok(true)
+        }
+        "--max-category-vision-increase" => {
+            if common.gates.max_category_vision_tokens_increase.is_some() {
+                return Err(CliError(
+                    "duplicate --max-category-vision-increase flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-category-vision-increase")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-category-vision-increase value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_category_vision_tokens_increase = Some(val);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }

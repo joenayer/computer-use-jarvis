@@ -450,6 +450,7 @@ fn suite_three_run_category_trends_single_run_gate_skip_legacy_json_and_eps_boun
         first_pass_all_pct: 100.0,
         latest_pass_all_pct: 0.0,
         pass_all_delta_pp: -100.0,
+        ..Default::default()
     }];
     let strict_cat_gates = TrendGateThresholds {
         max_category_pass_at_1_drop_pp: Some(0.0),
