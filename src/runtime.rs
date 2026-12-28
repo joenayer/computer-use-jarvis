@@ -2,7 +2,7 @@
 //! HUD sink, and end-to-end `JarvisDaemon` runner wired to real `rmcp`
 //! Streamable HTTP and live L2 SSE streaming.
 
-use crate::bench_live::BenchExecutionMode;
+use crate::bench_live::{BenchExecutionMode, BenchReportFormat};
 use crate::daemon::{
     DEFAULT_CONFIRMATION_TTL_MS, DEFAULT_MAX_L2_ACTIONS_PER_TURN, DaemonConfig, DaemonMetrics,
     DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, L3BatchPlanner, LiveL2RilPlanner,
@@ -104,6 +104,10 @@ pub struct BenchLiveCliOptions {
     pub execution_mode: Option<BenchExecutionMode>,
     pub no_l2: bool,
     pub no_l3: bool,
+    #[serde(default)]
+    pub out_path: Option<String>,
+    #[serde(default)]
+    pub report_format: Option<BenchReportFormat>,
 }
 
 /// Top-level CLI command parsed from process arguments.
@@ -152,11 +156,17 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         execution_mode: None,
         no_l2: false,
         no_l3: false,
+        out_path: None,
+        report_format: None,
     };
     let mut idx = 1usize;
+    let mut trials_set = false;
     while idx < args.len() {
         match args[idx].as_str() {
             "--trials" => {
+                if trials_set {
+                    return Err(CliError("duplicate --trials flag".to_string()));
+                }
                 let raw = next_flag_value(args, &mut idx, "--trials")?;
                 let parsed: u8 = raw
                     .parse()
@@ -168,9 +178,28 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
                     )));
                 }
                 opts.trials = parsed;
+                trials_set = true;
             }
             "--json" => {
                 opts.json_output = true;
+            }
+            "--out" => {
+                if opts.out_path.is_some() {
+                    return Err(CliError("duplicate --out flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--out")?;
+                if raw.trim().is_empty() || raw.starts_with('-') {
+                    return Err(CliError(format!("invalid --out path: {raw}")));
+                }
+                opts.out_path = Some(raw.to_string());
+            }
+            "--format" => {
+                if opts.report_format.is_some() {
+                    return Err(CliError("duplicate --format flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--format")?;
+                let fmt = BenchReportFormat::parse(raw).map_err(CliError)?;
+                opts.report_format = Some(fmt);
             }
             "--live-mcp" => {
                 if opts.execution_mode == Some(BenchExecutionMode::Replay) {
@@ -199,6 +228,11 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
             }
         }
         idx = idx.saturating_add(1);
+    }
+    if opts.json_output && opts.report_format == Some(BenchReportFormat::Markdown) {
+        return Err(CliError(
+            "cannot combine --json and --format markdown".to_string(),
+        ));
     }
     Ok(opts)
 }
@@ -308,6 +342,13 @@ impl fmt::Debug for DaemonRuntimeConfig {
                 &self.endpoint.l3_api_key.as_ref().map(|_| "<redacted>"),
             )
             .field("l3_model", &self.endpoint.l3_model)
+            .field(
+                "custom_mask_patterns",
+                &format!(
+                    "<redacted: {} pattern(s)>",
+                    self.endpoint.custom_mask_patterns.len()
+                ),
+            )
             .field("daemon", &self.daemon)
             .field("cli", &self.cli)
             .finish()
@@ -609,7 +650,10 @@ async fn connect_runtime_l3_planner(
         let l3_client = L3LiveClient::connect(l3_cfg)
             .await
             .map_err(|err| format!("failed to initialize L3 client: {err}"))?;
-        Ok(Arc::new(LiveL3BatchPlanner::new(l3_client)))
+        Ok(Arc::new(LiveL3BatchPlanner::with_mask_patterns(
+            l3_client,
+            cfg.endpoint.custom_mask_patterns.clone(),
+        )))
     } else {
         Ok(Arc::new(NoopL3BatchPlanner))
     }
@@ -687,7 +731,10 @@ where
         let l2_client = L2LiveClient::connect(l2_cfg)
             .await
             .map_err(|err| format!("failed to initialize L2 client: {err}"))?;
-        RuntimeL2Planner::Live(LiveL2RilPlanner::new(l2_client))
+        RuntimeL2Planner::Live(LiveL2RilPlanner::with_mask_patterns(
+            l2_client,
+            cfg.endpoint.custom_mask_patterns.clone(),
+        ))
     } else {
         RuntimeL2Planner::Noop(NoopL2RilPlanner)
     };
@@ -716,7 +763,10 @@ where
     let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
         SharedRmcpTransport(Arc::clone(&client)),
         hud_overlay,
-        OrchestratorConfig::default(),
+        OrchestratorConfig {
+            custom_mask_patterns: cfg.endpoint.custom_mask_patterns.clone(),
+            ..OrchestratorConfig::default()
+        },
         latch.clone(),
     );
     let hotkey_router = GlobalHotkeyRouter::with_shared_latch(binding.clone(), latch);
@@ -1131,7 +1181,10 @@ where
         let l2_client = L2LiveClient::connect(l2_cfg)
             .await
             .map_err(|err| format!("failed to initialize L2 client: {err}"))?;
-        RuntimeL2Planner::Live(LiveL2RilPlanner::new(l2_client))
+        RuntimeL2Planner::Live(LiveL2RilPlanner::with_mask_patterns(
+            l2_client,
+            cfg.endpoint.custom_mask_patterns.clone(),
+        ))
     } else {
         RuntimeL2Planner::Noop(NoopL2RilPlanner)
     };
@@ -1144,7 +1197,10 @@ where
     let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
         SharedRmcpTransport(Arc::clone(&client)),
         hud_overlay,
-        OrchestratorConfig::default(),
+        OrchestratorConfig {
+            custom_mask_patterns: cfg.endpoint.custom_mask_patterns.clone(),
+            ..OrchestratorConfig::default()
+        },
         latch.clone(),
     );
     let hotkey_router = GlobalHotkeyRouter::with_shared_latch(binding.clone(), latch);
