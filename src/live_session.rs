@@ -15,15 +15,41 @@ use jarvis_hotkey_abort::HotkeyEvent;
 use jarvis_hotkey_abort::global_hotkey::{GlobalHotkeyRouter, OsHotkeyDriver};
 use jarvis_hud_overlay::surface::ManagedHudOverlay;
 use serde::{Deserialize, Serialize};
-use std::time::Instant;
+
+/// Hard upper bound for per-turn event/frame loop limits.
+pub const MAX_TURN_LOOP_LIMIT: usize = 4096;
 
 /// Bounded loop controls for [`LiveVoicePipeline::step_turn`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LiveSessionConfig {
-    /// Maximum raw hotkey events drained per turn to avoid unbounded spin.
+    /// Maximum raw hotkey events drained per turn (`1..=MAX_TURN_LOOP_LIMIT`).
     pub max_hotkey_events_per_turn: usize,
-    /// Maximum PCM frames read from the audio capture source per turn.
+    /// Maximum PCM frames read from the audio capture source per turn (`1..=MAX_TURN_LOOP_LIMIT`).
     pub max_audio_frames_per_turn: usize,
+}
+
+impl LiveSessionConfig {
+    /// Construct a validated session configuration ensuring hotkey/abort polling
+    /// and audio framing limits are strictly positive and bounded.
+    pub fn new(
+        max_hotkey_events_per_turn: usize,
+        max_audio_frames_per_turn: usize,
+    ) -> Result<Self, String> {
+        if !(1..=MAX_TURN_LOOP_LIMIT).contains(&max_hotkey_events_per_turn) {
+            return Err(format!(
+                "max_hotkey_events_per_turn must be in 1..={MAX_TURN_LOOP_LIMIT}"
+            ));
+        }
+        if !(1..=MAX_TURN_LOOP_LIMIT).contains(&max_audio_frames_per_turn) {
+            return Err(format!(
+                "max_audio_frames_per_turn must be in 1..={MAX_TURN_LOOP_LIMIT}"
+            ));
+        }
+        Ok(Self {
+            max_hotkey_events_per_turn,
+            max_audio_frames_per_turn,
+        })
+    }
 }
 
 impl Default for LiveSessionConfig {
@@ -96,25 +122,22 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
         &self.orchestrator
     }
 
-    /// Execute one live voice turn:
-    /// 1. Drain pending OS hotkey events through [`GlobalHotkeyRouter`] and
-    ///    mirror them into [`JarvisOrchestrator::handle_hotkey`].
-    /// 2. If double-Esc abort fired, immediately flush/clear STT and return
-    ///    `OrchestratorOutcome::Aborted` with zero MCP calls.
-    /// 3. Read bounded PCM frames from `mic` into [`StreamingSttSession`],
-    ///    flushing on `PushToTalkUp` or VAD end-of-speech.
-    /// 4. Dispatch the resulting transcript chunk through [`JarvisOrchestrator::step_turn`].
-    pub async fn step_turn(
-        &mut self,
-        window_title: &str,
-        raw_snapshot: &str,
-        now_ms: u64,
-    ) -> Result<OrchestratorOutcome, String> {
+    /// Discard any trailing queued hotkey events after an abort fires so a
+    /// buffered `PushToTalkDown` cannot silently reset the abort latch.
+    fn discard_remaining_hotkeys(&mut self, max_drain: usize) {
+        for _ in 0..max_drain {
+            if self.hotkey_driver.poll_event().is_none() {
+                break;
+            }
+        }
+    }
+
+    /// Poll pending OS hotkey events, mirroring transitions into the orchestrator.
+    /// Returns `(saw_ptt_down, saw_ptt_up, aborted_now)`.
+    fn drain_hotkeys(&mut self, max_events: usize) -> (bool, bool, bool) {
         let mut saw_ptt_down = false;
         let mut saw_ptt_up = false;
-        let mut aborted_at: Option<Instant> = None;
-
-        for _ in 0..self.config.max_hotkey_events_per_turn {
+        for drained in 0..max_events {
             let Some(raw_ev) = self.hotkey_driver.poll_event() else {
                 break;
             };
@@ -125,49 +148,90 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
                     HotkeyEvent::PushToTalkDown => saw_ptt_down = true,
                     HotkeyEvent::PushToTalkUp => saw_ptt_up = true,
                     HotkeyEvent::AbortTriggered => {
-                        aborted_at = Some(ev_time);
-                        break;
+                        self.discard_remaining_hotkeys(max_events.saturating_sub(drained + 1));
+                        return (saw_ptt_down, saw_ptt_up, true);
                     }
                     HotkeyEvent::EscPressed => {}
                 }
             }
         }
+        (saw_ptt_down, saw_ptt_up, false)
+    }
 
-        let is_aborted = aborted_at.is_some()
+    async fn emit_aborted(
+        &mut self,
+        window_title: &str,
+        raw_snapshot: &str,
+        now_ms: u64,
+    ) -> OrchestratorOutcome {
+        let _ = self.stt.flush(true);
+        let controls = parse_snapshot_controls(raw_snapshot);
+        let focus = FocusExpectation {
+            window_title: Some(window_title.to_string()),
+            tab_id: None,
+        };
+        self.frame_seq = self.frame_seq.saturating_add(1);
+        let before = UiFrameSnapshot {
+            frame_seq: self.frame_seq,
+            captured_at_ms: now_ms,
+            active_window: window_title.to_string(),
+            active_tab_id: None,
+            url: None,
+            dom_hash: format!("len:{}", raw_snapshot.len()),
+        };
+        let after = before.clone();
+        let input = TurnInput {
+            chunk: TranscriptChunk {
+                text: String::new(),
+                is_final: true,
+                stability_ms: 0,
+            },
+            raw_snapshot,
+            controls: &controls,
+            target_rect: None,
+            expected_focus: &focus,
+            before_frame: &before,
+            now_ms,
+            approval_token: None,
+        };
+        self.orchestrator.step_turn(&input, || after.clone()).await
+    }
+
+    /// Execute one live voice turn:
+    /// 1. Drain pending OS hotkey events through [`GlobalHotkeyRouter`] and
+    ///    mirror them into [`JarvisOrchestrator::handle_hotkey`].
+    /// 2. If double-Esc abort fired, discard trailing queued hotkeys, flush STT
+    ///    with `aborted = true`, and return `OrchestratorOutcome::Aborted` with zero MCP calls.
+    /// 3. Read bounded PCM frames from `mic` into [`StreamingSttSession`],
+    ///    re-polling `hotkey_driver` on every frame for immediate mid-turn abort.
+    /// 4. Dispatch the resulting transcript chunk through [`JarvisOrchestrator::step_turn`]
+    ///    using the caller-supplied `post_capture` live snapshot provider.
+    pub async fn step_turn<F>(
+        &mut self,
+        window_title: &str,
+        raw_snapshot: &str,
+        now_ms: u64,
+        post_capture: F,
+    ) -> Result<OrchestratorOutcome, String>
+    where
+        F: FnMut() -> UiFrameSnapshot,
+    {
+        let max_hotkeys = self
+            .config
+            .max_hotkey_events_per_turn
+            .clamp(1, MAX_TURN_LOOP_LIMIT);
+        let max_frames = self
+            .config
+            .max_audio_frames_per_turn
+            .clamp(1, MAX_TURN_LOOP_LIMIT);
+
+        let (saw_ptt_down, mut saw_ptt_up, aborted_now) = self.drain_hotkeys(max_hotkeys);
+
+        let is_aborted = aborted_now
             || self.hotkey_router.abort_signal().is_aborted()
             || self.orchestrator.abort_signal().is_aborted();
         if is_aborted {
-            let _ = self.stt.flush(true);
-            let controls = parse_snapshot_controls(raw_snapshot);
-            let focus = FocusExpectation {
-                window_title: Some(window_title.to_string()),
-                tab_id: None,
-            };
-            self.frame_seq = self.frame_seq.saturating_add(1);
-            let before = UiFrameSnapshot {
-                frame_seq: self.frame_seq,
-                captured_at_ms: now_ms,
-                active_window: window_title.to_string(),
-                active_tab_id: None,
-                url: None,
-                dom_hash: format!("len:{}", raw_snapshot.len()),
-            };
-            let after = before.clone();
-            let input = TurnInput {
-                chunk: TranscriptChunk {
-                    text: String::new(),
-                    is_final: true,
-                    stability_ms: 0,
-                },
-                raw_snapshot,
-                controls: &controls,
-                target_rect: None,
-                expected_focus: &focus,
-                before_frame: &before,
-                now_ms,
-                approval_token: None,
-            };
-            return Ok(self.orchestrator.step_turn(&input, || after.clone()).await);
+            return Ok(self.emit_aborted(window_title, raw_snapshot, now_ms).await);
         }
 
         if !saw_ptt_down && !self.hotkey_router.is_ptt_held() && self.stt.buffered_samples() == 0 {
@@ -177,7 +241,18 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
         }
 
         let mut latest_chunk = None;
-        for _ in 0..self.config.max_audio_frames_per_turn {
+        for _ in 0..max_frames {
+            let (_, mid_ptt_up, mid_abort) = self.drain_hotkeys(max_hotkeys);
+            if mid_ptt_up {
+                saw_ptt_up = true;
+            }
+            if mid_abort
+                || self.hotkey_router.abort_signal().is_aborted()
+                || self.orchestrator.abort_signal().is_aborted()
+            {
+                return Ok(self.emit_aborted(window_title, raw_snapshot, now_ms).await);
+            }
+
             let frame = self.mic.read_frame().map_err(|err| err.to_string())?;
             let Some(frame) = frame else {
                 break;
@@ -218,15 +293,6 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
             url: None,
             dom_hash: format!("len:{}", raw_snapshot.len()),
         };
-        self.frame_seq = self.frame_seq.saturating_add(1);
-        let after = UiFrameSnapshot {
-            frame_seq: self.frame_seq,
-            captured_at_ms: now_ms.saturating_add(15),
-            active_window: window_title.to_string(),
-            active_tab_id: None,
-            url: None,
-            dom_hash: format!("post:{}", self.frame_seq),
-        };
         let input = TurnInput {
             chunk: TranscriptChunk {
                 text: stt_chunk.text,
@@ -242,6 +308,6 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
             approval_token: None,
         };
 
-        Ok(self.orchestrator.step_turn(&input, || after.clone()).await)
+        Ok(self.orchestrator.step_turn(&input, post_capture).await)
     }
 }

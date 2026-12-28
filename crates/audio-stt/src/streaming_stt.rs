@@ -1,15 +1,18 @@
 //! Streaming STT session driver (VAD-gated partial/final transcript chunks with
-//! stability tracking and instant abort cancellation) plus a safe local
+//! stability tracking and instant abort cancellation) plus a hardened local
 //! `sherpa-onnx-cli` subprocess adapter and pure-Rust RIFF/WAVE PCM16 encoder.
 
 use crate::capture::{MAX_CAPTURE_BUFFER_SAMPLES, PcmFrame, TARGET_SAMPLE_RATE_HZ};
 use crate::{ModelPaths, ModelProfile, SttBackend, TranscriptEvent, VadEndpointer, VadState};
 use serde::{Deserialize, Serialize};
-use std::io::Read;
+use std::collections::hash_map::RandomState;
+use std::fs::{File, OpenOptions};
+use std::hash::{BuildHasher, Hasher};
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Maximum stdout bytes accepted from a local STT subprocess (64 KiB).
 pub const MAX_STT_STDOUT_BYTES: usize = 64 * 1024;
@@ -99,6 +102,9 @@ impl<B: SttBackend> StreamingSttSession<B> {
 
     /// Feed a single 16 kHz mono [`PcmFrame`]. Immediately clears state and
     /// returns `Ok(None)` when `aborted` is `true`.
+    /// When appending `frame` would exceed `max_utterance_samples`, flushes the
+    /// buffered utterance first and re-seeds the new utterance with `frame` if
+    /// it carries active speech.
     pub fn push_frame(
         &mut self,
         frame: &PcmFrame,
@@ -114,6 +120,13 @@ impl<B: SttBackend> StreamingSttSession<B> {
                 frame.sample_rate_hz
             ));
         }
+        if frame.samples.len() > self.config.max_utterance_samples {
+            return Err(format!(
+                "PCM frame ({} samples) exceeds max_utterance_samples ({})",
+                frame.samples.len(),
+                self.config.max_utterance_samples
+            ));
+        }
 
         let end_of_speech = self.vad.push_energy(frame.rms_energy);
         if self.vad.state() == VadState::Silence && !end_of_speech && self.utterance_pcm.is_empty()
@@ -124,7 +137,12 @@ impl<B: SttBackend> StreamingSttSession<B> {
         if self.utterance_pcm.len().saturating_add(frame.samples.len())
             > self.config.max_utterance_samples
         {
-            return self.flush(false);
+            let flushed = self.flush(false)?;
+            let _ = self.vad.push_energy(frame.rms_energy);
+            if self.vad.state() == VadState::Speech {
+                self.utterance_pcm.extend_from_slice(&frame.samples);
+            }
+            return Ok(flushed);
         }
         self.utterance_pcm.extend_from_slice(&frame.samples);
 
@@ -175,6 +193,8 @@ impl<B: SttBackend> StreamingSttSession<B> {
             return Ok(None);
         }
         let audio_ms = self.audio_ms();
+        let prev_partial = self.last_partial_text.clone();
+        let prev_stability = self.stability_ms;
         let event = self.backend.transcribe_pcm(&self.utterance_pcm)?;
         self.reset();
         match event {
@@ -183,10 +203,15 @@ impl<B: SttBackend> StreamingSttSession<B> {
                 if trimmed.is_empty() {
                     Ok(None)
                 } else {
+                    let stability_ms = if prev_partial.as_deref() == Some(trimmed.as_str()) {
+                        prev_stability
+                    } else {
+                        0
+                    };
                     Ok(Some(SttStreamChunk {
                         text: trimmed,
                         is_final: true,
-                        stability_ms: 0,
+                        stability_ms,
                         audio_ms,
                     }))
                 }
@@ -225,13 +250,13 @@ pub fn encode_wav_pcm16_mono(samples: &[i16], sample_rate_hz: u32) -> Result<Vec
     out.extend_from_slice(&riff_size.to_le_bytes());
     out.extend_from_slice(b"WAVE");
     out.extend_from_slice(b"fmt ");
-    out.extend_from_slice(&16_u32.to_le_bytes()); // PCM fmt chunk size
-    out.extend_from_slice(&1_u16.to_le_bytes()); // audio format = PCM
-    out.extend_from_slice(&1_u16.to_le_bytes()); // channels = 1 (mono)
+    out.extend_from_slice(&16_u32.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
+    out.extend_from_slice(&1_u16.to_le_bytes());
     out.extend_from_slice(&sample_rate_hz.to_le_bytes());
     out.extend_from_slice(&byte_rate.to_le_bytes());
-    out.extend_from_slice(&2_u16.to_le_bytes()); // block align = 2 bytes
-    out.extend_from_slice(&16_u16.to_le_bytes()); // bits per sample = 16
+    out.extend_from_slice(&2_u16.to_le_bytes());
+    out.extend_from_slice(&16_u16.to_le_bytes());
     out.extend_from_slice(b"data");
     out.extend_from_slice(&data_bytes.to_le_bytes());
     for &sample in samples {
@@ -251,15 +276,75 @@ impl Drop for TempWavGuard {
 }
 
 fn validate_path_no_nul(path: &Path) -> Result<(), String> {
-    if path.to_string_lossy().contains('\0') {
-        return Err("path contains forbidden NUL byte".to_string());
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        if path.as_os_str().as_bytes().contains(&0) {
+            return Err("path contains forbidden NUL byte".to_string());
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        if path.to_string_lossy().contains('\0') {
+            return Err("path contains forbidden NUL byte".to_string());
+        }
     }
     Ok(())
 }
 
+fn generate_entropy_hex() -> String {
+    let seq = TEMP_WAV_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0_u128, |d| d.as_nanos());
+    let mut h1 = RandomState::new().build_hasher();
+    h1.write_u32(std::process::id());
+    h1.write_u64(seq);
+    h1.write_u128(nanos);
+    let mut h2 = RandomState::new().build_hasher();
+    h2.write_u64(h1.finish());
+    h2.write_u128(nanos ^ u128::from(seq));
+    format!("{:016x}{:016x}", h1.finish(), h2.finish())
+}
+
+fn create_exclusive_temp_wav(wav_bytes: &[u8]) -> Result<(PathBuf, TempWavGuard), String> {
+    let dir = std::env::temp_dir();
+    for _ in 0..8 {
+        let candidate = dir.join(format!("jarvis-stt-{}.wav", generate_entropy_hex()));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                let guard = TempWavGuard {
+                    path: candidate.clone(),
+                };
+                write_all_and_flush(&mut file, wav_bytes)?;
+                return Ok((candidate, guard));
+            }
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("failed to create exclusive temporary WAV: {err}"));
+            }
+        }
+    }
+    Err("failed to allocate unique temporary WAV path after 8 attempts".to_string())
+}
+
+fn write_all_and_flush(file: &mut File, bytes: &[u8]) -> Result<(), String> {
+    file.write_all(bytes)
+        .and_then(|()| file.flush())
+        .map_err(|err| format!("failed to write temporary WAV: {err}"))
+}
+
 /// Live local `sherpa-onnx-cli` subprocess adapter implementing [`SttBackend`].
-/// Invokes the binary directly without a shell, bounds execution time and stdout
-/// size, and deletes the temporary WAV file via RAII drop guard.
+/// Invokes the binary directly without a shell, writes PCM to an exclusive
+/// `0600` high-entropy temp WAV cleaned up via RAII drop guard, drains stdout
+/// concurrently to prevent pipe deadlocks, and bounds execution time and output size.
 #[derive(Debug, Clone)]
 pub struct SherpaCliSttBackend {
     binary: PathBuf,
@@ -297,16 +382,15 @@ impl SttBackend for SherpaCliSttBackend {
                 self.paths.model_dir.display()
             ));
         }
+        if !self.paths.vad_model.is_file() {
+            return Err(format!(
+                "local STT VAD model file not found: {}",
+                self.paths.vad_model.display()
+            ));
+        }
 
         let wav_bytes = encode_wav_pcm16_mono(pcm_i16, TARGET_SAMPLE_RATE_HZ)?;
-        let seq = TEMP_WAV_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path =
-            std::env::temp_dir().join(format!("jarvis-stt-{}-{seq}.wav", std::process::id()));
-        std::fs::write(&temp_path, wav_bytes)
-            .map_err(|err| format!("failed to write temporary WAV: {err}"))?;
-        let _guard = TempWavGuard {
-            path: temp_path.clone(),
-        };
+        let (temp_path, _guard) = create_exclusive_temp_wav(&wav_bytes)?;
 
         let args = self.paths.sherpa_cli_args(&temp_path);
         let mut child = Command::new(&self.binary)
@@ -317,30 +401,43 @@ impl SttBackend for SherpaCliSttBackend {
             .spawn()
             .map_err(|err| format!("failed to spawn sherpa-onnx-cli: {err}"))?;
 
-        let deadline = Instant::now() + self.timeout;
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    if !status.success() {
-                        return Err(format!("sherpa-onnx-cli exited with status {status}"));
+        let stdout_pipe = child.stdout.take();
+        let reader_handle = std::thread::spawn(move || -> Result<(Vec<u8>, bool), String> {
+            let Some(mut stdout) = stdout_pipe else {
+                return Ok((Vec::new(), false));
+            };
+            let mut captured = Vec::new();
+            let mut chunk = [0_u8; 4096];
+            let mut overflowed = false;
+            loop {
+                match stdout.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if captured.len() <= MAX_STT_STDOUT_BYTES {
+                            let remaining = (MAX_STT_STDOUT_BYTES + 1) - captured.len();
+                            let to_copy = n.min(remaining);
+                            captured.extend_from_slice(&chunk[..to_copy]);
+                        }
+                        if captured.len() > MAX_STT_STDOUT_BYTES {
+                            overflowed = true;
+                        }
                     }
-                    let mut buf = Vec::new();
-                    if let Some(stdout) = child.stdout.take() {
-                        stdout
-                            .take(MAX_STT_STDOUT_BYTES as u64)
-                            .read_to_end(&mut buf)
-                            .map_err(|err| format!("failed reading STT stdout: {err}"))?;
-                    }
-                    let text = String::from_utf8_lossy(&buf).trim().to_string();
-                    if text.is_empty() {
-                        return Ok(TranscriptEvent::Cancelled);
-                    }
-                    return Ok(TranscriptEvent::Final(text));
+                    Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+                    Err(err) => return Err(format!("failed reading STT stdout: {err}")),
                 }
+            }
+            Ok((captured, overflowed))
+        });
+
+        let deadline = Instant::now() + self.timeout;
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
                         let _ = child.kill();
                         let _ = child.wait();
+                        let _ = reader_handle.join();
                         return Err("sherpa-onnx-cli timed out".to_string());
                     }
                     std::thread::sleep(Duration::from_millis(10));
@@ -348,9 +445,30 @@ impl SttBackend for SherpaCliSttBackend {
                 Err(err) => {
                     let _ = child.kill();
                     let _ = child.wait();
+                    let _ = reader_handle.join();
                     return Err(format!("failed waiting on sherpa-onnx-cli: {err}"));
                 }
             }
+        };
+
+        let (buf, overflowed) = reader_handle
+            .join()
+            .map_err(|_| "STT stdout reader thread panicked".to_string())??;
+
+        if !exit_status.success() {
+            return Err(format!("sherpa-onnx-cli exited with status {exit_status}"));
+        }
+        if overflowed {
+            return Err(format!(
+                "sherpa-onnx-cli stdout exceeded {MAX_STT_STDOUT_BYTES} byte cap"
+            ));
+        }
+
+        let text = String::from_utf8_lossy(&buf).trim().to_string();
+        if text.is_empty() {
+            Ok(TranscriptEvent::Cancelled)
+        } else {
+            Ok(TranscriptEvent::Final(text))
         }
     }
 }

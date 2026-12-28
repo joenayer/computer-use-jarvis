@@ -1,4 +1,4 @@
-//! Managed cross-platform HUD overlay surface with DPI scaling, ANSI/control
+//! Managed cross-platform HUD overlay surface with DPI scaling, ANSI/C1/BiDi
 //! escape sanitization, click-through auto-dodge, anchor restoration, and
 //! bounded frame history.
 
@@ -9,6 +9,9 @@ use std::collections::VecDeque;
 
 /// Maximum number of rendered HUD frames retained in overlay history.
 pub const MAX_HUD_HISTORY: usize = 32;
+
+/// Maximum Unicode scalar values retained in a rendered HUD status line.
+pub const MAX_HUD_LINE_CHARS: usize = 512;
 
 /// Native windowing surface detected for the current host OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -109,46 +112,88 @@ impl Default for DpiScale {
     }
 }
 
-/// Strip ANSI CSI/OSC escape sequences and ASCII/Unicode control characters so
-/// untrusted window titles or transcripts cannot inject terminal escape codes.
+fn consume_csi(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    for next in chars.by_ref() {
+        if ('@'..='~').contains(&next) {
+            break;
+        }
+    }
+}
+
+fn consume_string_control(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) {
+    while let Some(next) = chars.next() {
+        if next == '\x07' || next == '\u{009C}' {
+            break;
+        }
+        if next == '\x1b' && chars.peek() == Some(&'\\') {
+            chars.next();
+            break;
+        }
+    }
+}
+
+fn is_bidi_or_zero_width(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+/// Strip 7-bit & 8-bit ANSI/C1 escape sequences (CSI, OSC, DCS, SOS, PM, APC,
+/// intermediate/charset ESC), control characters, BiDi overrides/isolates, and
+/// zero-width format characters, and bound output length to [`MAX_HUD_LINE_CHARS`].
 #[must_use]
 pub fn sanitize_hud_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len().min(MAX_HUD_LINE_CHARS));
+    let mut char_count = 0usize;
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
-        if ch == '\x1b' {
-            match chars.peek().copied() {
+        match ch {
+            '\x1b' => match chars.peek().copied() {
                 Some('[') => {
                     chars.next();
-                    for next in chars.by_ref() {
-                        if ('@'..='~').contains(&next) {
+                    consume_csi(&mut chars);
+                }
+                Some(']' | 'P' | 'X' | '^' | '_') => {
+                    chars.next();
+                    consume_string_control(&mut chars);
+                }
+                Some(next) if (' '..='/').contains(&next) => {
+                    chars.next();
+                    for esc_next in chars.by_ref() {
+                        if ('0'..='~').contains(&esc_next) {
                             break;
                         }
                     }
                 }
-                Some(']') => {
+                Some(next) if ('0'..='~').contains(&next) => {
                     chars.next();
-                    while let Some(next) = chars.next() {
-                        if next == '\x07' {
-                            break;
-                        }
-                        if next == '\x1b' && chars.peek() == Some(&'\\') {
-                            chars.next();
-                            break;
-                        }
-                    }
                 }
                 _ => {}
+            },
+            '\u{009B}' => consume_csi(&mut chars),
+            '\u{009D}' | '\u{0090}' | '\u{0098}' | '\u{009E}' | '\u{009F}' => {
+                consume_string_control(&mut chars);
             }
-            continue;
-        }
-        if ch.is_control() {
-            if matches!(ch, '\r' | '\n' | '\t') {
-                out.push(' ');
+            c if c.is_control() => {
+                if matches!(c, '\r' | '\n' | '\t') && char_count < MAX_HUD_LINE_CHARS {
+                    out.push(' ');
+                    char_count += 1;
+                }
             }
-            continue;
+            c if is_bidi_or_zero_width(c) => {}
+            c => {
+                if char_count >= MAX_HUD_LINE_CHARS {
+                    break;
+                }
+                out.push(c);
+                char_count += 1;
+            }
         }
-        out.push(ch);
     }
     out
 }
@@ -275,9 +320,19 @@ impl HudOverlaySurface for ManagedHudOverlay {
                 self.frame.anchor = to;
                 self.frame.rect = self.dpi.scale_rect(new_rect);
                 self.frame.visible = true;
+                self.frame.state = HudState::Dodged { anchor: to };
+                self.frame.rendered_line = sanitize_hud_text(&ConsoleHudSink::format_line(
+                    &self.frame.state,
+                    self.frame.telemetry.as_ref(),
+                ));
             }
             DodgeOutcome::TemporarilyHidden { .. } => {
                 self.frame.visible = false;
+                self.frame.state = HudState::TemporarilyHidden;
+                self.frame.rendered_line = sanitize_hud_text(&ConsoleHudSink::format_line(
+                    &self.frame.state,
+                    self.frame.telemetry.as_ref(),
+                ));
             }
         }
         self.record_frame();
@@ -288,6 +343,16 @@ impl HudOverlaySurface for ManagedHudOverlay {
         self.frame.anchor = self.home_anchor;
         self.frame.rect = self.dpi.scale_rect(self.layout.pill_rect(self.home_anchor));
         self.frame.visible = true;
+        if matches!(
+            self.frame.state,
+            HudState::Dodged { .. } | HudState::TemporarilyHidden
+        ) {
+            self.frame.state = HudState::Idle;
+            self.frame.rendered_line = sanitize_hud_text(&ConsoleHudSink::format_line(
+                &self.frame.state,
+                self.frame.telemetry.as_ref(),
+            ));
+        }
         self.record_frame();
     }
 }

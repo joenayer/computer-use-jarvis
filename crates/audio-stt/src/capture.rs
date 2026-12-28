@@ -1,5 +1,6 @@
 //! Live microphone PCM capture abstraction, mono downmixing, linear 16 kHz
-//! resampling, bounded buffer enforcement, and cross-platform backend probing.
+//! resampling with cross-chunk interpolation, bounded buffer enforcement, and
+//! cross-platform backend probing.
 
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
@@ -213,16 +214,21 @@ fn sanitize_f32_sample(sample: f32) -> f32 {
     }
 }
 
-/// Convert a sanitized `[-1.0, 1.0]` float sample to `i16` PCM without overflow.
+/// Convert a sanitized `[-1.0, 1.0]` float sample to `i16` PCM with asymmetric
+/// negative scaling so `-1.0` round-trips cleanly to `i16::MIN` (`-32768`).
 #[inline]
 fn f32_to_i16(sample: f32) -> i16 {
     let clamped = sanitize_f32_sample(sample);
-    let scaled = (clamped * 32_767.0).round();
+    let scaled = if clamped < 0.0 {
+        (clamped * 32_768.0).round()
+    } else {
+        (clamped * 32_767.0).round()
+    };
     (scaled as i32).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16
 }
 
 /// Pure-Rust stereo/multi-channel downmixer and linear 16 kHz resampler with
-/// strict bounded buffering.
+/// continuous cross-chunk interpolation and strict bounded buffering.
 #[derive(Debug, Clone)]
 pub struct ResamplingPcmCapture {
     config: AudioCaptureConfig,
@@ -262,8 +268,37 @@ impl ResamplingPcmCapture {
         self.last_mono_sample = None;
     }
 
+    fn projected_output_samples(&self, mono_len: usize) -> usize {
+        if mono_len == 0 {
+            return 0;
+        }
+        let step = f64::from(self.config.input_sample_rate_hz) / f64::from(TARGET_SAMPLE_RATE_HZ);
+        let last_idx = if self.last_mono_sample.is_some() {
+            mono_len
+        } else {
+            mono_len - 1
+        };
+        let last_idx_f64 = last_idx as f64;
+        if self.fractional_pos > last_idx_f64 {
+            return 0;
+        }
+        (((last_idx_f64 - self.fractional_pos) / step).floor() as usize).saturating_add(1)
+    }
+
+    fn ensure_capacity_for(&self, mono_len: usize) -> Result<(), AudioCaptureError> {
+        let projected = self.projected_output_samples(mono_len);
+        let used = self
+            .total_emitted_samples
+            .saturating_add(self.pending_out.len());
+        if used.saturating_add(projected) > self.config.max_samples {
+            return Err(AudioCaptureError::BufferOverflow);
+        }
+        Ok(())
+    }
+
     /// Downmix interleaved `f32` hardware samples to mono, linearly resample to
     /// 16 kHz, and emit complete [`PcmFrame`] chunks while enforcing `max_samples`.
+    /// Trailing incomplete frames (`interleaved.len() % channels != 0`) are ignored.
     pub fn push_interleaved_f32(
         &mut self,
         interleaved: &[f32],
@@ -273,6 +308,7 @@ impl ResamplingPcmCapture {
         if frame_count == 0 {
             return Ok(Vec::new());
         }
+        self.ensure_capacity_for(frame_count)?;
 
         let mut mono = Vec::with_capacity(frame_count);
         for chunk in interleaved.chunks_exact(channels) {
@@ -288,6 +324,7 @@ impl ResamplingPcmCapture {
 
     /// Downmix interleaved `i16` hardware samples to mono, linearly resample to
     /// 16 kHz, and emit complete [`PcmFrame`] chunks while enforcing `max_samples`.
+    /// Trailing incomplete frames (`interleaved.len() % channels != 0`) are ignored.
     pub fn push_interleaved_i16(
         &mut self,
         interleaved: &[i16],
@@ -297,6 +334,7 @@ impl ResamplingPcmCapture {
         if frame_count == 0 {
             return Ok(Vec::new());
         }
+        self.ensure_capacity_for(frame_count)?;
 
         let mut mono = Vec::with_capacity(frame_count);
         for chunk in interleaved.chunks_exact(channels) {
@@ -313,26 +351,53 @@ impl ResamplingPcmCapture {
     fn resample_mono(&mut self, mono: &[f32]) -> Result<Vec<PcmFrame>, AudioCaptureError> {
         let step = f64::from(self.config.input_sample_rate_hz) / f64::from(TARGET_SAMPLE_RATE_HZ);
         let frame_len = self.config.output_frame_samples();
+        let prev = self.last_mono_sample;
+        let last_idx = if prev.is_some() {
+            mono.len()
+        } else {
+            mono.len() - 1
+        };
+        let last_idx_f64 = last_idx as f64;
+
+        let sample_at = |virtual_idx: usize| -> f32 {
+            match prev {
+                Some(p) => {
+                    if virtual_idx == 0 {
+                        p
+                    } else {
+                        mono[virtual_idx - 1]
+                    }
+                }
+                None => mono[virtual_idx],
+            }
+        };
 
         let mut pos = self.fractional_pos;
-        let len_f64 = mono.len() as f64;
-        while pos < len_f64 {
+        let mut staged = Vec::new();
+        while pos <= last_idx_f64 {
             let idx = pos.floor() as usize;
             let frac = (pos - (idx as f64)) as f32;
-            let s0 = mono[idx];
-            let s1 = if idx + 1 < mono.len() {
-                mono[idx + 1]
+            let s0 = sample_at(idx);
+            let s1 = if idx < last_idx {
+                sample_at(idx + 1)
             } else {
                 s0
             };
             let interpolated = s0 + (s1 - s0) * frac;
-            if self.total_emitted_samples + self.pending_out.len() >= self.config.max_samples {
+            if self
+                .total_emitted_samples
+                .saturating_add(self.pending_out.len())
+                .saturating_add(staged.len())
+                >= self.config.max_samples
+            {
                 return Err(AudioCaptureError::BufferOverflow);
             }
-            self.pending_out.push(f32_to_i16(interpolated));
+            staged.push(f32_to_i16(interpolated));
             pos += step;
         }
-        self.fractional_pos = pos - len_f64;
+
+        self.pending_out.extend_from_slice(&staged);
+        self.fractional_pos = pos - last_idx_f64;
         self.last_mono_sample = mono.last().copied();
 
         let mut frames = Vec::new();
