@@ -470,6 +470,8 @@ fn binary_cli_enforces_trend_policy_vision_and_category_latency_gates_and_ci_has
             "3.0",
             "--max-category-vision-increase",
             &added_vision.to_string(),
+            "--max-suite-vision-increase",
+            &added_vision.to_string(),
             "--json",
         ])
         .output()
@@ -521,6 +523,8 @@ fn binary_cli_enforces_trend_policy_vision_and_category_latency_gates_and_ci_has
             "--max-category-p95-ratio",
             "3.0",
             "--max-category-vision-increase",
+            &added_vision.to_string(),
+            "--max-suite-vision-increase",
             &added_vision.to_string(),
         ])
         .output()

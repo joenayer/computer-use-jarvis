@@ -1116,6 +1116,99 @@ fn try_parse_trend_common_flag(
             common.gates.max_category_vision_tokens_increase = Some(val);
             Ok(true)
         }
+        "--max-transport-errors-increase" => {
+            if common.gates.max_transport_errors_increase.is_some() {
+                return Err(CliError(
+                    "duplicate --max-transport-errors-increase flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-transport-errors-increase")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-transport-errors-increase value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_transport_errors_increase = Some(val);
+            Ok(true)
+        }
+        "--max-suite-pass-at-1-drop" => {
+            if common.gates.max_suite_pass_at_1_drop_pp.is_some() {
+                return Err(CliError(
+                    "duplicate --max-suite-pass-at-1-drop flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-suite-pass-at-1-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-suite-pass-at-1-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(
+                    "--max-suite-pass-at-1-drop must be finite within 0.0..=100.0".to_string(),
+                ));
+            }
+            common.gates.max_suite_pass_at_1_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-suite-pass-all-drop" => {
+            if common.gates.max_suite_pass_all_drop_pp.is_some() {
+                return Err(CliError(
+                    "duplicate --max-suite-pass-all-drop flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-suite-pass-all-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-suite-pass-all-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(
+                    "--max-suite-pass-all-drop must be finite within 0.0..=100.0".to_string(),
+                ));
+            }
+            common.gates.max_suite_pass_all_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-suite-p95-ratio" => {
+            if common.gates.max_suite_p95_ratio.is_some() {
+                return Err(CliError("duplicate --max-suite-p95-ratio flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-suite-p95-ratio")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-suite-p95-ratio value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || val < 1.0 {
+                return Err(CliError(
+                    "--max-suite-p95-ratio must be finite and >= 1.0".to_string(),
+                ));
+            }
+            common.gates.max_suite_p95_ratio = Some(val);
+            Ok(true)
+        }
+        "--max-suite-vision-increase" => {
+            if common.gates.max_suite_vision_tokens_increase.is_some() {
+                return Err(CliError(
+                    "duplicate --max-suite-vision-increase flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-suite-vision-increase")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-suite-vision-increase value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_suite_vision_tokens_increase = Some(val);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
