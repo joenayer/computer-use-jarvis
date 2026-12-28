@@ -1,6 +1,9 @@
 //! Local speech-to-text (STT) and VAD configuration, endpointing state machine,
 //! and pluggable backend traits for `computer-use-jarvis`.
 
+pub mod capture;
+pub mod streaming_stt;
+
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -99,6 +102,12 @@ impl VadEndpointer {
     #[must_use]
     pub const fn state(&self) -> VadState {
         self.state
+    }
+
+    /// Consecutive trailing silence frames observed while in [`VadState::Speech`].
+    #[must_use]
+    pub const fn silence_frames(&self) -> usize {
+        self.silence_frames
     }
 
     /// Process a single normalized frame energy in `[0.0, 1.0]`.
