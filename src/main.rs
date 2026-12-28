@@ -10,7 +10,8 @@ use computer_use_jarvis::bench_live::{
     run_external_bench_suite, run_external_bench_suite_live_3layer,
 };
 use computer_use_jarvis::bench_pack::{
-    export_bench_pack_report, render_pack_markdown, run_bench_pack_live_3layer,
+    compare_bench_pack_reports, export_bench_pack_report_with_diff, load_bench_pack_report_file,
+    render_pack_baseline_diff_markdown, render_pack_markdown, run_bench_pack_live_3layer,
     run_bench_pack_replay,
 };
 use computer_use_jarvis::runtime::{
@@ -139,7 +140,7 @@ fn main() -> ExitCode {
             "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         println!(
-            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--json] [--out PATH] [--format json|markdown] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
@@ -317,6 +318,19 @@ fn main() -> ExitCode {
     }
 
     if let CliCommand::BenchPack(opts) = command {
+        let baseline_pack = match opts.compare_baseline.as_deref() {
+            Some(path) => match load_bench_pack_report_file(Path::new(path)) {
+                Ok(pack) => Some(pack),
+                Err(err) => {
+                    eprintln!(
+                        "bench-pack baseline failed: {}",
+                        sanitize_hud_text(&err.to_string())
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
         let rt = match tokio::runtime::Runtime::new() {
             Ok(rt) => rt,
             Err(err) => {
@@ -368,6 +382,19 @@ fn main() -> ExitCode {
                 }
             }
         };
+        let baseline_diff = match baseline_pack.as_ref() {
+            Some(baseline) => match compare_bench_pack_reports(baseline, &pack, &opts.thresholds) {
+                Ok(diff) => Some(diff),
+                Err(err) => {
+                    eprintln!(
+                        "bench-pack baseline diff failed: {}",
+                        sanitize_hud_text(&err.to_string())
+                    );
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
         if let Some(out_path) = opts.out_path.as_deref() {
             let export_fmt = opts.report_format.unwrap_or_else(|| {
                 let lower = out_path.to_ascii_lowercase();
@@ -377,7 +404,12 @@ fn main() -> ExitCode {
                     BenchReportFormat::Json
                 }
             });
-            if let Err(err) = export_bench_pack_report(&pack, Path::new(out_path), export_fmt) {
+            if let Err(err) = export_bench_pack_report_with_diff(
+                &pack,
+                baseline_diff.as_ref(),
+                Path::new(out_path),
+                export_fmt,
+            ) {
                 eprintln!("bench-pack export failed: {}", sanitize_hud_text(&err));
                 return ExitCode::FAILURE;
             }
@@ -416,6 +448,37 @@ fn main() -> ExitCode {
                 pack.total_mid_task_steers,
                 pack.total_transport_errors,
             );
+        }
+        if let Some(diff) = baseline_diff.as_ref() {
+            let status = if diff.regressed { "REGRESSION" } else { "PASS" };
+            let summary_line = format!(
+                "pack-baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} suites_compared={} added_suites={} removed_suites={}",
+                diff.pass_at_1_delta_pp,
+                diff.current_trials,
+                diff.pass_all_delta_pp,
+                diff.p50_latency_delta_us,
+                diff.p95_latency_delta_us,
+                diff.vision_tokens_delta,
+                diff.transport_errors_delta,
+                diff.suite_diffs.len(),
+                diff.added_suites.len(),
+                diff.removed_suites.len(),
+            );
+            if opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Markdown) {
+                print!("{}", render_pack_baseline_diff_markdown(diff));
+            } else if opts.json_output
+                || (opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Json))
+            {
+                eprintln!("{summary_line}");
+            } else {
+                println!("{summary_line}");
+            }
+            if opts.fail_on_regression && diff.regressed {
+                for reason in &diff.regression_reasons {
+                    eprintln!("regression: {}", sanitize_hud_text(reason));
+                }
+                return ExitCode::FAILURE;
+            }
         }
         return ExitCode::SUCCESS;
     }

@@ -964,146 +964,179 @@ pub async fn run_external_bench_suite_live_3layer(
         .map(|(report, _)| report)
 }
 
+pub(crate) struct Live3LayerBenchSession {
+    client: Arc<RmcpStreamableClient>,
+    l2: Arc<dyn L2RilPlanner>,
+    l3: Arc<dyn L3BatchPlanner>,
+    l2_enabled: bool,
+    l3_enabled: bool,
+    merged_masks: Vec<String>,
+}
+
+impl Live3LayerBenchSession {
+    pub(crate) async fn connect(planner_cfg: &BenchLivePlannerConfig) -> Result<Self, String> {
+        let mcp_url = planner_cfg
+            .endpoint
+            .mcp_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "JARVIS_MCP_URL must be set for --live-mcp benchmark execution".to_string()
+            })?;
+        validate_mcp_endpoint_url(mcp_url)
+            .map_err(|err| format!("invalid JARVIS_MCP_URL for --bench-live: {err}"))?;
+
+        // Validate all optional L2/L3 URLs and API keys fail-closed before any outbound connection.
+        let l2_cfg = if !planner_cfg.no_l2
+            && let Some(l2_url) = planner_cfg
+                .endpoint
+                .l2_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            validate_mcp_endpoint_url(l2_url)
+                .map_err(|err| format!("invalid JARVIS_L2_ENDPOINT for --bench-live: {err}"))?;
+            let mut cfg = L2ClientConfig::new(l2_url, &planner_cfg.endpoint.l2_model)
+                .map_err(|err| format!("failed to configure L2 benchmark client: {err}"))?;
+            if let Some(key) = planner_cfg.endpoint.l2_api_key.as_deref() {
+                cfg = cfg
+                    .with_api_key(key)
+                    .map_err(|err| format!("invalid JARVIS_L2_API_KEY for --bench-live: {err}"))?;
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        let l3_cfg = if !planner_cfg.no_l3
+            && let Some(l3_url) = planner_cfg
+                .endpoint
+                .l3_endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            validate_mcp_endpoint_url(l3_url)
+                .map_err(|err| format!("invalid JARVIS_L3_ENDPOINT for --bench-live: {err}"))?;
+            let mut cfg = L3ClientConfig::new(l3_url, &planner_cfg.endpoint.l3_model)
+                .map_err(|err| format!("failed to configure L3 benchmark client: {err}"))?;
+            if let Some(key) = planner_cfg.endpoint.l3_api_key.as_deref() {
+                cfg = cfg
+                    .with_api_key(key)
+                    .map_err(|err| format!("invalid JARVIS_L3_API_KEY for --bench-live: {err}"))?;
+            }
+            Some(cfg)
+        } else {
+            None
+        };
+
+        // Connect MCP first (validates mcp_auth_token and reachability) before outbound L2/L3 handshakes.
+        let connect_opts = RmcpConnectOptions {
+            auth_token: planner_cfg.endpoint.mcp_auth_token.clone(),
+            ..RmcpConnectOptions::default()
+        };
+        let client = Arc::new(
+            RmcpStreamableClient::connect_with_options(mcp_url, connect_opts)
+                .await
+                .map_err(|err| format!("failed to connect live MCP benchmark server: {err}"))?,
+        );
+
+        let mut merged_masks: Vec<String> = Vec::new();
+        let mut seen_masks: HashSet<&str> = HashSet::new();
+        for pat in planner_cfg
+            .endpoint
+            .custom_mask_patterns
+            .iter()
+            .chain(planner_cfg.custom_mask_patterns.iter())
+        {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= MAX_CUSTOM_MASK_PATTERN_BYTES
+                && seen_masks.insert(trimmed)
+            {
+                merged_masks.push(trimmed.to_string());
+                if merged_masks.len() >= MAX_CUSTOM_MASK_PATTERNS {
+                    break;
+                }
+            }
+        }
+
+        let (l2, l2_enabled): (Arc<dyn L2RilPlanner>, bool) = if let Some(cfg) = l2_cfg {
+            let l2_client = L2LiveClient::connect(cfg)
+                .await
+                .map_err(|err| format!("failed to connect live L2 benchmark client: {err}"))?;
+            (
+                Arc::new(LiveL2RilPlanner::with_mask_patterns(
+                    l2_client,
+                    merged_masks.clone(),
+                )),
+                true,
+            )
+        } else {
+            (Arc::new(NoopL2RilPlanner), false)
+        };
+
+        let (l3, l3_enabled): (Arc<dyn L3BatchPlanner>, bool) = if let Some(cfg) = l3_cfg {
+            let l3_client = L3LiveClient::connect(cfg)
+                .await
+                .map_err(|err| format!("failed to connect live L3 benchmark client: {err}"))?;
+            (
+                Arc::new(LiveL3BatchPlanner::with_mask_patterns(
+                    l3_client,
+                    merged_masks.clone(),
+                )),
+                true,
+            )
+        } else {
+            (Arc::new(NoopL3BatchPlanner), false)
+        };
+
+        Ok(Self {
+            client,
+            l2,
+            l3,
+            l2_enabled,
+            l3_enabled,
+            merged_masks,
+        })
+    }
+
+    pub(crate) async fn run_suite_with_latencies(
+        &self,
+        suite_name: impl Into<String>,
+        tasks: &[ExternalBenchTask],
+        trials: u8,
+    ) -> (LiveBenchReport, Vec<u64>) {
+        run_external_bench_suite_with_planners_and_masks(
+            suite_name,
+            BenchExecutionMode::LiveMcp,
+            tasks,
+            trials,
+            || SharedBenchRmcpTransport(Arc::clone(&self.client)),
+            BenchPlanners {
+                l2: Arc::clone(&self.l2),
+                l3: Arc::clone(&self.l3),
+                l2_enabled: self.l2_enabled,
+                l3_enabled: self.l3_enabled,
+            },
+            &self.merged_masks,
+        )
+        .await
+    }
+}
+
 pub(crate) async fn run_external_bench_suite_live_3layer_with_latencies(
     suite_name: impl Into<String>,
     tasks: &[ExternalBenchTask],
     trials: u8,
     planner_cfg: &BenchLivePlannerConfig,
 ) -> Result<(LiveBenchReport, Vec<u64>), String> {
-    let mcp_url = planner_cfg
-        .endpoint
-        .mcp_url
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "JARVIS_MCP_URL must be set for --live-mcp benchmark execution".to_string()
-        })?;
-    validate_mcp_endpoint_url(mcp_url)
-        .map_err(|err| format!("invalid JARVIS_MCP_URL for --bench-live: {err}"))?;
-
-    // Validate all optional L2/L3 URLs and API keys fail-closed before any outbound connection.
-    let l2_cfg = if !planner_cfg.no_l2
-        && let Some(l2_url) = planner_cfg
-            .endpoint
-            .l2_endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        validate_mcp_endpoint_url(l2_url)
-            .map_err(|err| format!("invalid JARVIS_L2_ENDPOINT for --bench-live: {err}"))?;
-        let mut cfg = L2ClientConfig::new(l2_url, &planner_cfg.endpoint.l2_model)
-            .map_err(|err| format!("failed to configure L2 benchmark client: {err}"))?;
-        if let Some(key) = planner_cfg.endpoint.l2_api_key.as_deref() {
-            cfg = cfg
-                .with_api_key(key)
-                .map_err(|err| format!("invalid JARVIS_L2_API_KEY for --bench-live: {err}"))?;
-        }
-        Some(cfg)
-    } else {
-        None
-    };
-
-    let l3_cfg = if !planner_cfg.no_l3
-        && let Some(l3_url) = planner_cfg
-            .endpoint
-            .l3_endpoint
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    {
-        validate_mcp_endpoint_url(l3_url)
-            .map_err(|err| format!("invalid JARVIS_L3_ENDPOINT for --bench-live: {err}"))?;
-        let mut cfg = L3ClientConfig::new(l3_url, &planner_cfg.endpoint.l3_model)
-            .map_err(|err| format!("failed to configure L3 benchmark client: {err}"))?;
-        if let Some(key) = planner_cfg.endpoint.l3_api_key.as_deref() {
-            cfg = cfg
-                .with_api_key(key)
-                .map_err(|err| format!("invalid JARVIS_L3_API_KEY for --bench-live: {err}"))?;
-        }
-        Some(cfg)
-    } else {
-        None
-    };
-
-    // Connect MCP first (validates mcp_auth_token and reachability) before outbound L2/L3 handshakes.
-    let connect_opts = RmcpConnectOptions {
-        auth_token: planner_cfg.endpoint.mcp_auth_token.clone(),
-        ..RmcpConnectOptions::default()
-    };
-    let client = Arc::new(
-        RmcpStreamableClient::connect_with_options(mcp_url, connect_opts)
-            .await
-            .map_err(|err| format!("failed to connect live MCP benchmark server: {err}"))?,
-    );
-
-    let mut merged_masks: Vec<String> = Vec::new();
-    let mut seen_masks: HashSet<&str> = HashSet::new();
-    for pat in planner_cfg
-        .endpoint
-        .custom_mask_patterns
-        .iter()
-        .chain(planner_cfg.custom_mask_patterns.iter())
-    {
-        let trimmed = pat.trim();
-        if !trimmed.is_empty()
-            && trimmed.len() <= MAX_CUSTOM_MASK_PATTERN_BYTES
-            && seen_masks.insert(trimmed)
-        {
-            merged_masks.push(trimmed.to_string());
-            if merged_masks.len() >= MAX_CUSTOM_MASK_PATTERNS {
-                break;
-            }
-        }
-    }
-
-    let (l2_planner, l2_enabled): (Arc<dyn L2RilPlanner>, bool) = if let Some(cfg) = l2_cfg {
-        let l2_client = L2LiveClient::connect(cfg)
-            .await
-            .map_err(|err| format!("failed to connect live L2 benchmark client: {err}"))?;
-        (
-            Arc::new(LiveL2RilPlanner::with_mask_patterns(
-                l2_client,
-                merged_masks.clone(),
-            )),
-            true,
-        )
-    } else {
-        (Arc::new(NoopL2RilPlanner), false)
-    };
-
-    let (l3_planner, l3_enabled): (Arc<dyn L3BatchPlanner>, bool) = if let Some(cfg) = l3_cfg {
-        let l3_client = L3LiveClient::connect(cfg)
-            .await
-            .map_err(|err| format!("failed to connect live L3 benchmark client: {err}"))?;
-        (
-            Arc::new(LiveL3BatchPlanner::with_mask_patterns(
-                l3_client,
-                merged_masks.clone(),
-            )),
-            true,
-        )
-    } else {
-        (Arc::new(NoopL3BatchPlanner), false)
-    };
-
-    let (report, latencies) = run_external_bench_suite_with_planners_and_masks(
-        suite_name,
-        BenchExecutionMode::LiveMcp,
-        tasks,
-        trials,
-        || SharedBenchRmcpTransport(Arc::clone(&client)),
-        BenchPlanners {
-            l2: l2_planner,
-            l3: l3_planner,
-            l2_enabled,
-            l3_enabled,
-        },
-        &merged_masks,
-    )
-    .await;
-    Ok((report, latencies))
+    let session = Live3LayerBenchSession::connect(planner_cfg).await?;
+    Ok(session
+        .run_suite_with_latencies(suite_name, tasks, trials)
+        .await)
 }
 
 /// Execute all tasks in `tasks` for `trials` independent runs through

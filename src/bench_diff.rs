@@ -165,7 +165,10 @@ fn validate_baseline_path(path: &Path) -> Result<Metadata, BenchDiffError> {
     Ok(meta)
 }
 
-fn validate_report_invariants(report: &LiveBenchReport, label: &str) -> Result<(), BenchDiffError> {
+pub(crate) fn validate_report_invariants(
+    report: &LiveBenchReport,
+    label: &str,
+) -> Result<(), BenchDiffError> {
     if report.suite_name.trim().is_empty() {
         return Err(BenchDiffError::InvalidReport(format!(
             "{label} report has empty suite_name"
@@ -229,13 +232,7 @@ fn validate_report_invariants(report: &LiveBenchReport, label: &str) -> Result<(
     Ok(())
 }
 
-/// Load and validate a previously exported [`LiveBenchReport`] JSON file.
-///
-/// Fails closed on empty paths, trailing slashes, `..` traversal, symlinks
-/// (target or any ancestor, enforced via `O_NOFOLLOW | O_NONBLOCK` + post-open
-/// `fstat` identity verification on Unix), non-regular files, files exceeding
-/// [`MAX_BASELINE_REPORT_BYTES`], malformed JSON, or invalid report invariants.
-pub fn load_bench_report_file(path: &Path) -> Result<LiveBenchReport, BenchDiffError> {
+pub(crate) fn read_bounded_baseline_bytes(path: &Path) -> Result<Vec<u8>, BenchDiffError> {
     let _pre_meta = validate_baseline_path(path)?;
 
     let mut open_opts = OpenOptions::new();
@@ -283,6 +280,17 @@ pub fn load_bench_report_file(path: &Path) -> Result<LiveBenchReport, BenchDiffE
             limit_bytes: MAX_BASELINE_REPORT_BYTES,
         });
     }
+    Ok(buf)
+}
+
+/// Load and validate a previously exported [`LiveBenchReport`] JSON file.
+///
+/// Fails closed on empty paths, trailing slashes, `..` traversal, symlinks
+/// (target or any ancestor, enforced via `O_NOFOLLOW | O_NONBLOCK` + post-open
+/// `fstat` identity verification on Unix), non-regular files, files exceeding
+/// [`MAX_BASELINE_REPORT_BYTES`], malformed JSON, or invalid report invariants.
+pub fn load_bench_report_file(path: &Path) -> Result<LiveBenchReport, BenchDiffError> {
+    let buf = read_bounded_baseline_bytes(path)?;
     let report: LiveBenchReport =
         serde_json::from_slice(&buf).map_err(|err| BenchDiffError::InvalidJson(err.to_string()))?;
     validate_report_invariants(&report, "baseline")?;
