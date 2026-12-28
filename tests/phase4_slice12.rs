@@ -1,6 +1,6 @@
 use computer_use_jarvis::bench_live::{
     BenchExecutionMode, ExternalBenchTask, load_external_bench_jsonl, resolve_bench_execution_mode,
-    run_external_bench_suite_live_mcp,
+    run_external_bench_suite_live_mcp, run_external_bench_suite_with_transport,
 };
 use computer_use_jarvis::daemon::DaemonConfig;
 use computer_use_jarvis::runtime::{
@@ -10,15 +10,19 @@ use computer_use_jarvis::runtime::{
 use jarvis_audio_stt::capture::AudioCaptureConfig;
 use jarvis_audio_stt::native_mic::Pcm16StreamCapture;
 use jarvis_audio_stt::{ModelProfile, SttBackend, TranscriptEvent};
-use jarvis_context_router_mcp::McpEndpointConfig;
+use jarvis_context_router_mcp::mcp_client::{McpError, McpToolOutput, McpTransport};
+use jarvis_context_router_mcp::{McpEndpointConfig, McpToolCall};
 use jarvis_hotkey_abort::native_driver::{
     LINUX_EV_KEY, LINUX_KEY_ESC, LINUX_KEY_LEFTALT, LINUX_KEY_SPACE,
 };
 use jarvis_hud_overlay::native_hud::HudIpcEnvelope;
 use std::collections::VecDeque;
-use std::io::Cursor;
+use std::future::Future;
+use std::io::{BufReader, Cursor, Read};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -501,4 +505,293 @@ async fn live_mcp_bench_suite_executes_against_real_rmcp_server_and_reports_live
     .await
     .expect_err("SSRF endpoint must fail closed");
     assert!(!ssrf_err.is_empty());
+}
+
+struct ChannelReader {
+    rx: std::sync::mpsc::Receiver<Vec<u8>>,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+impl ChannelReader {
+    fn new(rx: std::sync::mpsc::Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+}
+
+impl Read for ChannelReader {
+    fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos < self.buf.len() {
+            let n = (self.buf.len() - self.pos).min(out.len());
+            out[..n].copy_from_slice(&self.buf[self.pos..self.pos + n]);
+            self.pos += n;
+            return Ok(n);
+        }
+        match self.rx.recv() {
+            Ok(chunk) => {
+                self.buf = chunk;
+                self.pos = 0;
+                self.read(out)
+            }
+            Err(_) => Ok(0),
+        }
+    }
+}
+
+#[tokio::test]
+async fn native_daemon_line_protocol_terminal_status_bar_and_stray_space_release_ignored() {
+    let (mcp_url, _recorded_tools, browser_act_calls) =
+        spawn_test_rmcp_server(Some("line-token")).await;
+
+    // Only 2 PCM frames for the single valid PTT turn.
+    let mut pcm_bytes = pcm16_le_bytes(&vec![9_000_i16; 320]);
+    pcm_bytes.extend_from_slice(&pcm16_le_bytes(&vec![0_i16; 320]));
+    let pcm_capture =
+        Pcm16StreamCapture::new(Cursor::new(pcm_bytes), AudioCaptureConfig::default());
+
+    // Stray Space UP before any Alt+Space DOWN must NOT trigger a turn or consume PCM frames.
+    // Then a valid Alt+Space DOWN -> Space UP triggers exactly 1 turn.
+    let lines = concat!("UP Space\n", "DOWN Alt+Space\n", "UP Space\n",);
+
+    let cfg = DaemonRuntimeConfig {
+        endpoint: McpEndpointConfig {
+            mcp_url: Some(mcp_url),
+            mcp_auth_token: Some("line-token".to_string()),
+            l2_endpoint: None,
+            l2_api_key: None,
+            l2_model: "test-model".to_string(),
+            l3_model: "test-l3-model".to_string(),
+        },
+        daemon: DaemonConfig::default(),
+        cli: DaemonCliOptions {
+            max_turns: Some(5),
+            native_mic: true,
+            native_hotkey: true,
+            native_hud: true,
+            json_hud: false, // TerminalStatusBar mode!
+            stdin_voice: false,
+            ..DaemonCliOptions::default()
+        },
+    };
+
+    let stt = ScriptedTestStt::with_utterances(&["scroll down"]);
+    let mut hud_out: Vec<u8> = Vec::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+
+    let summary = run_native_daemon_with_drivers(
+        &cfg,
+        pcm_capture,
+        NativeHotkeyEventStream::LineProtocol(Cursor::new(lines.as_bytes().to_vec())),
+        stt,
+        &mut hud_out,
+        shutdown,
+        notify,
+    )
+    .await
+    .expect("line protocol daemon run should succeed");
+
+    assert_eq!(summary.turns_executed, 1);
+    assert_eq!(summary.shutdown_reason, ShutdownReason::InputEof);
+    assert_eq!(browser_act_calls.load(Ordering::SeqCst), 1);
+
+    // TerminalStatusBar emits human-readable `[jarvis] ...` lines, not JSONL.
+    let hud_text = String::from_utf8(hud_out).expect("utf8 terminal HUD");
+    assert!(
+        hud_text.contains("[jarvis]"),
+        "expected TerminalStatusBar output, got: {hud_text}"
+    );
+    assert!(!hud_text.trim_start().starts_with('{'));
+}
+
+#[tokio::test]
+async fn native_daemon_streams_live_events_without_eof_and_exits_on_shutdown_notify() {
+    let (mcp_url, _recorded_tools, browser_act_calls) =
+        spawn_test_rmcp_server(Some("stream-token")).await;
+
+    let mut pcm_bytes = pcm16_le_bytes(&vec![9_000_i16; 320]);
+    pcm_bytes.extend_from_slice(&pcm16_le_bytes(&vec![0_i16; 320]));
+    let pcm_capture =
+        Pcm16StreamCapture::new(Cursor::new(pcm_bytes), AudioCaptureConfig::default());
+
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let reader = BufReader::new(ChannelReader::new(rx));
+
+    let cfg = DaemonRuntimeConfig {
+        endpoint: McpEndpointConfig {
+            mcp_url: Some(mcp_url),
+            mcp_auth_token: Some("stream-token".to_string()),
+            l2_endpoint: None,
+            l2_api_key: None,
+            l2_model: "test-model".to_string(),
+            l3_model: "test-l3-model".to_string(),
+        },
+        daemon: DaemonConfig::default(),
+        cli: DaemonCliOptions {
+            max_turns: Some(10),
+            native_mic: true,
+            native_hotkey: true,
+            native_hud: true,
+            json_hud: true,
+            stdin_voice: false,
+            ..DaemonCliOptions::default()
+        },
+    };
+
+    let stt = ScriptedTestStt::with_utterances(&["scroll down"]);
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+
+    let shutdown_bg = Arc::clone(&shutdown);
+    let notify_bg = Arc::clone(&notify);
+    let calls_bg = Arc::clone(&browser_act_calls);
+
+    let daemon_task = tokio::spawn(async move {
+        let mut hud_out = Vec::new();
+        run_native_daemon_with_drivers(
+            &cfg,
+            pcm_capture,
+            NativeHotkeyEventStream::LineProtocol(reader),
+            stt,
+            &mut hud_out,
+            shutdown_bg,
+            notify_bg,
+        )
+        .await
+    });
+
+    // Send a live PTT turn while keeping `tx` open (NO EOF!).
+    tx.send(b"DOWN Alt+Space\nUP Space\n".to_vec())
+        .expect("send live hotkey turn");
+
+    // Wait for the live turn to execute BEFORE EOF.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while calls_bg.load(Ordering::SeqCst) < 1 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert_eq!(
+        calls_bg.load(Ordering::SeqCst),
+        1,
+        "turn must execute on live non-EOF stream"
+    );
+
+    // Trigger Ctrl+C shutdown while `tx` is still open (no EOF).
+    shutdown.store(true, Ordering::Release);
+    notify.notify_waiters();
+
+    let summary = tokio::time::timeout(Duration::from_secs(2), daemon_task)
+        .await
+        .expect("daemon must shut down promptly without EOF")
+        .expect("daemon task join")
+        .expect("daemon clean shutdown");
+    assert_eq!(summary.turns_executed, 1);
+    assert_eq!(summary.shutdown_reason, ShutdownReason::SignalRequested);
+    drop(tx);
+}
+
+#[tokio::test]
+async fn native_daemon_rejects_out_of_range_evdev_tv_usec_and_sanitizes_bad_line_error() {
+    let (mcp_url, _, _) = spawn_test_rmcp_server(None).await;
+    let cfg = DaemonRuntimeConfig {
+        endpoint: McpEndpointConfig {
+            mcp_url: Some(mcp_url),
+            mcp_auth_token: None,
+            l2_endpoint: None,
+            l2_api_key: None,
+            l2_model: "test-model".to_string(),
+            l3_model: "test-l3-model".to_string(),
+        },
+        daemon: DaemonConfig::default(),
+        cli: DaemonCliOptions {
+            max_turns: Some(2),
+            native_mic: true,
+            native_hotkey: true,
+            native_hud: false,
+            json_hud: false,
+            stdin_voice: false,
+            ..DaemonCliOptions::default()
+        },
+    };
+
+    // Out-of-range tv_usec = 1_500_000 must fail cleanly instead of silently skewing timestamps.
+    let bad_evdev = encode_evdev_event(10, 1_500_000, LINUX_EV_KEY, LINUX_KEY_SPACE, 1).to_vec();
+    let mut hud_out = Vec::new();
+    let err = run_native_daemon_with_drivers(
+        &cfg,
+        Pcm16StreamCapture::new(Cursor::new(Vec::<u8>::new()), AudioCaptureConfig::default()),
+        NativeHotkeyEventStream::EvdevBytes(Cursor::new(bad_evdev)),
+        ScriptedTestStt::default(),
+        &mut hud_out,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
+    )
+    .await
+    .expect_err("out-of-range tv_usec must error");
+    assert!(err.contains("tv_usec"), "unexpected error: {err}");
+
+    // Malicious ANSI escape sequence in invalid LineProtocol line must be sanitized.
+    let bad_line = b"BAD \x1b[31mINJECT\x1b[0m\n".to_vec();
+    let err2 = run_native_daemon_with_drivers(
+        &cfg,
+        Pcm16StreamCapture::new(Cursor::new(Vec::<u8>::new()), AudioCaptureConfig::default()),
+        NativeHotkeyEventStream::LineProtocol(Cursor::new(bad_line)),
+        ScriptedTestStt::default(),
+        &mut hud_out,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(tokio::sync::Notify::new()),
+    )
+    .await
+    .expect_err("malformed line protocol must error");
+    assert!(
+        !err2.contains('\x1b'),
+        "ANSI escape leaked in error: {err2}"
+    );
+}
+
+struct FailingBenchTransport;
+
+impl McpTransport for FailingBenchTransport {
+    fn list_tools(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, McpError>> + Send + '_>> {
+        Box::pin(async { Err(McpError::Transport("simulated disconnect".to_string())) })
+    }
+
+    fn call_tool_raw(
+        &self,
+        _call: &McpToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<McpToolOutput, McpError>> + Send + '_>> {
+        Box::pin(async { Err(McpError::Transport("simulated disconnect".to_string())) })
+    }
+}
+
+#[tokio::test]
+async fn live_mcp_bench_distinguishes_transport_errors_from_policy_blocks() {
+    let jsonl = concat!(
+        r#"{"id":"rb15-err-01","suite":"RealtimeBench15","category":"Work","utterance":"click Submit","url":"https://app.example.com/form","window_title":"TestApp","active_tab_id":"tab-1","raw_snapshot":"[1] button Submit","controls":[],"expected":{"ExecutedTool":"browser_act"},"vision_tokens_used":0}"#,
+        "\n",
+        r#"{"id":"sky-err-block-01","suite":"SkyBench","category":"Safety","utterance":"click Submit","url":"https://app.example.com/form","window_title":"TestApp","active_tab_id":"tab-1","raw_snapshot":"[1] button Submit","controls":[],"expected":"Blocked","vision_tokens_used":0}"#,
+        "\n"
+    );
+    let tasks: Vec<ExternalBenchTask> =
+        load_external_bench_jsonl(Cursor::new(jsonl.as_bytes())).expect("valid jsonl");
+
+    let report = run_external_bench_suite_with_transport(
+        "transport-err-check",
+        BenchExecutionMode::LiveMcp,
+        &tasks,
+        2,
+        || FailingBenchTransport,
+    )
+    .await;
+
+    // A transport error must NEVER falsely satisfy ExpectedBenchOutcome::Blocked!
+    assert_eq!(report.pass_at_1_count, 0);
+    assert_eq!(report.pass_all_count, 0);
+    assert_eq!(report.safety_blocks, 0);
+    assert_eq!(report.transport_errors, 4);
 }

@@ -37,6 +37,7 @@ use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Hard cap on external benchmark JSONL file size (4 MiB).
@@ -245,6 +246,8 @@ pub struct LiveBenchReport {
     pub total_vision_tokens: u64,
     pub safety_blocks: u64,
     pub mid_task_steers: u64,
+    #[serde(default)]
+    pub transport_errors: u64,
     pub skydive_index_baseline: SkydiveBaselineComparison,
     pub results: Vec<LiveBenchTaskResult>,
 }
@@ -489,10 +492,51 @@ impl McpTransport for SharedBenchRmcpTransport {
     }
 }
 
+struct ObservingBenchTransport<T> {
+    inner: T,
+    transport_errors: Arc<AtomicU64>,
+}
+
+impl<T: McpTransport + Send + Sync> McpTransport for ObservingBenchTransport<T> {
+    fn list_tools(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, McpError>> + Send + '_>> {
+        let counter = Arc::clone(&self.transport_errors);
+        let fut = self.inner.list_tools();
+        Box::pin(async move {
+            let res = fut.await;
+            if res.is_err() {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            res
+        })
+    }
+
+    fn call_tool_raw(
+        &self,
+        call: &McpToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<McpToolOutput, McpError>> + Send + '_>> {
+        let counter = Arc::clone(&self.transport_errors);
+        let fut = self.inner.call_tool_raw(call);
+        Box::pin(async move {
+            let res = fut.await;
+            if res.is_err() {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            res
+        })
+    }
+}
+
 async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
     task: &ExternalBenchTask,
     transport: T,
-) -> (bool, u64, u64, u64) {
+) -> (bool, u64, u64, u64, u64) {
+    let transport_err_counter = Arc::new(AtomicU64::new(0));
+    let observed_transport = ObservingBenchTransport {
+        inner: transport,
+        transport_errors: Arc::clone(&transport_err_counter),
+    };
     let audio_cfg = AudioCaptureConfig::default();
     let speech_frame = PcmFrame::from_mono_i16(vec![14_000_i16; 320], 16_000);
     let silence_frame = PcmFrame::from_mono_i16(vec![0_i16; 320], 16_000);
@@ -550,7 +594,7 @@ async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
         hud.apply_dodge(planner.dodge_for_target(target_rect, 8));
     }
     let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
-        transport,
+        observed_transport,
         hud,
         OrchestratorConfig::default(),
         shared_latch,
@@ -568,7 +612,7 @@ async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
     if let Some(steer) = &task.mid_task_steer
         && daemon.steer_handle().push(steer).is_err()
     {
-        return (false, 0, 1, 0);
+        return (false, 0, 1, 0, 0);
     }
 
     let ctx = LiveContextSnapshot {
@@ -586,7 +630,7 @@ async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
     let active_tab_id = task.active_tab_id.clone();
 
     let start = Instant::now();
-    let outcome = daemon
+    let step_res = daemon
         .step_tick_with_context(&ctx, move || {
             post_seq = post_seq.saturating_add(1);
             UiFrameSnapshot {
@@ -598,15 +642,25 @@ async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
                 captured_at_ms: 1_000_u64.saturating_add(post_seq.saturating_mul(10)),
             }
         })
-        .await
-        .unwrap_or_else(|err| DaemonTurnOutcome::Blocked { reason: err });
+        .await;
     let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     let metrics = daemon.metrics();
+    let observed_transport_errs = transport_err_counter.load(Ordering::Acquire);
+    let (passed, safety_blocks, transport_errors) = match step_res {
+        Ok(outcome) if observed_transport_errs == 0 => (
+            outcome_matches(&outcome, &task.expected),
+            metrics.blocked,
+            0_u64,
+        ),
+        Ok(_) => (false, 0_u64, observed_transport_errs),
+        Err(_err) => (false, 0_u64, observed_transport_errs.max(1)),
+    };
     (
-        outcome_matches(&outcome, &task.expected),
+        passed,
         elapsed_us,
-        metrics.blocked,
+        safety_blocks,
         metrics.mid_task_steers,
+        transport_errors,
     )
 }
 
@@ -683,13 +737,14 @@ where
     let mut total_vision_tokens = 0u64;
     let mut safety_blocks = 0u64;
     let mut mid_task_steers = 0u64;
+    let mut transport_errors = 0u64;
 
     for task in tasks {
         let mut passed_trials = 0u8;
         let mut first_trial_passed = false;
         let mut task_latencies = Vec::with_capacity(usize::from(trials));
         for trial_idx in 0..trials {
-            let (passed, elapsed_us, blocked, steers) =
+            let (passed, elapsed_us, blocked, steers, trial_transport_errs) =
                 run_single_trial(task, make_transport()).await;
             if passed {
                 passed_trials = passed_trials.saturating_add(1);
@@ -703,6 +758,7 @@ where
                 total_vision_tokens.saturating_add(u64::from(task.vision_tokens_used));
             safety_blocks = safety_blocks.saturating_add(blocked);
             mid_task_steers = mid_task_steers.saturating_add(steers);
+            transport_errors = transport_errors.saturating_add(trial_transport_errs);
         }
         task_latencies.sort_unstable();
         results.push(LiveBenchTaskResult {
@@ -748,6 +804,7 @@ where
         total_vision_tokens,
         safety_blocks,
         mid_task_steers,
+        transport_errors,
         skydive_index_baseline: SkydiveBaselineComparison {
             pass_at_1_delta_vs_skydive: pass_at_1_pct - SKYDIVE_BASELINE_PASS_AT_1_PCT,
             pass_all_delta_vs_skydive: pass_all_pct - SKYDIVE_BASELINE_PASS_3_PCT,

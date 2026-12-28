@@ -6,10 +6,12 @@ use computer_use_jarvis::bench_live::{
     run_external_bench_suite, run_external_bench_suite_live_mcp,
 };
 use computer_use_jarvis::runtime::{
-    CliCommand, DaemonRuntimeConfig, parse_cli_args, run_live_daemon_with_notify,
+    CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
+    run_live_daemon_with_notify, run_native_daemon_with_drivers,
 };
-use jarvis_audio_stt::capture::detect_default_input_backend;
-use jarvis_audio_stt::native_mic::probe_native_mic_binary;
+use jarvis_audio_stt::capture::{AudioCaptureConfig, detect_default_input_backend};
+use jarvis_audio_stt::native_mic::{NativeMicProcess, probe_native_mic_binary};
+use jarvis_audio_stt::streaming_stt::SherpaCliSttBackend;
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
 use jarvis_context_router_mcp::mcp_client::DEFAULT_CONNECT_TIMEOUT;
 use jarvis_context_router_mcp::url_resolver::resolve_and_pin_endpoint_with_timeout;
@@ -20,11 +22,64 @@ use jarvis_hud_overlay::native_hud::probe_native_hud_capabilities;
 use jarvis_hud_overlay::surface::{detect_overlay_platform, sanitize_hud_text};
 use jarvis_hud_overlay::{ConsoleHudSink, HudSink, HudState, LatencyTelemetry};
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn resolve_sherpa_cli_binary() -> Result<PathBuf, String> {
+    if let Some(explicit) = std::env::var_os("JARVIS_SHERPA_BIN") {
+        let candidate = PathBuf::from(explicit);
+        if candidate.is_absolute() && is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+        return Err(format!(
+            "JARVIS_SHERPA_BIN '{}' is not an absolute executable file",
+            candidate.display()
+        ));
+    }
+    let program = if cfg!(windows) {
+        "sherpa-onnx-cli.exe"
+    } else {
+        "sherpa-onnx-cli"
+    };
+    let Some(path_var) = std::env::var_os("PATH") else {
+        return Err(format!(
+            "local STT binary '{program}' not found (PATH is unset; set JARVIS_SHERPA_BIN)"
+        ));
+    };
+    for dir in std::env::split_paths(&path_var) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(program);
+        if is_executable_file(&candidate) {
+            return Ok(candidate);
+        }
+    }
+    Err(format!(
+        "local STT binary '{program}' not found in absolute PATH directories (set JARVIS_SHERPA_BIN)"
+    ))
+}
 
 fn sanitize_doctor_url(raw: &str) -> String {
     let without_query = raw.split(['?', '#']).next().unwrap_or(raw);
@@ -117,7 +172,7 @@ fn main() -> ExitCode {
             }
         } else {
             println!(
-                "{} [{}]: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={}",
+                "{} [{}]: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={}",
                 sanitize_hud_text(&report.suite_name),
                 report.execution_mode.as_str(),
                 report.pass_at_1_pct,
@@ -132,6 +187,7 @@ fn main() -> ExitCode {
                 report.total_vision_tokens,
                 report.safety_blocks,
                 report.mid_task_steers,
+                report.transport_errors,
             );
         }
         return ExitCode::SUCCESS;
@@ -139,6 +195,10 @@ fn main() -> ExitCode {
 
     if let CliCommand::Daemon(cli_opts) = command {
         let runtime_cfg = DaemonRuntimeConfig::from_env_and_cli(cli_opts);
+        if let Err(err) = runtime_cfg.validate() {
+            eprintln!("daemon failed: {err}");
+            return ExitCode::FAILURE;
+        }
         let rt = match tokio::runtime::Runtime::new() {
             Ok(rt) => rt,
             Err(err) => {
@@ -157,10 +217,69 @@ fn main() -> ExitCode {
                     notify_signal.notify_waiters();
                 }
             });
-            let reader = BufReader::new(std::io::stdin());
             let stdout = std::io::stdout();
-            run_live_daemon_with_notify(&runtime_cfg, reader, stdout, shutdown, shutdown_notify)
-                .await
+            if runtime_cfg.cli.native_mic {
+                let model_paths = ModelPaths::from_env(ModelProfile::MoonshineBaseEnInt8)
+                    .ok_or_else(|| {
+                        "JARVIS_MODELS_DIR must be set for --daemon --native-mic".to_string()
+                    })?;
+                if !model_paths.model_dir.is_dir() {
+                    return Err(format!(
+                        "local STT model directory not found: {}",
+                        model_paths.model_dir.display()
+                    ));
+                }
+                if !model_paths.vad_model.is_file() {
+                    return Err(format!(
+                        "local STT VAD model file not found: {}",
+                        model_paths.vad_model.display()
+                    ));
+                }
+                let sherpa_bin = resolve_sherpa_cli_binary()?;
+                let stt_backend =
+                    SherpaCliSttBackend::new(sherpa_bin, model_paths, Duration::from_secs(15));
+                let audio_backend = detect_default_input_backend();
+                let mic_proc =
+                    NativeMicProcess::spawn(audio_backend, AudioCaptureConfig::default())
+                        .map_err(|err| format!("failed to start native mic capture: {err}"))?;
+
+                if runtime_cfg.cli.native_hotkey
+                    && let Some(evdev_path) =
+                        std::env::var_os("JARVIS_EVDEV_DEVICE").filter(|p| !p.is_empty())
+                {
+                    let dev_file = std::fs::File::open(&evdev_path).map_err(|err| {
+                        format!(
+                            "failed to open JARVIS_EVDEV_DEVICE '{}': {err}",
+                            Path::new(&evdev_path).display()
+                        )
+                    })?;
+                    run_native_daemon_with_drivers(
+                        &runtime_cfg,
+                        mic_proc,
+                        NativeHotkeyEventStream::EvdevBytes(BufReader::new(dev_file)),
+                        stt_backend,
+                        stdout,
+                        shutdown,
+                        shutdown_notify,
+                    )
+                    .await
+                } else {
+                    run_native_daemon_with_drivers(
+                        &runtime_cfg,
+                        mic_proc,
+                        NativeHotkeyEventStream::LineProtocol(BufReader::new(std::io::stdin())),
+                        stt_backend,
+                        stdout,
+                        shutdown,
+                        shutdown_notify,
+                    )
+                    .await
+                }
+            } else {
+                let reader = BufReader::new(std::io::stdin());
+                run_live_daemon_with_notify(&runtime_cfg, reader, stdout, shutdown, shutdown_notify)
+                    .await
+            }
         });
         return match res {
             Ok(summary) => {

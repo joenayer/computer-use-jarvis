@@ -13,7 +13,7 @@ use crate::orchestrator::{JarvisOrchestrator, OrchestratorConfig};
 use jarvis_audio_stt::capture::{
     AudioCaptureConfig, AudioCaptureError, PcmFrame, ScriptedMicSource,
 };
-use jarvis_audio_stt::native_mic::Pcm16StreamCapture;
+use jarvis_audio_stt::native_mic::{NativeMicProcess, Pcm16StreamCapture};
 use jarvis_audio_stt::streaming_stt::{StreamingSttConfig, StreamingSttSession};
 use jarvis_audio_stt::{ModelProfile, SttBackend, TranscriptEvent, VadEndpointer};
 use jarvis_context_router_mcp::l2_live::{L2ClientConfig, L2LiveClient};
@@ -855,81 +855,168 @@ pub enum NativeHotkeyEventStream<H> {
     LineProtocol(H),
 }
 
-fn read_all_native_hotkey_events<H: BufRead>(
+/// Bounded channel capacity between the OS hotkey reader thread and the async
+/// daemon loop.
+const HOTKEY_CHANNEL_CAPACITY: usize = 32;
+
+/// Abort latch window shared between [`SharedAbortLatch`] and native daemon
+/// double-Esc batch detection.
+const DAEMON_ABORT_LATCH_WINDOW: Duration = Duration::from_millis(400);
+
+/// Abstraction over a native PCM16 audio capture source (`Pcm16StreamCapture`
+/// in tests or `NativeMicProcess` in live `--daemon --native-mic` mode).
+pub trait NativePcmFrameSource: Send + 'static {
+    fn read_frames_until_aborted(
+        &mut self,
+        target_frames: usize,
+        is_aborted: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<PcmFrame>, AudioCaptureError>;
+}
+
+impl<R: Read + Send + 'static> NativePcmFrameSource for Pcm16StreamCapture<R> {
+    fn read_frames_until_aborted(
+        &mut self,
+        target_frames: usize,
+        is_aborted: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<PcmFrame>, AudioCaptureError> {
+        self.read_frames_until(target_frames, is_aborted)
+    }
+}
+
+impl NativePcmFrameSource for NativeMicProcess {
+    fn read_frames_until_aborted(
+        &mut self,
+        target_frames: usize,
+        is_aborted: &mut dyn FnMut() -> bool,
+    ) -> Result<Vec<PcmFrame>, AudioCaptureError> {
+        self.read_frames_until(target_frames, is_aborted)
+    }
+}
+
+fn spawn_native_hotkey_reader<H: BufRead + Send + 'static>(
     stream: NativeHotkeyEventStream<H>,
     start_instant: Instant,
-) -> Result<Vec<RawKeyEvent>, String> {
-    let mut events = Vec::new();
-    match stream {
+    shutdown: Arc<AtomicBool>,
+) -> tokio::sync::mpsc::Receiver<Result<RawKeyEvent, String>> {
+    let (tx, rx) =
+        tokio::sync::mpsc::channel::<Result<RawKeyEvent, String>>(HOTKEY_CHANNEL_CAPACITY);
+    std::thread::spawn(move || match stream {
         NativeHotkeyEventStream::EvdevBytes(mut reader) => {
             let mut decoder = LinuxEvdevKeyDecoder::new();
             let mut base_us: Option<i128> = None;
             let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE_64];
-            loop {
+            while !shutdown.load(Ordering::Acquire) {
                 match reader.read_exact(&mut buf) {
                     Ok(()) => {
                         let ev = decode_linux_input_event_64(&buf);
+                        if !(0..1_000_000).contains(&ev.tv_usec) {
+                            let _ = tx.blocking_send(Err(format!(
+                                "evdev event has out-of-range tv_usec: {}",
+                                ev.tv_usec
+                            )));
+                            break;
+                        }
                         let ts_us = i128::from(ev.tv_sec)
                             .saturating_mul(1_000_000)
                             .saturating_add(i128::from(ev.tv_usec));
                         let origin = *base_us.get_or_insert(ts_us);
                         let delta_us = ts_us.saturating_sub(origin).max(0);
-                        let delta_u64 = u64::try_from(delta_us).unwrap_or(u64::MAX);
-                        let at = start_instant + Duration::from_micros(delta_u64);
-                        if let Some(raw) = decoder.decode_raw_event(&ev, at) {
-                            events.push(raw);
+                        let Ok(delta_u64) = u64::try_from(delta_us) else {
+                            let _ = tx.blocking_send(Err(
+                                "evdev event timestamp delta overflowed u64".to_string(),
+                            ));
+                            break;
+                        };
+                        let Some(at) = start_instant.checked_add(Duration::from_micros(delta_u64))
+                        else {
+                            let _ = tx.blocking_send(Err(
+                                "evdev event timestamp overflowed Instant".to_string(),
+                            ));
+                            break;
+                        };
+                        if let Some(raw) = decoder.decode_raw_event(&ev, at)
+                            && tx.blocking_send(Ok(raw)).is_err()
+                        {
+                            break;
                         }
                     }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
                     Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                    Err(err) => return Err(format!("failed reading evdev hotkey stream: {err}")),
+                    Err(err) => {
+                        let _ = tx.blocking_send(Err(format!(
+                            "failed reading evdev hotkey stream: {err}"
+                        )));
+                        break;
+                    }
                 }
             }
         }
         NativeHotkeyEventStream::LineProtocol(mut reader) => {
-            let mut step: u64 = 0;
-            loop {
+            while !shutdown.load(Ordering::Acquire) {
                 let mut raw = Vec::new();
                 let mut limited = reader
                     .by_ref()
                     .take((MAX_KEY_EVENT_LINE_BYTES as u64).saturating_add(1));
-                let n = limited
-                    .read_until(b'\n', &mut raw)
-                    .map_err(|err| format!("failed reading hotkey line stream: {err}"))?;
+                let n = match limited.read_until(b'\n', &mut raw) {
+                    Ok(n) => n,
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(err) => {
+                        let _ = tx.blocking_send(Err(format!(
+                            "failed reading hotkey line stream: {err}"
+                        )));
+                        break;
+                    }
+                };
                 if n == 0 {
                     break;
                 }
                 if raw.len() > MAX_KEY_EVENT_LINE_BYTES {
-                    return Err(format!(
+                    let _ = tx.blocking_send(Err(format!(
                         "hotkey line exceeded {MAX_KEY_EVENT_LINE_BYTES} byte limit"
-                    ));
+                    )));
+                    break;
                 }
-                let line = String::from_utf8(raw)
-                    .map_err(|err| format!("hotkey line is not valid UTF-8: {err}"))?;
+                let line = match String::from_utf8(raw) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let _ =
+                            tx.blocking_send(Err(format!("hotkey line is not valid UTF-8: {err}")));
+                        break;
+                    }
+                };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
                 }
-                step = step.saturating_add(1);
-                let at = start_instant + Duration::from_millis(step.saturating_mul(40));
-                if let Some(mut parsed) = parse_key_event_token_line(trimmed)
-                    .map_err(|err| format!("invalid hotkey event line '{trimmed}': {err}"))?
-                {
-                    parsed.at = at;
-                    events.push(parsed);
+                match parse_key_event_token_line(trimmed) {
+                    Ok(Some(mut parsed)) => {
+                        parsed.at = Instant::now();
+                        if tx.blocking_send(Ok(parsed)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        let _ = tx.blocking_send(Err(format!(
+                            "invalid hotkey event line '{}': {err}",
+                            sanitize_hud_text(trimmed)
+                        )));
+                        break;
+                    }
                 }
             }
         }
-    }
-    Ok(events)
+    });
+    rx
 }
 
 /// Connect to the configured MCP server (and optional L2 SSE planner) and run
 /// [`JarvisDaemon`] directly wired to native PCM16 audio capture
-/// ([`Pcm16StreamCapture`]), native OS hotkey decoding
+/// ([`NativePcmFrameSource`]), streaming native OS hotkey decoding
 /// ([`NativeHotkeyEventStream`]), a real [`SttBackend`], and [`NativeHudDriver`].
-pub async fn run_native_daemon_with_drivers<R, H, S, W>(
+pub async fn run_native_daemon_with_drivers<C, H, S, W>(
     cfg: &DaemonRuntimeConfig,
-    mut pcm_capture: Pcm16StreamCapture<R>,
+    pcm_capture: C,
     hotkey_stream: NativeHotkeyEventStream<H>,
     stt_backend: S,
     hud_writer: W,
@@ -937,7 +1024,7 @@ pub async fn run_native_daemon_with_drivers<R, H, S, W>(
     shutdown_notify: Arc<tokio::sync::Notify>,
 ) -> Result<DaemonRunSummary, String>
 where
-    R: Read + Send,
+    C: NativePcmFrameSource,
     H: BufRead + Send + 'static,
     S: SttBackend + Send,
     W: Write + Send,
@@ -987,7 +1074,7 @@ where
 
     let binding = HotkeyBinding::parse(&cfg.cli.ptt_chord)
         .map_err(|err| format!("invalid ptt_chord: {err}"))?;
-    let latch = SharedAbortLatch::new(Duration::from_millis(400));
+    let latch = SharedAbortLatch::new(DAEMON_ABORT_LATCH_WINDOW);
 
     let hud_overlay = ManagedHudOverlay::new(default_daemon_hud_layout(), DpiScale::default());
     let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
@@ -1019,34 +1106,65 @@ where
         RuntimeHudOutput::from_cli(cfg.cli.native_hud, cfg.cli.json_hud, hud_writer);
 
     let start_instant = Instant::now();
-    let hotkey_events = tokio::task::spawn_blocking(move || {
-        read_all_native_hotkey_events(hotkey_stream, start_instant)
-    })
-    .await
-    .map_err(|err| format!("native hotkey reader task failed: {err}"))??;
+    let mut hotkey_rx =
+        spawn_native_hotkey_reader(hotkey_stream, start_instant, Arc::clone(&shutdown));
 
+    let mut pcm_slot: Option<C> = Some(pcm_capture);
     let mut last_hud_total: u64 = 0;
     let mut turns_executed = 0usize;
     let mut pending_events = 0usize;
+    let mut ptt_active = false;
     let mut escape_presses_in_batch = 0usize;
-    let mut shutdown_reason = ShutdownReason::InputEof;
+    let mut last_esc_press_at: Option<Instant> = None;
 
-    for raw in hotkey_events {
+    let mut shutdown_reason = loop {
         if shutdown.load(Ordering::Acquire) {
-            shutdown_reason = ShutdownReason::SignalRequested;
-            break;
+            break ShutdownReason::SignalRequested;
         }
         if let Some(limit) = cfg.cli.max_turns
             && turns_executed >= limit
         {
-            shutdown_reason = ShutdownReason::MaxTurnsReached;
-            break;
+            break ShutdownReason::MaxTurnsReached;
         }
 
-        let is_ptt_release = !raw.pressed && raw.key == binding.key;
-        let is_esc_press = raw.pressed && raw.key == KeyCode::Escape;
-        if is_esc_press {
-            escape_presses_in_batch = escape_presses_in_batch.saturating_add(1);
+        let raw = tokio::select! {
+            biased;
+            () = shutdown_notify.notified() => {
+                break ShutdownReason::SignalRequested;
+            }
+            maybe_ev = hotkey_rx.recv() => {
+                match maybe_ev {
+                    Some(Ok(ev)) => ev,
+                    Some(Err(err)) => return Err(err),
+                    None => break ShutdownReason::InputEof,
+                }
+            }
+            () = tokio::time::sleep(Duration::from_millis(25)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break ShutdownReason::SignalRequested;
+                }
+                continue;
+            }
+        };
+
+        let binding_modifiers_held = binding.modifiers.iter().all(|m| raw.modifiers.contains(m));
+        if raw.pressed && raw.key == binding.key && binding_modifiers_held && !raw.is_repeat {
+            ptt_active = true;
+        }
+        let is_ptt_release = ptt_active && !raw.pressed && raw.key == binding.key;
+        if is_ptt_release {
+            ptt_active = false;
+        }
+
+        if raw.pressed && raw.key == KeyCode::Escape && !raw.is_repeat {
+            if last_esc_press_at.is_some_and(|prev| {
+                raw.at.saturating_duration_since(prev) <= DAEMON_ABORT_LATCH_WINDOW
+            }) {
+                escape_presses_in_batch = escape_presses_in_batch.saturating_add(1);
+            } else {
+                escape_presses_in_batch = 1;
+            }
+            last_esc_press_at = Some(raw.at);
         }
 
         daemon.pipeline_mut().hotkey_driver_mut().push_raw(raw);
@@ -1058,14 +1176,33 @@ where
         }
 
         if is_ptt_release {
-            let frames = match pcm_capture.read_frames_until(2, || shutdown.load(Ordering::Acquire))
-            {
-                Ok(frames) => frames,
-                Err(AudioCaptureError::Aborted) => {
-                    shutdown_reason = ShutdownReason::SignalRequested;
-                    break;
+            let Some(mut cap) = pcm_slot.take() else {
+                break ShutdownReason::SignalRequested;
+            };
+            let cap_shutdown = Arc::clone(&shutdown);
+            let mut read_handle = tokio::task::spawn_blocking(move || {
+                let mut is_aborted = || cap_shutdown.load(Ordering::Acquire);
+                let res = cap.read_frames_until_aborted(2, &mut is_aborted);
+                (cap, res)
+            });
+            let frames = tokio::select! {
+                biased;
+                () = shutdown_notify.notified() => {
+                    shutdown.store(true, Ordering::Release);
+                    break ShutdownReason::SignalRequested;
                 }
-                Err(err) => return Err(format!("native mic capture failed: {err}")),
+                joined = &mut read_handle => {
+                    let (cap, res) = joined
+                        .map_err(|err| format!("native mic capture task failed: {err}"))?;
+                    pcm_slot = Some(cap);
+                    match res {
+                        Ok(frames) => frames,
+                        Err(AudioCaptureError::Aborted) => {
+                            break ShutdownReason::SignalRequested;
+                        }
+                        Err(err) => return Err(format!("native mic capture failed: {err}")),
+                    }
+                }
             };
             for frame in frames {
                 daemon.pipeline_mut().mic_mut().push_frame(frame);
@@ -1075,13 +1212,13 @@ where
         let outcome = tokio::select! {
             biased;
             () = shutdown_notify.notified() => {
-                shutdown_reason = ShutdownReason::SignalRequested;
-                break;
+                break ShutdownReason::SignalRequested;
             }
             res = daemon.step_tick_live(&mut ctx_provider, current_epoch_ms()) => res?,
         };
         pending_events = 0;
         escape_presses_in_batch = 0;
+        last_esc_press_at = None;
         turns_executed = turns_executed.saturating_add(1);
 
         let hud = daemon.pipeline().hud();
@@ -1091,27 +1228,34 @@ where
         last_hud_total = hud.total_recorded();
 
         if matches!(outcome, DaemonTurnOutcome::Aborted { .. }) {
-            shutdown_reason = ShutdownReason::Aborted;
-            break;
+            break ShutdownReason::Aborted;
         }
-    }
+    };
 
-    // Flush any trailing unsubmitted hotkey batch before exiting cleanly.
+    // Flush any trailing unsubmitted hotkey batch before exiting cleanly,
+    // raced against `shutdown_notify`.
     if pending_events > 0
         && shutdown_reason == ShutdownReason::InputEof
         && !shutdown.load(Ordering::Acquire)
         && cfg.cli.max_turns.is_none_or(|limit| turns_executed < limit)
     {
-        let outcome = daemon
-            .step_tick_live(&mut ctx_provider, current_epoch_ms())
-            .await?;
-        turns_executed = turns_executed.saturating_add(1);
-        let hud = daemon.pipeline().hud();
-        for frame in hud.frames_since(last_hud_total) {
-            hud_output.render(&frame.state, frame.telemetry.as_ref());
-        }
-        if matches!(outcome, DaemonTurnOutcome::Aborted { .. }) {
-            shutdown_reason = ShutdownReason::Aborted;
+        let maybe_outcome = tokio::select! {
+            biased;
+            () = shutdown_notify.notified() => {
+                shutdown_reason = ShutdownReason::SignalRequested;
+                None
+            }
+            res = daemon.step_tick_live(&mut ctx_provider, current_epoch_ms()) => Some(res?),
+        };
+        if let Some(outcome) = maybe_outcome {
+            turns_executed = turns_executed.saturating_add(1);
+            let hud = daemon.pipeline().hud();
+            for frame in hud.frames_since(last_hud_total) {
+                hud_output.render(&frame.state, frame.telemetry.as_ref());
+            }
+            if matches!(outcome, DaemonTurnOutcome::Aborted { .. }) {
+                shutdown_reason = ShutdownReason::Aborted;
+            }
         }
     }
 
