@@ -107,13 +107,69 @@ fn contains_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
     false
 }
 
+fn has_password_type_attr(lower: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut pos = 0;
+    while let Some(rel) = lower[pos..].find("type") {
+        let start = pos + rel;
+        let before_ok =
+            start == 0 || (!bytes[start - 1].is_ascii_alphanumeric() && bytes[start - 1] != b'_');
+        let mut cursor = start + 4;
+        if before_ok {
+            // Optional closing quote on JSON key (`"type": "password"`).
+            if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                cursor += 1;
+            }
+            while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < bytes.len() && (bytes[cursor] == b'=' || bytes[cursor] == b':') {
+                cursor += 1;
+                while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                let quote =
+                    if cursor < bytes.len() && (bytes[cursor] == b'"' || bytes[cursor] == b'\'') {
+                        let q = bytes[cursor];
+                        cursor += 1;
+                        while cursor < bytes.len() && bytes[cursor].is_ascii_whitespace() {
+                            cursor += 1;
+                        }
+                        Some(q)
+                    } else {
+                        None
+                    };
+                if lower[cursor..].starts_with("password") {
+                    let mut after = cursor + "password".len();
+                    let end_ok = match quote {
+                        Some(q) => {
+                            while after < bytes.len() && bytes[after].is_ascii_whitespace() {
+                                after += 1;
+                            }
+                            after < bytes.len() && bytes[after] == q
+                        }
+                        None => {
+                            after == bytes.len()
+                                || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_')
+                        }
+                    };
+                    if end_ok {
+                        return true;
+                    }
+                }
+            }
+        }
+        pos = start + 4;
+    }
+    false
+}
+
 /// Returns the sensitive field category if a control label or snapshot line
 /// identifies a password, payment/ID, or OTP field using word-boundary matching.
 #[must_use]
 pub fn classify_sensitive_field(text: &str) -> Option<SensitiveKind> {
     let lower = text.to_ascii_lowercase();
-    if lower.contains("type=\"password\"")
-        || lower.contains("type='password'")
+    if has_password_type_attr(&lower)
         || PASSWORD_WORD_MARKERS
             .iter()
             .any(|m| contains_word_phrase(&lower, m))

@@ -1,15 +1,60 @@
+use computer_use_jarvis::bench::{
+    builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
+};
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
 use jarvis_context_router_mcp::{McpEndpointConfig, RouteDecision, route_input};
 use jarvis_hud_overlay::{ConsoleHudSink, HudSink, HudState, LatencyTelemetry};
+use std::process::ExitCode;
 use std::time::Instant;
 
-fn main() {
+fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         println!("computer-use-jarvis v{}", env!("CARGO_PKG_VERSION"));
         println!("Usage: computer-use-jarvis --demo <utterance or RIL command>");
         println!("       computer-use-jarvis --doctor");
-        return;
+        println!("       computer-use-jarvis --bench");
+        return ExitCode::SUCCESS;
+    }
+
+    if args[0] == "--bench" {
+        let rt = match tokio::runtime::Runtime::new() {
+            Ok(rt) => rt,
+            Err(err) => {
+                eprintln!("failed to initialize async runtime: {err}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let (rb, sky) = rt.block_on(async {
+            let rb = run_benchmark_suite(&builtin_realtime_bench_15(), 3).await;
+            let sky = run_benchmark_suite(&builtin_skybench(), 3).await;
+            (rb, sky)
+        });
+        println!(
+            "Realtime-Bench 1.5: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) median={}us vision_tokens={}",
+            rb.pass_at_1_pct,
+            rb.pass_at_1_count,
+            rb.total_scenarios,
+            rb.trials,
+            rb.pass_all_pct,
+            rb.pass_all_count,
+            rb.total_scenarios,
+            rb.median_latency_us,
+            rb.total_vision_tokens
+        );
+        println!(
+            "SkyBench:           pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) median={}us vision_tokens={}",
+            sky.pass_at_1_pct,
+            sky.pass_at_1_count,
+            sky.total_scenarios,
+            sky.trials,
+            sky.pass_all_pct,
+            sky.pass_all_count,
+            sky.total_scenarios,
+            sky.median_latency_us,
+            sky.total_vision_tokens
+        );
+        return ExitCode::SUCCESS;
     }
 
     if args[0] == "--doctor" {
@@ -32,7 +77,7 @@ fn main() {
                 .map(|m| m.models_dir.display().to_string())
                 .unwrap_or_else(|| "<unset: JARVIS_MODELS_DIR>".to_string())
         );
-        return;
+        return ExitCode::SUCCESS;
     }
 
     let input = if args[0] == "--demo" {
@@ -98,4 +143,5 @@ fn main() {
     if let Ok(json) = serde_json::to_string_pretty(&decision) {
         println!("{json}");
     }
+    ExitCode::SUCCESS
 }

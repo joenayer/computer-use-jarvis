@@ -31,6 +31,7 @@ pub fn detect_captcha(page_url: Option<&str>, snapshot: &str) -> Option<CaptchaC
     let snap_lower = snapshot.to_ascii_lowercase();
 
     if url_lower.contains("challenges.cloudflare.com")
+        || snap_lower.contains("challenges.cloudflare.com")
         || snap_lower.contains("verify you are human")
         || snap_lower.contains("cloudflare turnstile")
         || snap_lower.contains("cf-challenge")
