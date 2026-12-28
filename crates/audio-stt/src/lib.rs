@@ -2,6 +2,7 @@
 //! and pluggable backend traits for `computer-use-jarvis`.
 
 pub mod capture;
+pub mod native_mic;
 pub mod streaming_stt;
 
 use serde::{Deserialize, Serialize};
