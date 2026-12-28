@@ -213,7 +213,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
             active_window: window_title.to_string(),
             active_tab_id: None,
             url: None,
-            dom_hash: format!("len:{}", raw_snapshot.len()),
+            dom_hash: crate::daemon::snapshot_content_hash(raw_snapshot),
         };
         let after = before.clone();
         let input = TurnInput {
@@ -347,7 +347,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
             active_window: window_title.to_string(),
             active_tab_id: None,
             url: None,
-            dom_hash: format!("len:{}", raw_snapshot.len()),
+            dom_hash: crate::daemon::snapshot_content_hash(raw_snapshot),
         };
         let input = TurnInput {
             chunk,

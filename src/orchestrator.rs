@@ -763,14 +763,26 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
         self.record_redacted_queued(summary);
     }
 
+    /// Reset the HUD sink to `HudState::Idle` (e.g., after a pending voice
+    /// confirmation is denied, expired, or cleared).
+    pub fn render_idle_hud(&mut self) {
+        self.hud_sink.render(&HudState::Idle, None);
+    }
+
     /// Execute a single L2-planned [`McpToolCall`] through the exact same abort,
     /// CAPTCHA, safety/confirmation, HUD auto-dodge, and post-action verification
     /// pipeline used for L1 actions.
+    ///
+    /// When `abort_latch` is already active, `remaining_queued` entries are
+    /// recorded into the queued log *before* building and rendering the
+    /// [`StopReceipt`] so every skipped step appears on the receipt.
     pub async fn dispatch_planned_l2_call<F>(
         &mut self,
         tool_call: &McpToolCall,
         ui_ctx: Option<&TargetUiContext>,
         input: &TurnInput<'_>,
+        force_confirmation: bool,
+        remaining_queued: &[&str],
         mut post_capture_fn: F,
     ) -> OrchestratorOutcome
     where
@@ -779,6 +791,9 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
         let turn_start = Instant::now();
         if self.abort_latch.signal().is_aborted() {
             self.record_redacted_queued(&tool_call.tool);
+            for queued in remaining_queued {
+                self.record_redacted_queued(queued);
+            }
             let receipt = self.build_stop_receipt("aborted before L2 dispatch");
             self.hud_sink.render(
                 &HudState::Stopped {
@@ -815,7 +830,7 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                 return OrchestratorOutcome::Blocked { reason };
             }
             SafetyVerdict::RequireConfirmation { .. } => true,
-            SafetyVerdict::Allow => false,
+            SafetyVerdict::Allow => force_confirmation,
         };
 
         let mut wrapped_post = || (post_capture_fn(), None);

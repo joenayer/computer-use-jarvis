@@ -1,5 +1,5 @@
 //! Live voice daemon runtime wiring:
-//! - Multi-turn voice confirmation state machine (TTL + focus-shift + one-shot token)
+//! - Multi-turn voice confirmation state machine (TTL + focus-shift + DOM content hash TOCTOU + one-shot token)
 //! - Live DNS-pinned L2 streaming RIL fallback (`L2RilPlanner` / `LiveL2RilPlanner`)
 //! - Zero-vision-token MCP delta-context provider (`McpContextProvider`)
 //! - Bounded tick/daemon runner with graceful shutdown and structured telemetry.
@@ -37,6 +37,22 @@ pub const MAX_CONFIRMATION_TTL_MS: u64 = 60_000;
 pub const DEFAULT_MAX_L2_ACTIONS_PER_TURN: usize = 8;
 /// Hard ceiling on L2-planned actions per turn.
 pub const MAX_ALLOWED_L2_ACTIONS_PER_TURN: usize = 16;
+/// Hard byte cap on a single live ARIA/text snapshot returned by MCP.
+pub const MAX_LIVE_SNAPSHOT_BYTES: usize = 256 * 1024;
+
+/// Deterministic 64-bit FNV-1a content hash for snapshot change and TOCTOU
+/// detection (distinguishes same-length DOM mutations unlike `len:N`).
+#[must_use]
+pub fn snapshot_content_hash(raw_snapshot: &str) -> String {
+    const FNV_OFFSET_BASIS: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0100_0000_01b3;
+    let mut hash = FNV_OFFSET_BASIS;
+    for byte in raw_snapshot.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    format!("fnv1a64:{hash:016x}")
+}
 
 /// Validated runtime limits for [`JarvisDaemon`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -118,7 +134,7 @@ fn normalize_voice_phrase(input: &str) -> String {
 /// Partial STT chunks (`is_final == false`) ALWAYS return `Unrelated` so an
 /// irreversible action can never be approved on unstable partial audio.
 /// Approval requires an exact normalized match against the challenge's
-/// `expected_phrase` (e.g. `"confirm payment"`, `"confirm delete"`).
+/// `expected_phrase` (e.g. `"confirm pay"`, `"confirm delete"`).
 #[must_use]
 pub fn classify_confirmation_intent(
     utterance: &str,
@@ -145,12 +161,39 @@ pub fn classify_confirmation_intent(
     VoiceConfirmationIntent::Unrelated
 }
 
+/// Typed L2-planned step preserving stream-level confirmation requirements so
+/// `L2StreamEvent::RequireConfirmation` can never be silently downgraded.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlannedL2Step {
+    pub call: McpToolCall,
+    pub force_confirmation: bool,
+}
+
+impl PlannedL2Step {
+    #[must_use]
+    pub const fn compiled(call: McpToolCall) -> Self {
+        Self {
+            call,
+            force_confirmation: false,
+        }
+    }
+
+    #[must_use]
+    pub const fn require_confirmation(call: McpToolCall) -> Self {
+        Self {
+            call,
+            force_confirmation: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 enum PendingActionKind {
     VoiceUtterance(String),
     PlannedL2Call {
         tool_call: McpToolCall,
         ui_ctx: Option<TargetUiContext>,
+        force_confirmation: bool,
     },
 }
 
@@ -159,6 +202,7 @@ struct PendingConfirmation {
     challenge: ConfirmationChallenge,
     kind: PendingActionKind,
     window_title: String,
+    snapshot_hash: String,
     issued_at_ms: u64,
     expires_at_ms: u64,
 }
@@ -170,7 +214,7 @@ pub trait L2RilPlanner: Send + Sync {
         utterance: &'a str,
         redacted_snapshot: &'a str,
         abort_signal: &'a AbortSignal,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<McpToolCall>, String>> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PlannedL2Step>, String>> + Send + 'a>>;
 }
 
 /// Offline / L1-only planner that always returns an empty plan (falls through to L3).
@@ -183,7 +227,7 @@ impl L2RilPlanner for NoopL2RilPlanner {
         _utterance: &'a str,
         _redacted_snapshot: &'a str,
         _abort_signal: &'a AbortSignal,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<McpToolCall>, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PlannedL2Step>, String>> + Send + 'a>> {
         Box::pin(async { Ok(Vec::new()) })
     }
 }
@@ -192,12 +236,24 @@ impl L2RilPlanner for NoopL2RilPlanner {
 #[derive(Debug)]
 pub struct LiveL2RilPlanner {
     client: L2LiveClient,
+    custom_mask_patterns: Vec<String>,
 }
 
 impl LiveL2RilPlanner {
     #[must_use]
     pub const fn new(client: L2LiveClient) -> Self {
-        Self { client }
+        Self {
+            client,
+            custom_mask_patterns: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_mask_patterns(client: L2LiveClient, custom_mask_patterns: Vec<String>) -> Self {
+        Self {
+            client,
+            custom_mask_patterns,
+        }
     }
 }
 
@@ -207,19 +263,34 @@ impl L2RilPlanner for LiveL2RilPlanner {
         utterance: &'a str,
         redacted_snapshot: &'a str,
         abort_signal: &'a AbortSignal,
-    ) -> Pin<Box<dyn Future<Output = Result<Vec<McpToolCall>, String>> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PlannedL2Step>, String>> + Send + 'a>> {
         Box::pin(async move {
             let controls = parse_snapshot_controls(redacted_snapshot);
+            let mask_refs: Vec<&str> = self
+                .custom_mask_patterns
+                .iter()
+                .map(String::as_str)
+                .collect();
             let events = self
                 .client
-                .stream_ril_events(utterance, redacted_snapshot, &controls, &[], abort_signal)
+                .stream_ril_events(
+                    utterance,
+                    redacted_snapshot,
+                    &controls,
+                    &mask_refs,
+                    abort_signal,
+                )
                 .await
                 .map_err(|err| err.to_string())?;
-            let mut calls = Vec::new();
+            let mut steps = Vec::new();
             for ev in events {
                 match ev {
-                    L2StreamEvent::CompiledCall { call, .. }
-                    | L2StreamEvent::RequireConfirmation { call, .. } => calls.push(call),
+                    L2StreamEvent::CompiledCall { call, .. } => {
+                        steps.push(PlannedL2Step::compiled(call));
+                    }
+                    L2StreamEvent::RequireConfirmation { call, .. } => {
+                        steps.push(PlannedL2Step::require_confirmation(call));
+                    }
                     L2StreamEvent::SafetyBlocked { reason, .. } => {
                         return Err(format!("L2 safety blocked: {reason}"));
                     }
@@ -229,7 +300,7 @@ impl L2RilPlanner for LiveL2RilPlanner {
                     L2StreamEvent::TypingDelta { .. } | L2StreamEvent::Done => {}
                 }
             }
-            Ok(calls)
+            Ok(steps)
         })
     }
 }
@@ -259,7 +330,7 @@ pub trait ContextSnapshotProvider: Send {
 }
 
 /// MCP-backed delta context provider fetching `browser_snapshot` + `desktop_observe`
-/// with strictly zero vision tokens.
+/// with strictly zero vision tokens, bounded snapshot size, and fail-closed focus.
 #[derive(Debug)]
 pub struct McpContextProvider<T: McpTransport> {
     transport: T,
@@ -291,6 +362,12 @@ impl<T: McpTransport> McpContextProvider<T> {
                 snap_out.text
             ));
         }
+        if snap_out.text.len() > MAX_LIVE_SNAPSHOT_BYTES {
+            return Err(format!(
+                "browser_snapshot payload ({} bytes) exceeds limit ({MAX_LIVE_SNAPSHOT_BYTES} bytes)",
+                snap_out.text.len()
+            ));
+        }
 
         let (raw_snapshot, url, active_tab_id) =
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&snap_out.text) {
@@ -312,22 +389,33 @@ impl<T: McpTransport> McpContextProvider<T> {
                 (snap_out.text, None, None)
             };
 
+        if raw_snapshot.len() > MAX_LIVE_SNAPSHOT_BYTES {
+            return Err(format!(
+                "browser_snapshot text ({} bytes) exceeds limit ({MAX_LIVE_SNAPSHOT_BYTES} bytes)",
+                raw_snapshot.len()
+            ));
+        }
+
         let win_call = McpToolCall {
             tool: "desktop_observe".to_string(),
             arguments: json!({"mode": "active_window"}),
         };
-        let window_title = match self.transport.call_tool_raw(&win_call).await {
-            Ok(out) if !out.is_error => serde_json::from_str::<serde_json::Value>(&out.text)
-                .ok()
-                .and_then(|v| {
-                    v.get("active_window")
-                        .and_then(serde_json::Value::as_str)
-                        .map(str::to_string)
-                })
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or_else(|| "Active Window".to_string()),
-            _ => "Active Window".to_string(),
-        };
+        let win_out = self
+            .transport
+            .call_tool_raw(&win_call)
+            .await
+            .map_err(|err| format!("desktop_observe failed: {err}"))?;
+        if win_out.is_error {
+            return Err(format!("desktop_observe returned error: {}", win_out.text));
+        }
+        let window_title = serde_json::from_str::<serde_json::Value>(&win_out.text)
+            .map_err(|err| format!("desktop_observe returned invalid JSON: {err}"))?
+            .get("active_window")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .ok_or_else(|| "desktop_observe returned empty or missing active_window".to_string())?;
 
         Ok(LiveContextSnapshot {
             window_title,
@@ -361,7 +449,7 @@ impl<T: McpTransport> ContextSnapshotProvider for McpContextProvider<T> {
                 active_window: live.window_title,
                 active_tab_id: live.active_tab_id,
                 url: live.url,
-                dom_hash: format!("len:{}", live.raw_snapshot.len()),
+                dom_hash: snapshot_content_hash(&live.raw_snapshot),
             })
         })
     }
@@ -407,23 +495,51 @@ pub enum DaemonTurnOutcome {
     },
 }
 
-fn ui_context_for_l2_call(
+/// Resolve and validate `TargetUiContext` for an L2-planned tool call.
+///
+/// Fails closed (`Err`) whenever a `browser_act` click or typing action targets
+/// a missing, non-integer, or out-of-range control `index` not present in
+/// `controls`, preventing ungrounded actions from bypassing label/nearby-text
+/// safety classification.
+fn resolve_l2_ui_context(
     tool_call: &McpToolCall,
     controls: &[VisibleControl],
-) -> Option<TargetUiContext> {
+) -> Result<Option<TargetUiContext>, String> {
     if tool_call.tool != "browser_act" {
-        return None;
+        return Ok(None);
     }
-    let idx = tool_call
+    let action = tool_call
         .arguments
-        .get("index")
-        .and_then(serde_json::Value::as_u64)
-        .and_then(|v| u32::try_from(v).ok())?;
-    let ctrl = controls.iter().find(|c| c.index == idx)?;
-    Some(TargetUiContext {
+        .get("action")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    let requires_grounded_target = matches!(
+        action,
+        "click" | "double_click" | "right_click" | "type" | "fill"
+    );
+    let raw_idx = tool_call.arguments.get("index");
+    let Some(idx_val) = raw_idx else {
+        if requires_grounded_target {
+            return Err(format!(
+                "ungrounded L2 browser_act `{action}` missing target index"
+            ));
+        }
+        return Ok(None);
+    };
+    let Some(idx) = idx_val.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+        return Err(format!(
+            "ungrounded L2 browser_act `{action}` has non-u32 target index"
+        ));
+    };
+    let Some(ctrl) = controls.iter().find(|c| c.index == idx) else {
+        return Err(format!(
+            "ungrounded L2 browser_act `{action}` index [{idx}] not present in visible controls"
+        ));
+    };
+    Ok(Some(TargetUiContext {
         control_label: Some(ctrl.label.clone()),
         nearby_text: ctrl.nearby_text.clone(),
-    })
+    }))
 }
 
 /// Live Jarvis daemon coordinating voice pipeline, multi-turn confirmation
@@ -506,23 +622,37 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             active_window: window_title.to_string(),
             active_tab_id: None,
             url: None,
-            dom_hash: format!("len:{}", raw_snapshot.len()),
+            dom_hash: snapshot_content_hash(raw_snapshot),
         }
     }
 
-    fn check_pending_expiry(&mut self, window_title: &str, now_ms: u64) -> Option<String> {
+    fn check_pending_expiry(
+        &mut self,
+        window_title: &str,
+        raw_snapshot: &str,
+        now_ms: u64,
+    ) -> Option<String> {
         let pending = self.pending_confirmation.as_ref()?;
         if now_ms < pending.issued_at_ms || now_ms >= pending.expires_at_ms {
             self.pending_confirmation = None;
             self.metrics.confirmations_expired =
                 self.metrics.confirmations_expired.saturating_add(1);
+            self.pipeline.orchestrator_mut().render_idle_hud();
             return Some("voice confirmation expired".to_string());
         }
         if pending.window_title != window_title {
             self.pending_confirmation = None;
             self.metrics.confirmations_expired =
                 self.metrics.confirmations_expired.saturating_add(1);
+            self.pipeline.orchestrator_mut().render_idle_hud();
             return Some("active window changed while confirmation was pending".to_string());
+        }
+        if pending.snapshot_hash != snapshot_content_hash(raw_snapshot) {
+            self.pending_confirmation = None;
+            self.metrics.confirmations_expired =
+                self.metrics.confirmations_expired.saturating_add(1);
+            self.pipeline.orchestrator_mut().render_idle_hud();
+            return Some("page snapshot changed while confirmation was pending".to_string());
         }
         None
     }
@@ -532,6 +662,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         outcome: OrchestratorOutcome,
         pending_kind: Option<PendingActionKind>,
         window_title: &str,
+        raw_snapshot: &str,
         now_ms: u64,
     ) -> DaemonTurnOutcome {
         match outcome {
@@ -549,15 +680,22 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             }
             OrchestratorOutcome::Waiting { reason } => DaemonTurnOutcome::Waiting { reason },
             OrchestratorOutcome::ConfirmationRequired { challenge } => {
-                if let Some(kind) = pending_kind {
-                    self.pending_confirmation = Some(PendingConfirmation {
-                        challenge: challenge.clone(),
-                        kind,
-                        window_title: window_title.to_string(),
-                        issued_at_ms: now_ms,
-                        expires_at_ms: now_ms.saturating_add(self.config.confirmation_ttl_ms),
-                    });
-                }
+                let Some(kind) = pending_kind else {
+                    self.metrics.confirmations_expired =
+                        self.metrics.confirmations_expired.saturating_add(1);
+                    self.pipeline.orchestrator_mut().render_idle_hud();
+                    return DaemonTurnOutcome::ConfirmationExpired {
+                        reason: "confirmation re-prompted after token consumption".to_string(),
+                    };
+                };
+                self.pending_confirmation = Some(PendingConfirmation {
+                    challenge: challenge.clone(),
+                    kind,
+                    window_title: window_title.to_string(),
+                    snapshot_hash: snapshot_content_hash(raw_snapshot),
+                    issued_at_ms: now_ms,
+                    expires_at_ms: now_ms.saturating_add(self.config.confirmation_ttl_ms),
+                });
                 self.metrics.confirmations_requested =
                     self.metrics.confirmations_requested.saturating_add(1);
                 DaemonTurnOutcome::AwaitingVoiceConfirmation { challenge }
@@ -599,8 +737,8 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
     /// Execute one daemon tick:
     /// 1. Poll hotkeys/audio/STT through [`LiveVoicePipeline::poll_voice_chunk`].
     /// 2. Enforce active abort latch (clearing any pending confirmation).
-    /// 3. If a voice confirmation is pending, enforce TTL + focus invariant and
-    ///    handle final `"yes"/"confirm"` or `"cancel"/"no"` voice responses.
+    /// 3. If a voice confirmation is pending, enforce TTL + focus + snapshot
+    ///    content hash invariants and handle final spoken confirmation/denial.
     /// 4. Otherwise dispatch through [`JarvisOrchestrator::step_turn`], falling
     ///    back to [`L2RilPlanner`] when L1 escalates.
     pub async fn step_tick<F>(
@@ -622,10 +760,18 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     .pipeline
                     .emit_aborted(window_title, raw_snapshot, now_ms)
                     .await;
-                return Ok(self.record_outcome_and_map(aborted, None, window_title, now_ms));
+                return Ok(self.record_outcome_and_map(
+                    aborted,
+                    None,
+                    window_title,
+                    raw_snapshot,
+                    now_ms,
+                ));
             }
             VoicePollResult::Waiting(reason) => {
-                if let Some(expired_reason) = self.check_pending_expiry(window_title, now_ms) {
+                if let Some(expired_reason) =
+                    self.check_pending_expiry(window_title, raw_snapshot, now_ms)
+                {
                     return Ok(DaemonTurnOutcome::ConfirmationExpired {
                         reason: expired_reason,
                     });
@@ -637,7 +783,9 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
 
         // Handle pending voice confirmation before normal routing.
         if self.pending_confirmation.is_some() {
-            if let Some(expired_reason) = self.check_pending_expiry(window_title, now_ms) {
+            if let Some(expired_reason) =
+                self.check_pending_expiry(window_title, raw_snapshot, now_ms)
+            {
                 return Ok(DaemonTurnOutcome::ConfirmationExpired {
                     reason: expired_reason,
                 });
@@ -657,12 +805,14 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     self.pending_confirmation = None;
                     self.metrics.confirmations_denied =
                         self.metrics.confirmations_denied.saturating_add(1);
+                    self.pipeline.orchestrator_mut().render_idle_hud();
                     return Ok(DaemonTurnOutcome::ConfirmationDenied);
                 }
                 VoiceConfirmationIntent::Unrelated => {
                     self.pending_confirmation = None;
                     self.metrics.confirmations_expired =
                         self.metrics.confirmations_expired.saturating_add(1);
+                    self.pipeline.orchestrator_mut().render_idle_hud();
                     return Ok(DaemonTurnOutcome::ConfirmationExpired {
                         reason: "unrelated utterance cleared pending confirmation".to_string(),
                     });
@@ -681,6 +831,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         Err(reason) => {
                             self.metrics.confirmations_expired =
                                 self.metrics.confirmations_expired.saturating_add(1);
+                            self.pipeline.orchestrator_mut().render_idle_hud();
                             return Ok(DaemonTurnOutcome::ConfirmationExpired { reason });
                         }
                     };
@@ -711,7 +862,29 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                                 .step_turn(&input, &mut post_capture)
                                 .await
                         }
-                        PendingActionKind::PlannedL2Call { tool_call, ui_ctx } => {
+                        PendingActionKind::PlannedL2Call {
+                            tool_call,
+                            ui_ctx,
+                            force_confirmation,
+                        } => {
+                            let fresh_ui_ctx = match resolve_l2_ui_context(&tool_call, &controls) {
+                                Ok(ctx) => ctx,
+                                Err(reason) => {
+                                    self.metrics.confirmations_expired =
+                                        self.metrics.confirmations_expired.saturating_add(1);
+                                    self.pipeline.orchestrator_mut().render_idle_hud();
+                                    return Ok(DaemonTurnOutcome::ConfirmationExpired { reason });
+                                }
+                            };
+                            if fresh_ui_ctx != ui_ctx {
+                                self.metrics.confirmations_expired =
+                                    self.metrics.confirmations_expired.saturating_add(1);
+                                self.pipeline.orchestrator_mut().render_idle_hud();
+                                return Ok(DaemonTurnOutcome::ConfirmationExpired {
+                                    reason: "L2 target control context changed before approval"
+                                        .to_string(),
+                                });
+                            }
                             let input = TurnInput {
                                 chunk: TranscriptChunk {
                                     text: tool_call.tool.clone(),
@@ -730,8 +903,10 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                                 .orchestrator_mut()
                                 .dispatch_planned_l2_call(
                                     &tool_call,
-                                    ui_ctx.as_ref(),
+                                    fresh_ui_ctx.as_ref(),
                                     &input,
+                                    force_confirmation,
+                                    &[],
                                     &mut post_capture,
                                 )
                                 .await
@@ -741,7 +916,13 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         self.metrics.confirmations_approved =
                             self.metrics.confirmations_approved.saturating_add(1);
                     }
-                    return Ok(self.record_outcome_and_map(outcome, None, window_title, now_ms));
+                    return Ok(self.record_outcome_and_map(
+                        outcome,
+                        None,
+                        window_title,
+                        raw_snapshot,
+                        now_ms,
+                    ));
                 }
             }
         }
@@ -779,6 +960,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 outcome,
                 Some(PendingActionKind::VoiceUtterance(utterance_text)),
                 window_title,
+                raw_snapshot,
                 now_ms,
             ));
         };
@@ -790,7 +972,13 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 .pipeline
                 .emit_aborted(window_title, raw_snapshot, now_ms)
                 .await;
-            return Ok(self.record_outcome_and_map(aborted, None, window_title, now_ms));
+            return Ok(self.record_outcome_and_map(
+                aborted,
+                None,
+                window_title,
+                raw_snapshot,
+                now_ms,
+            ));
         }
 
         let plan = match self
@@ -805,7 +993,13 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         .pipeline
                         .emit_aborted(window_title, raw_snapshot, now_ms)
                         .await;
-                    return Ok(self.record_outcome_and_map(aborted, None, window_title, now_ms));
+                    return Ok(self.record_outcome_and_map(
+                        aborted,
+                        None,
+                        window_title,
+                        raw_snapshot,
+                        now_ms,
+                    ));
                 }
                 self.metrics.blocked = self.metrics.blocked.saturating_add(1);
                 return Ok(DaemonTurnOutcome::Blocked {
@@ -835,7 +1029,18 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
 
         let mut executed_steps = 0usize;
         let mut last_tool = String::new();
-        for (idx, tool_call) in plan.iter().enumerate() {
+        for (idx, step) in plan.iter().enumerate() {
+            let ui_ctx = match resolve_l2_ui_context(&step.call, &controls) {
+                Ok(ctx) => ctx,
+                Err(reason) => {
+                    self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                    return Ok(DaemonTurnOutcome::Blocked { reason });
+                }
+            };
+            let remaining_tools: Vec<&str> = plan[idx.saturating_add(1)..]
+                .iter()
+                .map(|s| s.call.tool.as_str())
+                .collect();
             let step_before = self.build_before_frame(window_title, raw_snapshot, now_ms);
             let step_input = TurnInput {
                 chunk: TranscriptChunk {
@@ -851,14 +1056,15 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 now_ms,
                 approval_token: None,
             };
-            let ui_ctx = ui_context_for_l2_call(tool_call, &controls);
             let step_out = self
                 .pipeline
                 .orchestrator_mut()
                 .dispatch_planned_l2_call(
-                    tool_call,
+                    &step.call,
                     ui_ctx.as_ref(),
                     &step_input,
+                    step.force_confirmation,
+                    &remaining_tools,
                     &mut post_capture,
                 )
                 .await;
@@ -869,23 +1075,20 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     last_tool = tool;
                 }
                 OrchestratorOutcome::Aborted { receipt } => {
-                    for remaining in &plan[idx.saturating_add(1)..] {
-                        self.pipeline
-                            .orchestrator_mut()
-                            .record_queued_action(&remaining.tool);
-                    }
                     self.metrics.aborts = self.metrics.aborts.saturating_add(1);
                     return Ok(DaemonTurnOutcome::Aborted { receipt });
                 }
                 other => {
                     let pending_kind = Some(PendingActionKind::PlannedL2Call {
-                        tool_call: tool_call.clone(),
+                        tool_call: step.call.clone(),
                         ui_ctx,
+                        force_confirmation: step.force_confirmation,
                     });
                     return Ok(self.record_outcome_and_map(
                         other,
                         pending_kind,
                         window_title,
+                        raw_snapshot,
                         now_ms,
                     ));
                 }
@@ -898,7 +1101,9 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         })
     }
 
-    /// Run up to `max_ticks` daemon ticks, stopping immediately when `shutdown` is set.
+    /// Run up to `max_ticks` daemon ticks, stopping immediately when `shutdown`
+    /// is set (checked both before and after awaiting context) or when a tick
+    /// returns [`DaemonTurnOutcome::Aborted`].
     pub async fn run_bounded<F, Fut>(
         &mut self,
         max_ticks: usize,
@@ -915,10 +1120,16 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 break;
             }
             let (win, snap, now_ms, post_snap) = next_context().await?;
-            let _ = self
+            if shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let outcome = self
                 .step_tick(&win, &snap, now_ms, || post_snap.clone())
                 .await?;
             executed = executed.saturating_add(1);
+            if matches!(outcome, DaemonTurnOutcome::Aborted { .. }) {
+                break;
+            }
         }
         Ok(executed)
     }
