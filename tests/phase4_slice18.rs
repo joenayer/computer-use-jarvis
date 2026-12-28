@@ -305,6 +305,7 @@ fn binary_bench_live_honors_cli_regression_thresholds_and_bench_pack_exits_zero(
     let mut base_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&base_path).expect("read base"))
             .expect("parse base");
+    base_json["p50_latency_us"] = serde_json::json!(1);
     base_json["p95_latency_us"] = serde_json::json!(1);
     std::fs::write(
         &base_path,

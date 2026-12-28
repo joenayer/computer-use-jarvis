@@ -118,7 +118,7 @@ pub struct BenchLiveCliOptions {
 }
 
 /// CLI options for `--bench-pack <suites_dir>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchPackCliOptions {
     pub pack_dir: String,
     pub trials: u8,
@@ -130,6 +130,12 @@ pub struct BenchPackCliOptions {
     pub out_path: Option<String>,
     #[serde(default)]
     pub report_format: Option<BenchReportFormat>,
+    #[serde(default)]
+    pub compare_baseline: Option<String>,
+    #[serde(default)]
+    pub fail_on_regression: bool,
+    #[serde(default)]
+    pub thresholds: RegressionThresholds,
 }
 
 /// Top-level CLI command parsed from process arguments.
@@ -162,19 +168,24 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, CliError> {
     }
 }
 
-fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliError> {
-    let Some(first) = args.first() else {
-        return Err(CliError(
-            "missing JSONL suite path after --bench-live".to_string(),
-        ));
-    };
-    if first.starts_with('-') || first.trim().is_empty() {
-        return Err(CliError(
-            "expected JSONL suite file path after --bench-live".to_string(),
-        ));
-    }
-    let mut opts = BenchLiveCliOptions {
-        suite_path: first.clone(),
+struct BenchCommonCliOptions {
+    trials: u8,
+    json_output: bool,
+    execution_mode: Option<BenchExecutionMode>,
+    no_l2: bool,
+    no_l3: bool,
+    out_path: Option<String>,
+    report_format: Option<BenchReportFormat>,
+    compare_baseline: Option<String>,
+    fail_on_regression: bool,
+    thresholds: RegressionThresholds,
+}
+
+fn parse_bench_common_flags(
+    args: &[String],
+    cmd_name: &str,
+) -> Result<BenchCommonCliOptions, CliError> {
+    let mut opts = BenchCommonCliOptions {
         trials: 3,
         json_output: false,
         execution_mode: None,
@@ -186,7 +197,7 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         fail_on_regression: false,
         thresholds: RegressionThresholds::default(),
     };
-    let mut idx = 1usize;
+    let mut idx = 0usize;
     let mut trials_set = false;
     let mut pass_at_1_drop_set = false;
     let mut pass_all_drop_set = false;
@@ -213,6 +224,9 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
                 trials_set = true;
             }
             "--json" => {
+                if opts.json_output {
+                    return Err(CliError("duplicate --json flag".to_string()));
+                }
                 opts.json_output = true;
             }
             "--out" => {
@@ -239,6 +253,9 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
                         "cannot combine --live-mcp and --replay".to_string(),
                     ));
                 }
+                if opts.execution_mode == Some(BenchExecutionMode::LiveMcp) {
+                    return Err(CliError("duplicate --live-mcp flag".to_string()));
+                }
                 opts.execution_mode = Some(BenchExecutionMode::LiveMcp);
             }
             "--replay" => {
@@ -247,12 +264,21 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
                         "cannot combine --live-mcp and --replay".to_string(),
                     ));
                 }
+                if opts.execution_mode == Some(BenchExecutionMode::Replay) {
+                    return Err(CliError("duplicate --replay flag".to_string()));
+                }
                 opts.execution_mode = Some(BenchExecutionMode::Replay);
             }
             "--no-l2" => {
+                if opts.no_l2 {
+                    return Err(CliError("duplicate --no-l2 flag".to_string()));
+                }
                 opts.no_l2 = true;
             }
             "--no-l3" => {
+                if opts.no_l3 {
+                    return Err(CliError("duplicate --no-l3 flag".to_string()));
+                }
                 opts.no_l3 = true;
             }
             "--compare-baseline" => {
@@ -266,6 +292,9 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
                 opts.compare_baseline = Some(raw.to_string());
             }
             "--fail-on-regression" => {
+                if opts.fail_on_regression {
+                    return Err(CliError("duplicate --fail-on-regression flag".to_string()));
+                }
                 opts.fail_on_regression = true;
             }
             "--max-pass-at-1-drop" => {
@@ -341,7 +370,7 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
                 transport_errors_set = true;
             }
             unknown => {
-                return Err(CliError(format!("unknown --bench-live flag: {unknown}")));
+                return Err(CliError(format!("unknown {cmd_name} flag: {unknown}")));
             }
         }
         idx = idx.saturating_add(1);
@@ -368,6 +397,33 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
     Ok(opts)
 }
 
+fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliError> {
+    let Some(first) = args.first() else {
+        return Err(CliError(
+            "missing JSONL suite path after --bench-live".to_string(),
+        ));
+    };
+    if first.starts_with('-') || first.trim().is_empty() {
+        return Err(CliError(
+            "expected JSONL suite file path after --bench-live".to_string(),
+        ));
+    }
+    let common = parse_bench_common_flags(&args[1..], "--bench-live")?;
+    Ok(BenchLiveCliOptions {
+        suite_path: first.clone(),
+        trials: common.trials,
+        json_output: common.json_output,
+        execution_mode: common.execution_mode,
+        no_l2: common.no_l2,
+        no_l3: common.no_l3,
+        out_path: common.out_path,
+        report_format: common.report_format,
+        compare_baseline: common.compare_baseline,
+        fail_on_regression: common.fail_on_regression,
+        thresholds: common.thresholds,
+    })
+}
+
 fn parse_bench_pack_flags(args: &[String]) -> Result<BenchPackCliOptions, CliError> {
     let Some(first) = args.first() else {
         return Err(CliError(
@@ -379,92 +435,20 @@ fn parse_bench_pack_flags(args: &[String]) -> Result<BenchPackCliOptions, CliErr
             "expected suite directory path after --bench-pack".to_string(),
         ));
     }
-    let mut opts = BenchPackCliOptions {
+    let common = parse_bench_common_flags(&args[1..], "--bench-pack")?;
+    Ok(BenchPackCliOptions {
         pack_dir: first.clone(),
-        trials: 3,
-        json_output: false,
-        execution_mode: None,
-        no_l2: false,
-        no_l3: false,
-        out_path: None,
-        report_format: None,
-    };
-    let mut idx = 1usize;
-    let mut trials_set = false;
-    while idx < args.len() {
-        match args[idx].as_str() {
-            "--trials" => {
-                if trials_set {
-                    return Err(CliError("duplicate --trials flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--trials")?;
-                let parsed: u8 = raw
-                    .parse()
-                    .map_err(|_| CliError(format!("invalid --trials value: {raw}")))?;
-                if parsed == 0 || parsed > crate::bench_live::MAX_BENCH_TRIALS {
-                    return Err(CliError(format!(
-                        "--trials must be in 1..={}",
-                        crate::bench_live::MAX_BENCH_TRIALS
-                    )));
-                }
-                opts.trials = parsed;
-                trials_set = true;
-            }
-            "--json" => {
-                opts.json_output = true;
-            }
-            "--out" => {
-                if opts.out_path.is_some() {
-                    return Err(CliError("duplicate --out flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--out")?;
-                if raw.trim().is_empty() || raw.starts_with('-') {
-                    return Err(CliError(format!("invalid --out path: {raw}")));
-                }
-                opts.out_path = Some(raw.to_string());
-            }
-            "--format" => {
-                if opts.report_format.is_some() {
-                    return Err(CliError("duplicate --format flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--format")?;
-                let fmt = BenchReportFormat::parse(raw).map_err(CliError)?;
-                opts.report_format = Some(fmt);
-            }
-            "--live-mcp" => {
-                if opts.execution_mode == Some(BenchExecutionMode::Replay) {
-                    return Err(CliError(
-                        "cannot combine --live-mcp and --replay".to_string(),
-                    ));
-                }
-                opts.execution_mode = Some(BenchExecutionMode::LiveMcp);
-            }
-            "--replay" => {
-                if opts.execution_mode == Some(BenchExecutionMode::LiveMcp) {
-                    return Err(CliError(
-                        "cannot combine --live-mcp and --replay".to_string(),
-                    ));
-                }
-                opts.execution_mode = Some(BenchExecutionMode::Replay);
-            }
-            "--no-l2" => {
-                opts.no_l2 = true;
-            }
-            "--no-l3" => {
-                opts.no_l3 = true;
-            }
-            unknown => {
-                return Err(CliError(format!("unknown --bench-pack flag: {unknown}")));
-            }
-        }
-        idx = idx.saturating_add(1);
-    }
-    if opts.json_output && opts.report_format == Some(BenchReportFormat::Markdown) {
-        return Err(CliError(
-            "cannot combine --json and --format markdown".to_string(),
-        ));
-    }
-    Ok(opts)
+        trials: common.trials,
+        json_output: common.json_output,
+        execution_mode: common.execution_mode,
+        no_l2: common.no_l2,
+        no_l3: common.no_l3,
+        out_path: common.out_path,
+        report_format: common.report_format,
+        compare_baseline: common.compare_baseline,
+        fail_on_regression: common.fail_on_regression,
+        thresholds: common.thresholds,
+    })
 }
 
 fn next_flag_value<'a>(

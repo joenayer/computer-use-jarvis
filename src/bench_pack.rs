@@ -7,13 +7,18 @@
 //! MCP, pools raw trial latencies for accurate Skydive Index percentiles, and
 //! exports sanitized JSON or Markdown leaderboard reports atomically.
 
+use crate::bench_diff::{
+    BenchBaselineDiff, BenchDiffError, RegressionThresholds, compare_bench_reports,
+    read_bounded_baseline_bytes, validate_report_invariants,
+};
 use crate::bench_live::{
     BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, ExternalBenchTask,
-    LiveBenchReport, MAX_BENCH_TRIALS, load_external_bench_file, percentile_us,
-    run_external_bench_suite_live_3layer_with_latencies, run_external_bench_suite_with_latencies,
-    sanitize_markdown_cell, write_atomic_export_file,
+    Live3LayerBenchSession, LiveBenchReport, MAX_BENCH_TRIALS, load_external_bench_file,
+    percentile_us, run_external_bench_suite_with_latencies, sanitize_markdown_cell,
+    write_atomic_export_file,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
@@ -22,6 +27,9 @@ pub const MAX_PACK_SUITES: usize = 32;
 
 /// Hard cap on total directory entries scanned inside a pack directory.
 pub const MAX_PACK_DIR_ENTRIES: usize = 1_024;
+
+/// Floating-point comparison tolerance preventing IEEE-754 boundary false positives.
+const FLOAT_EPS: f64 = 1e-9;
 
 /// Combined multi-suite Skydive Index report returned by `--bench-pack`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -298,7 +306,8 @@ pub async fn run_bench_pack_replay(dir: &Path, trials: u8) -> Result<BenchPackRe
     ))
 }
 
-/// Run all `.jsonl` suites in `dir` against a live 3-layer MCP/L2/L3 stack.
+/// Run all `.jsonl` suites in `dir` against a live 3-layer MCP/L2/L3 stack,
+/// pooling a single connected MCP + L2/L3 session across every suite in the pack.
 pub async fn run_bench_pack_live_3layer(
     dir: &Path,
     trials: u8,
@@ -306,12 +315,11 @@ pub async fn run_bench_pack_live_3layer(
 ) -> Result<BenchPackReport, String> {
     validate_trials(trials)?;
     let loaded = preload_pack_suites(dir)?;
+    let session = Live3LayerBenchSession::connect(config).await?;
     let mut reports = Vec::with_capacity(loaded.len());
     let mut pooled_latencies = Vec::new();
     for (name, tasks) in &loaded {
-        let (report, latencies) =
-            run_external_bench_suite_live_3layer_with_latencies(name, tasks, trials, config)
-                .await?;
+        let (report, latencies) = session.run_suite_with_latencies(name, tasks, trials).await;
         pooled_latencies.extend(latencies);
         reports.push(report);
     }
@@ -322,6 +330,411 @@ pub async fn run_bench_pack_live_3layer(
         reports,
         pooled_latencies,
     ))
+}
+
+/// Structured baseline diff for a multi-suite [`BenchPackReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchPackBaselineDiff {
+    pub baseline_pack_name: String,
+    pub current_pack_name: String,
+    pub baseline_trials: u8,
+    pub current_trials: u8,
+    pub pass_at_1_delta_pp: f64,
+    pub pass_all_delta_pp: f64,
+    pub p50_latency_delta_us: i128,
+    pub p95_latency_delta_us: i128,
+    pub vision_tokens_delta: i128,
+    pub safety_blocks_delta: i128,
+    pub transport_errors_delta: i128,
+    pub suite_diffs: Vec<BenchBaselineDiff>,
+    pub added_suites: Vec<String>,
+    pub removed_suites: Vec<String>,
+    pub regressed: bool,
+    pub regression_reasons: Vec<String>,
+}
+
+fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), BenchDiffError> {
+    if pack.pack_name.trim().is_empty() {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report has empty pack_name"
+        )));
+    }
+    if pack.trials == 0 || pack.trials > MAX_BENCH_TRIALS {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report trials {} must be in 1..={MAX_BENCH_TRIALS}",
+            pack.trials
+        )));
+    }
+    if pack.suite_count != pack.suites.len() {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report suite_count ({}) does not match suites.len() ({})",
+            pack.suite_count,
+            pack.suites.len()
+        )));
+    }
+    if pack.suites.is_empty() {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report has no suites"
+        )));
+    }
+    if pack.suites.len() > MAX_PACK_SUITES {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report exceeds maximum limit of {MAX_PACK_SUITES} suites"
+        )));
+    }
+    if !pack.overall_pass_at_1_pct.is_finite()
+        || !(0.0..=100.0).contains(&pack.overall_pass_at_1_pct)
+    {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_at_1_pct must be finite in 0.0..=100.0"
+        )));
+    }
+    if !pack.overall_pass_all_pct.is_finite() || !(0.0..=100.0).contains(&pack.overall_pass_all_pct)
+    {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_all_pct must be finite in 0.0..=100.0"
+        )));
+    }
+    if pack.overall_pass_at_1_count > pack.total_tasks {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_at_1_count ({}) exceeds total_tasks ({})",
+            pack.overall_pass_at_1_count, pack.total_tasks
+        )));
+    }
+    if pack.overall_pass_all_count > pack.total_tasks {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_all_count ({}) exceeds total_tasks ({})",
+            pack.overall_pass_all_count, pack.total_tasks
+        )));
+    }
+    if pack.overall_pass_all_count > pack.overall_pass_at_1_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_all_count ({}) exceeds overall_pass_at_1_count ({})",
+            pack.overall_pass_all_count, pack.overall_pass_at_1_count
+        )));
+    }
+    if pack.p50_latency_us > pack.p95_latency_us {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report p50_latency_us ({}) exceeds p95_latency_us ({})",
+            pack.p50_latency_us, pack.p95_latency_us
+        )));
+    }
+
+    let mut seen_suites = HashSet::with_capacity(pack.suites.len());
+    let mut sum_tasks = 0usize;
+    let mut sum_pass_at_1 = 0usize;
+    let mut sum_pass_all = 0usize;
+    let mut sum_vision = 0u64;
+    let mut sum_safety = 0u64;
+    let mut sum_steers = 0u64;
+    let mut sum_transport = 0u64;
+    for suite in &pack.suites {
+        validate_report_invariants(suite, label)?;
+        if suite.trials != pack.trials {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack suite '{}' trials ({}) does not match pack trials ({})",
+                sanitize_markdown_cell(&suite.suite_name),
+                suite.trials,
+                pack.trials
+            )));
+        }
+        if !seen_suites.insert(suite.suite_name.as_str()) {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack report contains duplicate suite_name '{}'",
+                sanitize_markdown_cell(&suite.suite_name)
+            )));
+        }
+        sum_tasks = sum_tasks.saturating_add(suite.total_tasks);
+        sum_pass_at_1 = sum_pass_at_1.saturating_add(suite.pass_at_1_count);
+        sum_pass_all = sum_pass_all.saturating_add(suite.pass_all_count);
+        sum_vision = sum_vision.saturating_add(suite.total_vision_tokens);
+        sum_safety = sum_safety.saturating_add(suite.safety_blocks);
+        sum_steers = sum_steers.saturating_add(suite.mid_task_steers);
+        sum_transport = sum_transport.saturating_add(suite.transport_errors);
+    }
+    if sum_tasks != pack.total_tasks {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_tasks ({}) does not match sum of suite tasks ({sum_tasks})",
+            pack.total_tasks
+        )));
+    }
+    if sum_pass_at_1 != pack.overall_pass_at_1_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_at_1_count ({}) does not match sum of suite pass_at_1_count ({sum_pass_at_1})",
+            pack.overall_pass_at_1_count
+        )));
+    }
+    if sum_pass_all != pack.overall_pass_all_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_all_count ({}) does not match sum of suite pass_all_count ({sum_pass_all})",
+            pack.overall_pass_all_count
+        )));
+    }
+    if sum_vision != pack.total_vision_tokens {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_vision_tokens ({}) does not match sum of suite vision tokens ({sum_vision})",
+            pack.total_vision_tokens
+        )));
+    }
+    if sum_safety != pack.total_safety_blocks {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_safety_blocks ({}) does not match sum of suite safety blocks ({sum_safety})",
+            pack.total_safety_blocks
+        )));
+    }
+    if sum_steers != pack.total_mid_task_steers {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_mid_task_steers ({}) does not match sum of suite mid_task_steers ({sum_steers})",
+            pack.total_mid_task_steers
+        )));
+    }
+    if sum_transport != pack.total_transport_errors {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_transport_errors ({}) does not match sum of suite transport errors ({sum_transport})",
+            pack.total_transport_errors
+        )));
+    }
+    let (expected_p1_pct, expected_pall_pct) = if pack.total_tasks == 0 {
+        (0.0, 0.0)
+    } else {
+        (
+            (pack.overall_pass_at_1_count as f64 / pack.total_tasks as f64) * 100.0,
+            (pack.overall_pass_all_count as f64 / pack.total_tasks as f64) * 100.0,
+        )
+    };
+    if (pack.overall_pass_at_1_pct - expected_p1_pct).abs() > FLOAT_EPS {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_at_1_pct ({}) does not match count/total ({expected_p1_pct})",
+            pack.overall_pass_at_1_pct
+        )));
+    }
+    if (pack.overall_pass_all_pct - expected_pall_pct).abs() > FLOAT_EPS {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_all_pct ({}) does not match count/total ({expected_pall_pct})",
+            pack.overall_pass_all_pct
+        )));
+    }
+    Ok(())
+}
+
+/// Load and validate a previously exported [`BenchPackReport`] JSON baseline.
+pub fn load_bench_pack_report_file(path: &Path) -> Result<BenchPackReport, BenchDiffError> {
+    let bytes = read_bounded_baseline_bytes(path)?;
+    let pack: BenchPackReport = serde_json::from_slice(&bytes)
+        .map_err(|err| BenchDiffError::InvalidJson(err.to_string()))?;
+    validate_pack_invariants(&pack, "baseline")?;
+    Ok(pack)
+}
+
+/// Compare a fresh [`BenchPackReport`] against a baseline pack report using
+/// fail-closed [`RegressionThresholds`].
+pub fn compare_bench_pack_reports(
+    baseline: &BenchPackReport,
+    current: &BenchPackReport,
+    thresholds: &RegressionThresholds,
+) -> Result<BenchPackBaselineDiff, BenchDiffError> {
+    thresholds.validate()?;
+    validate_pack_invariants(baseline, "baseline")?;
+    validate_pack_invariants(current, "current")?;
+
+    if baseline.trials != current.trials {
+        return Err(BenchDiffError::IncompatibleReports(format!(
+            "baseline pack trials ({}) != current pack trials ({})",
+            baseline.trials, current.trials
+        )));
+    }
+
+    let base_map: BTreeMap<&str, &LiveBenchReport> = baseline
+        .suites
+        .iter()
+        .map(|s| (s.suite_name.as_str(), s))
+        .collect();
+    let curr_map: BTreeMap<&str, &LiveBenchReport> = current
+        .suites
+        .iter()
+        .map(|s| (s.suite_name.as_str(), s))
+        .collect();
+
+    let mut added_suites = Vec::new();
+    let mut removed_suites = Vec::new();
+    let mut suite_diffs = Vec::new();
+
+    for name in curr_map.keys() {
+        if !base_map.contains_key(name) {
+            added_suites.push((*name).to_string());
+        }
+    }
+    for (name, base_suite) in &base_map {
+        if let Some(curr_suite) = curr_map.get(name) {
+            suite_diffs.push(compare_bench_reports(base_suite, curr_suite, thresholds)?);
+        } else {
+            removed_suites.push((*name).to_string());
+        }
+    }
+    if suite_diffs.is_empty() {
+        return Err(BenchDiffError::IncompatibleReports(
+            "no overlapping suites between baseline and current pack".to_string(),
+        ));
+    }
+
+    let pass_at_1_delta_pp = current.overall_pass_at_1_pct - baseline.overall_pass_at_1_pct;
+    let pass_all_delta_pp = current.overall_pass_all_pct - baseline.overall_pass_all_pct;
+    let p50_latency_delta_us =
+        i128::from(current.p50_latency_us) - i128::from(baseline.p50_latency_us);
+    let p95_latency_delta_us =
+        i128::from(current.p95_latency_us) - i128::from(baseline.p95_latency_us);
+    let vision_tokens_delta =
+        i128::from(current.total_vision_tokens) - i128::from(baseline.total_vision_tokens);
+    let safety_blocks_delta =
+        i128::from(current.total_safety_blocks) - i128::from(baseline.total_safety_blocks);
+    let transport_errors_delta =
+        i128::from(current.total_transport_errors) - i128::from(baseline.total_transport_errors);
+
+    let mut regression_reasons = Vec::new();
+    if -pass_at_1_delta_pp > thresholds.max_pass_at_1_drop_pp + FLOAT_EPS {
+        regression_reasons.push(format!(
+            "pack pass@1 dropped by {:.2}pp (allowed <= {:.2}pp)",
+            -pass_at_1_delta_pp, thresholds.max_pass_at_1_drop_pp
+        ));
+    }
+    if -pass_all_delta_pp > thresholds.max_pass_all_drop_pp + FLOAT_EPS {
+        regression_reasons.push(format!(
+            "pack pass^{} dropped by {:.2}pp (allowed <= {:.2}pp)",
+            current.trials, -pass_all_delta_pp, thresholds.max_pass_all_drop_pp
+        ));
+    }
+    if transport_errors_delta > i128::from(thresholds.max_transport_error_increase) {
+        regression_reasons.push(format!(
+            "pack transport_errors increased by +{transport_errors_delta} (allowed <= +{})",
+            thresholds.max_transport_error_increase
+        ));
+    }
+    if vision_tokens_delta > i128::from(thresholds.max_vision_token_increase) {
+        regression_reasons.push(format!(
+            "pack vision_tokens increased by +{vision_tokens_delta} (allowed <= +{})",
+            thresholds.max_vision_token_increase
+        ));
+    }
+    if let Some(max_ratio) = thresholds.max_p95_latency_ratio {
+        if baseline.p95_latency_us == 0 && current.p95_latency_us > 0 {
+            regression_reasons.push(format!(
+                "pack p95 latency regressed from 0us to {}us (max ratio {:.2}x)",
+                current.p95_latency_us, max_ratio
+            ));
+        } else if baseline.p95_latency_us > 0 {
+            let ratio = current.p95_latency_us as f64 / baseline.p95_latency_us as f64;
+            if ratio > max_ratio + FLOAT_EPS {
+                regression_reasons.push(format!(
+                    "pack p95 latency ratio {:.2}x ({}us vs {}us) exceeds {:.2}x",
+                    ratio, current.p95_latency_us, baseline.p95_latency_us, max_ratio
+                ));
+            }
+        }
+    }
+    for sdiff in &suite_diffs {
+        if sdiff.regressed {
+            for reason in &sdiff.regression_reasons {
+                regression_reasons.push(format!("suite {}: {reason}", sdiff.current_suite_name));
+            }
+        }
+    }
+
+    let regressed = !regression_reasons.is_empty();
+    Ok(BenchPackBaselineDiff {
+        baseline_pack_name: baseline.pack_name.clone(),
+        current_pack_name: current.pack_name.clone(),
+        baseline_trials: baseline.trials,
+        current_trials: current.trials,
+        pass_at_1_delta_pp,
+        pass_all_delta_pp,
+        p50_latency_delta_us,
+        p95_latency_delta_us,
+        vision_tokens_delta,
+        safety_blocks_delta,
+        transport_errors_delta,
+        suite_diffs,
+        added_suites,
+        removed_suites,
+        regressed,
+        regression_reasons,
+    })
+}
+
+/// Render a sanitized Markdown summary section for a [`BenchPackBaselineDiff`].
+pub fn render_pack_baseline_diff_markdown(diff: &BenchPackBaselineDiff) -> String {
+    let mut out = String::new();
+    let status = if diff.regressed { "REGRESSION" } else { "PASS" };
+    let _ = writeln!(out, "## Pack Baseline Regression Diff\n");
+    let _ = writeln!(out, "- **Status:** `{status}`");
+    let _ = writeln!(
+        out,
+        "- **Baseline -> Current:** `{}` -> `{}`",
+        sanitize_markdown_cell(&diff.baseline_pack_name),
+        sanitize_markdown_cell(&diff.current_pack_name)
+    );
+    let _ = writeln!(out, "- **Trials:** {}\n", diff.current_trials);
+    let _ = writeln!(out, "| Metric | Delta |");
+    let _ = writeln!(out, "| --- | ---: |");
+    let _ = writeln!(out, "| Pass@1 | {:+.2}pp |", diff.pass_at_1_delta_pp);
+    let _ = writeln!(
+        out,
+        "| Pass^{} | {:+.2}pp |",
+        diff.current_trials, diff.pass_all_delta_pp
+    );
+    let _ = writeln!(out, "| p50 Latency | {:+}us |", diff.p50_latency_delta_us);
+    let _ = writeln!(out, "| p95 Latency | {:+}us |", diff.p95_latency_delta_us);
+    let _ = writeln!(out, "| Vision Tokens | {:+} |", diff.vision_tokens_delta);
+    let _ = writeln!(out, "| Safety Blocks | {:+} |", diff.safety_blocks_delta);
+    let _ = writeln!(
+        out,
+        "| Transport Errors | {:+} |",
+        diff.transport_errors_delta
+    );
+
+    if !diff.suite_diffs.is_empty() {
+        let _ = writeln!(out, "\n### Per-Suite Deltas\n");
+        let _ = writeln!(
+            out,
+            "| Suite | Pass@1 Delta | Pass^{} Delta | p95 Delta | Status |",
+            diff.current_trials
+        );
+        let _ = writeln!(out, "| --- | ---: | ---: | ---: | --- |");
+        for sdiff in &diff.suite_diffs {
+            let s_status = if sdiff.regressed {
+                "REGRESSION"
+            } else {
+                "PASS"
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {:+.2}pp | {:+.2}pp | {:+}us | {s_status} |",
+                sanitize_markdown_cell(&sdiff.current_suite_name),
+                sdiff.pass_at_1_delta_pp,
+                sdiff.pass_all_delta_pp,
+                sdiff.p95_latency_delta_us,
+            );
+        }
+    }
+
+    if !diff.added_suites.is_empty() {
+        let _ = writeln!(out, "\n### Added Suites\n");
+        for name in &diff.added_suites {
+            let _ = writeln!(out, "- `{}`", sanitize_markdown_cell(name));
+        }
+    }
+    if !diff.removed_suites.is_empty() {
+        let _ = writeln!(out, "\n### Removed Suites\n");
+        for name in &diff.removed_suites {
+            let _ = writeln!(out, "- `{}`", sanitize_markdown_cell(name));
+        }
+    }
+    if !diff.regression_reasons.is_empty() {
+        let _ = writeln!(out, "\n### Regression Reasons\n");
+        for reason in &diff.regression_reasons {
+            let _ = writeln!(out, "- {}", sanitize_markdown_cell(reason));
+        }
+    }
+    out
 }
 
 /// Render a sanitized multi-suite Skydive Index leaderboard Markdown report.
@@ -408,10 +821,28 @@ pub fn export_bench_pack_report(
     path: &Path,
     format: BenchReportFormat,
 ) -> Result<(), String> {
+    export_bench_pack_report_with_diff(pack, None, path, format)
+}
+
+/// Export a [`BenchPackReport`] (optionally appending a Markdown baseline diff
+/// section) atomically as JSON or Markdown.
+pub fn export_bench_pack_report_with_diff(
+    pack: &BenchPackReport,
+    diff: Option<&BenchPackBaselineDiff>,
+    path: &Path,
+    format: BenchReportFormat,
+) -> Result<(), String> {
     let payload = match format {
         BenchReportFormat::Json => serde_json::to_string_pretty(pack)
             .map_err(|err| format!("failed to serialize benchmark pack report as JSON: {err}"))?,
-        BenchReportFormat::Markdown => render_pack_markdown(pack),
+        BenchReportFormat::Markdown => {
+            let mut md = render_pack_markdown(pack);
+            if let Some(diff) = diff {
+                md.push('\n');
+                md.push_str(&render_pack_baseline_diff_markdown(diff));
+            }
+            md
+        }
     };
     write_atomic_export_file(path, payload.as_bytes())
 }
