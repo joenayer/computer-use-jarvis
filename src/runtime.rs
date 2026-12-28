@@ -2,6 +2,7 @@
 //! HUD sink, and end-to-end `JarvisDaemon` runner wired to real `rmcp`
 //! Streamable HTTP and live L2 SSE streaming.
 
+use crate::bench_diff::RegressionThresholds;
 use crate::bench_live::{BenchExecutionMode, BenchReportFormat};
 use crate::daemon::{
     DEFAULT_CONFIRMATION_TTL_MS, DEFAULT_MAX_L2_ACTIONS_PER_TURN, DaemonConfig, DaemonMetrics,
@@ -96,7 +97,7 @@ impl Default for DaemonCliOptions {
 }
 
 /// CLI options for `--bench-live <suite.jsonl>`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchLiveCliOptions {
     pub suite_path: String,
     pub trials: u8,
@@ -112,16 +113,34 @@ pub struct BenchLiveCliOptions {
     pub compare_baseline: Option<String>,
     #[serde(default)]
     pub fail_on_regression: bool,
+    #[serde(default)]
+    pub thresholds: RegressionThresholds,
+}
+
+/// CLI options for `--bench-pack <suites_dir>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchPackCliOptions {
+    pub pack_dir: String,
+    pub trials: u8,
+    pub json_output: bool,
+    pub execution_mode: Option<BenchExecutionMode>,
+    pub no_l2: bool,
+    pub no_l3: bool,
+    #[serde(default)]
+    pub out_path: Option<String>,
+    #[serde(default)]
+    pub report_format: Option<BenchReportFormat>,
 }
 
 /// Top-level CLI command parsed from process arguments.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum CliCommand {
     Help,
     Doctor,
     LiveCheck,
     Bench,
     BenchLive(BenchLiveCliOptions),
+    BenchPack(BenchPackCliOptions),
     Demo(String),
     Daemon(DaemonCliOptions),
 }
@@ -136,6 +155,7 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, CliError> {
         "--live-check" => Ok(CliCommand::LiveCheck),
         "--bench" => Ok(CliCommand::Bench),
         "--bench-live" => parse_bench_live_flags(&args[1..]).map(CliCommand::BenchLive),
+        "--bench-pack" => parse_bench_pack_flags(&args[1..]).map(CliCommand::BenchPack),
         "--demo" => Ok(CliCommand::Demo(args[1..].join(" "))),
         "--daemon" => parse_daemon_flags(&args[1..]).map(CliCommand::Daemon),
         _ => Ok(CliCommand::Demo(args.join(" "))),
@@ -164,9 +184,15 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         report_format: None,
         compare_baseline: None,
         fail_on_regression: false,
+        thresholds: RegressionThresholds::default(),
     };
     let mut idx = 1usize;
     let mut trials_set = false;
+    let mut pass_at_1_drop_set = false;
+    let mut pass_all_drop_set = false;
+    let mut p95_ratio_set = false;
+    let mut vision_increase_set = false;
+    let mut transport_errors_set = false;
     while idx < args.len() {
         match args[idx].as_str() {
             "--trials" => {
@@ -242,6 +268,78 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
             "--fail-on-regression" => {
                 opts.fail_on_regression = true;
             }
+            "--max-pass-at-1-drop" => {
+                if pass_at_1_drop_set {
+                    return Err(CliError("duplicate --max-pass-at-1-drop flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-pass-at-1-drop")?;
+                let val: f64 = raw
+                    .parse()
+                    .map_err(|_| CliError(format!("invalid --max-pass-at-1-drop value: {raw}")))?;
+                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                    return Err(CliError(
+                        "--max-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_pass_at_1_drop_pp = val;
+                pass_at_1_drop_set = true;
+            }
+            "--max-pass-all-drop" => {
+                if pass_all_drop_set {
+                    return Err(CliError("duplicate --max-pass-all-drop flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-pass-all-drop")?;
+                let val: f64 = raw
+                    .parse()
+                    .map_err(|_| CliError(format!("invalid --max-pass-all-drop value: {raw}")))?;
+                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                    return Err(CliError(
+                        "--max-pass-all-drop must be finite in 0.0..=100.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_pass_all_drop_pp = val;
+                pass_all_drop_set = true;
+            }
+            "--max-p95-ratio" => {
+                if p95_ratio_set {
+                    return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-p95-ratio")?;
+                let val: f64 = raw
+                    .parse()
+                    .map_err(|_| CliError(format!("invalid --max-p95-ratio value: {raw}")))?;
+                if !val.is_finite() || val < 1.0 {
+                    return Err(CliError(
+                        "--max-p95-ratio must be finite and >= 1.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_p95_latency_ratio = Some(val);
+                p95_ratio_set = true;
+            }
+            "--max-vision-increase" => {
+                if vision_increase_set {
+                    return Err(CliError("duplicate --max-vision-increase flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-vision-increase")?;
+                let val: u64 = raw
+                    .parse()
+                    .map_err(|_| CliError(format!("invalid --max-vision-increase value: {raw}")))?;
+                opts.thresholds.max_vision_token_increase = val;
+                vision_increase_set = true;
+            }
+            "--max-transport-errors" => {
+                if transport_errors_set {
+                    return Err(CliError(
+                        "duplicate --max-transport-errors flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-transport-errors")?;
+                let val: u64 = raw.parse().map_err(|_| {
+                    CliError(format!("invalid --max-transport-errors value: {raw}"))
+                })?;
+                opts.thresholds.max_transport_error_increase = val;
+                transport_errors_set = true;
+            }
             unknown => {
                 return Err(CliError(format!("unknown --bench-live flag: {unknown}")));
             }
@@ -253,9 +351,117 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
             "cannot combine --json and --format markdown".to_string(),
         ));
     }
-    if opts.fail_on_regression && opts.compare_baseline.is_none() {
+    let any_threshold_set = pass_at_1_drop_set
+        || pass_all_drop_set
+        || p95_ratio_set
+        || vision_increase_set
+        || transport_errors_set;
+    if (opts.fail_on_regression || any_threshold_set) && opts.compare_baseline.is_none() {
         return Err(CliError(
-            "--fail-on-regression requires --compare-baseline <path.json>".to_string(),
+            "regression threshold flags and --fail-on-regression require --compare-baseline <path.json>"
+                .to_string(),
+        ));
+    }
+    opts.thresholds
+        .validate()
+        .map_err(|err| CliError(err.to_string()))?;
+    Ok(opts)
+}
+
+fn parse_bench_pack_flags(args: &[String]) -> Result<BenchPackCliOptions, CliError> {
+    let Some(first) = args.first() else {
+        return Err(CliError(
+            "missing suite directory path after --bench-pack".to_string(),
+        ));
+    };
+    if first.starts_with('-') || first.trim().is_empty() {
+        return Err(CliError(
+            "expected suite directory path after --bench-pack".to_string(),
+        ));
+    }
+    let mut opts = BenchPackCliOptions {
+        pack_dir: first.clone(),
+        trials: 3,
+        json_output: false,
+        execution_mode: None,
+        no_l2: false,
+        no_l3: false,
+        out_path: None,
+        report_format: None,
+    };
+    let mut idx = 1usize;
+    let mut trials_set = false;
+    while idx < args.len() {
+        match args[idx].as_str() {
+            "--trials" => {
+                if trials_set {
+                    return Err(CliError("duplicate --trials flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--trials")?;
+                let parsed: u8 = raw
+                    .parse()
+                    .map_err(|_| CliError(format!("invalid --trials value: {raw}")))?;
+                if parsed == 0 || parsed > crate::bench_live::MAX_BENCH_TRIALS {
+                    return Err(CliError(format!(
+                        "--trials must be in 1..={}",
+                        crate::bench_live::MAX_BENCH_TRIALS
+                    )));
+                }
+                opts.trials = parsed;
+                trials_set = true;
+            }
+            "--json" => {
+                opts.json_output = true;
+            }
+            "--out" => {
+                if opts.out_path.is_some() {
+                    return Err(CliError("duplicate --out flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--out")?;
+                if raw.trim().is_empty() || raw.starts_with('-') {
+                    return Err(CliError(format!("invalid --out path: {raw}")));
+                }
+                opts.out_path = Some(raw.to_string());
+            }
+            "--format" => {
+                if opts.report_format.is_some() {
+                    return Err(CliError("duplicate --format flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--format")?;
+                let fmt = BenchReportFormat::parse(raw).map_err(CliError)?;
+                opts.report_format = Some(fmt);
+            }
+            "--live-mcp" => {
+                if opts.execution_mode == Some(BenchExecutionMode::Replay) {
+                    return Err(CliError(
+                        "cannot combine --live-mcp and --replay".to_string(),
+                    ));
+                }
+                opts.execution_mode = Some(BenchExecutionMode::LiveMcp);
+            }
+            "--replay" => {
+                if opts.execution_mode == Some(BenchExecutionMode::LiveMcp) {
+                    return Err(CliError(
+                        "cannot combine --live-mcp and --replay".to_string(),
+                    ));
+                }
+                opts.execution_mode = Some(BenchExecutionMode::Replay);
+            }
+            "--no-l2" => {
+                opts.no_l2 = true;
+            }
+            "--no-l3" => {
+                opts.no_l3 = true;
+            }
+            unknown => {
+                return Err(CliError(format!("unknown --bench-pack flag: {unknown}")));
+            }
+        }
+        idx = idx.saturating_add(1);
+    }
+    if opts.json_output && opts.report_format == Some(BenchReportFormat::Markdown) {
+        return Err(CliError(
+            "cannot combine --json and --format markdown".to_string(),
         ));
     }
     Ok(opts)

@@ -555,7 +555,7 @@ impl SttBackend for SingleUtteranceStt {
     }
 }
 
-fn percentile_us(sorted: &[u64], pct: usize) -> u64 {
+pub(crate) fn percentile_us(sorted: &[u64], pct: usize) -> u64 {
     if sorted.is_empty() {
         return 0;
     }
@@ -1535,27 +1535,8 @@ pub fn export_bench_report(
     export_bench_report_with_diff(report, None, path, format)
 }
 
-/// Export a [`LiveBenchReport`] atomically to `path`, appending a sanitized
-/// baseline diff section when `format == BenchReportFormat::Markdown` and
-/// `diff` is `Some`.
-pub fn export_bench_report_with_diff(
-    report: &LiveBenchReport,
-    diff: Option<&crate::bench_diff::BenchBaselineDiff>,
-    path: &Path,
-    format: BenchReportFormat,
-) -> Result<(), String> {
+pub(crate) fn write_atomic_export_file(path: &Path, payload: &[u8]) -> Result<(), String> {
     validate_export_target(path)?;
-    let payload = match format {
-        BenchReportFormat::Json => serde_json::to_string_pretty(report)
-            .map_err(|err| format!("failed to serialize benchmark report as JSON: {err}"))?,
-        BenchReportFormat::Markdown => {
-            let mut md = render_skydive_markdown(report);
-            if let Some(diff) = diff {
-                md.push_str(&crate::bench_diff::render_baseline_diff_markdown(diff));
-            }
-            md
-        }
-    };
 
     let parent = path
         .parent()
@@ -1592,10 +1573,7 @@ pub fn export_bench_report_with_diff(
         "failed to create unique temporary export file after 16 attempts".to_string()
     })?;
 
-    if let Err(err) = file
-        .write_all(payload.as_bytes())
-        .and_then(|()| file.sync_all())
-    {
+    if let Err(err) = file.write_all(payload).and_then(|()| file.sync_all()) {
         drop(file);
         let _ = std::fs::remove_file(&tmp_path);
         return Err(format!("failed to write temporary export file: {err}"));
@@ -1612,6 +1590,30 @@ pub fn export_bench_report_with_diff(
         return Err(format!("failed to finalize exported report: {err}"));
     }
     Ok(())
+}
+
+/// Export a [`LiveBenchReport`] atomically to `path`, appending a sanitized
+/// baseline diff section when `format == BenchReportFormat::Markdown` and
+/// `diff` is `Some`.
+pub fn export_bench_report_with_diff(
+    report: &LiveBenchReport,
+    diff: Option<&crate::bench_diff::BenchBaselineDiff>,
+    path: &Path,
+    format: BenchReportFormat,
+) -> Result<(), String> {
+    validate_export_target(path)?;
+    let payload = match format {
+        BenchReportFormat::Json => serde_json::to_string_pretty(report)
+            .map_err(|err| format!("failed to serialize benchmark report as JSON: {err}"))?,
+        BenchReportFormat::Markdown => {
+            let mut md = render_skydive_markdown(report);
+            if let Some(diff) = diff {
+                md.push_str(&crate::bench_diff::render_baseline_diff_markdown(diff));
+            }
+            md
+        }
+    };
+    write_atomic_export_file(path, payload.as_bytes())
 }
 
 #[cfg(test)]
