@@ -210,6 +210,7 @@ fn parse_bench_common_flags(
     let mut pass_at_1_drop_set = false;
     let mut pass_all_drop_set = false;
     let mut category_pass_at_1_drop_set = false;
+    let mut fail_on_removed_category_set = false;
     let mut p95_ratio_set = false;
     let mut vision_increase_set = false;
     let mut transport_errors_set = false;
@@ -359,6 +360,15 @@ fn parse_bench_common_flags(
                 opts.thresholds.max_category_pass_at_1_drop_pp = Some(val);
                 category_pass_at_1_drop_set = true;
             }
+            "--fail-on-removed-category" => {
+                if fail_on_removed_category_set {
+                    return Err(CliError(
+                        "duplicate --fail-on-removed-category flag".to_string(),
+                    ));
+                }
+                opts.thresholds.fail_on_removed_category = true;
+                fail_on_removed_category_set = true;
+            }
             "--max-p95-ratio" => {
                 if p95_ratio_set {
                     return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
@@ -429,6 +439,7 @@ fn parse_bench_common_flags(
     let any_threshold_set = pass_at_1_drop_set
         || pass_all_drop_set
         || category_pass_at_1_drop_set
+        || fail_on_removed_category_set
         || p95_ratio_set
         || vision_increase_set
         || transport_errors_set;

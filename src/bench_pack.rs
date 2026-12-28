@@ -446,6 +446,10 @@ pub struct BenchPackBaselineDiff {
     pub transport_errors_delta: i128,
     #[serde(default)]
     pub category_diffs: Vec<CategoryBaselineDiff>,
+    #[serde(default)]
+    pub added_categories: Vec<String>,
+    #[serde(default)]
+    pub removed_categories: Vec<String>,
     pub suite_diffs: Vec<BenchBaselineDiff>,
     pub added_suites: Vec<String>,
     pub removed_suites: Vec<String>,
@@ -815,9 +819,11 @@ pub fn compare_bench_pack_reports(
     }
     let base_cat_rows = derive_pack_category_rows(baseline);
     let curr_cat_rows = derive_pack_category_rows(current);
-    let category_diffs = compute_category_diffs(&base_cat_rows, &curr_cat_rows);
+    let (category_diffs, added_categories, removed_categories) =
+        compute_category_diffs(&base_cat_rows, &curr_cat_rows);
     evaluate_category_regressions(
         &category_diffs,
+        &removed_categories,
         thresholds,
         "pack ",
         &mut regression_reasons,
@@ -826,7 +832,10 @@ pub fn compare_bench_pack_reports(
     for sdiff in &suite_diffs {
         if sdiff.regressed {
             for reason in &sdiff.regression_reasons {
-                regression_reasons.push(format!("suite {}: {reason}", sdiff.current_suite_name));
+                regression_reasons.push(format!(
+                    "suite {}: {reason}",
+                    sanitize_markdown_cell(&sdiff.current_suite_name)
+                ));
             }
         }
     }
@@ -845,6 +854,8 @@ pub fn compare_bench_pack_reports(
         safety_blocks_delta,
         transport_errors_delta,
         category_diffs,
+        added_categories,
+        removed_categories,
         suite_diffs,
         added_suites,
         removed_suites,
@@ -884,7 +895,13 @@ pub fn render_pack_baseline_diff_markdown(diff: &BenchPackBaselineDiff) -> Strin
         diff.transport_errors_delta
     );
 
-    append_category_diffs_markdown(&mut out, diff.current_trials, &diff.category_diffs);
+    append_category_diffs_markdown(
+        &mut out,
+        diff.current_trials,
+        &diff.category_diffs,
+        &diff.added_categories,
+        &diff.removed_categories,
+    );
 
     if !diff.suite_diffs.is_empty() {
         let _ = writeln!(out, "\n### Per-Suite Deltas\n");
