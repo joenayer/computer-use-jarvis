@@ -170,7 +170,7 @@ async fn category_p95_ratio_and_vision_increase_catch_masked_regressions_and_han
     assert!(
         diff.regression_reasons
             .iter()
-            .any(|r| r.contains("category Work p95 latency ratio 2.50x")),
+            .any(|r| r.contains("category Work p95 latency ratio 2.500x")),
         "expected category Work p95 regression reason, got: {:?}",
         diff.regression_reasons
     );

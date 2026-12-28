@@ -88,7 +88,9 @@ pub struct RegressionThresholds {
     #[serde(default)]
     pub max_category_pass_all_drop_pp: Option<f64>,
     /// Optional maximum allowed ratio of current to baseline `p95` latency
-    /// for any individual category (catches masked per-category latency spikes).
+    /// for any individual category (catches masked per-category latency spikes;
+    /// requires populated baseline category latencies — a `0us -> >0us` jump
+    /// fails closed regardless of `max_ratio`).
     #[serde(default)]
     pub max_category_p95_latency_ratio: Option<f64>,
     /// Optional maximum allowed increase in `vision_tokens` for any individual
@@ -187,8 +189,12 @@ pub struct CategoryBaselineDiff {
     pub pass_all_delta_pp: f64,
     pub p50_latency_delta_us: i128,
     pub p95_latency_delta_us: i128,
+    /// Baseline category `p95` latency in microseconds (defaults to `0` when
+    /// deserializing legacy pre-Slice-24 diff JSON).
     #[serde(default)]
     pub baseline_p95_latency_us: u64,
+    /// Current category `p95` latency in microseconds (defaults to `0` when
+    /// deserializing legacy pre-Slice-24 diff JSON).
     #[serde(default)]
     pub current_p95_latency_us: u64,
     pub vision_tokens_delta: i128,
@@ -625,7 +631,7 @@ pub(crate) fn evaluate_category_regressions(
         for cdiff in category_diffs {
             if cdiff.baseline_p95_latency_us == 0 && cdiff.current_p95_latency_us > 0 {
                 reasons.push(format!(
-                    "{scope_prefix}category {} p95 latency regressed from 0us to {}us (max ratio {:.2}x)",
+                    "{scope_prefix}category {} p95 latency regressed from 0us to {}us (max ratio {:.3}x)",
                     sanitize_markdown_cell(&cdiff.category),
                     cdiff.current_p95_latency_us,
                     max_ratio
@@ -633,9 +639,9 @@ pub(crate) fn evaluate_category_regressions(
             } else if cdiff.baseline_p95_latency_us > 0 {
                 let ratio =
                     cdiff.current_p95_latency_us as f64 / cdiff.baseline_p95_latency_us as f64;
-                if ratio > max_ratio + FLOAT_EPS {
+                if ratio.is_nan() || ratio > max_ratio + FLOAT_EPS {
                     reasons.push(format!(
-                        "{scope_prefix}category {} p95 latency ratio {:.2}x ({}us vs {}us) exceeds {:.2}x",
+                        "{scope_prefix}category {} p95 latency ratio {:.3}x ({}us vs {}us) exceeds {:.3}x",
                         sanitize_markdown_cell(&cdiff.category),
                         ratio,
                         cdiff.current_p95_latency_us,
