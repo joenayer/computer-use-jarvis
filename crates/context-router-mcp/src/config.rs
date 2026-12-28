@@ -12,7 +12,8 @@ pub const DEFAULT_L3_MODEL: &str = "gpt-6.3-astra-low";
 pub struct McpEndpointConfig {
     /// Value of `JARVIS_MCP_URL` pointing to a `computer-use-mini` daemon.
     pub mcp_url: Option<String>,
-    /// Optional Bearer auth token loaded from `JARVIS_MCP_AUTH_TOKEN` (redacted in `Debug`).
+    /// Optional Bearer auth token loaded from `JARVIS_MCP_AUTH_TOKEN` (redacted in `Debug`, omitted from `Serialize`).
+    #[serde(skip_serializing)]
     pub mcp_auth_token: Option<String>,
     /// Optional `JARVIS_L2_ENDPOINT` for a fast non-reasoning RIL model.
     pub l2_endpoint: Option<String>,

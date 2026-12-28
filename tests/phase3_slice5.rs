@@ -8,7 +8,7 @@ use jarvis_context_router_mcp::mcp_client::{
 };
 use jarvis_context_router_mcp::streaming::TranscriptChunk;
 use jarvis_context_router_mcp::url_resolver::{
-    filter_and_pin_addrs, is_forbidden_ip_addr, validate_mcp_endpoint_url,
+    filter_and_pin_addrs, is_forbidden_ip_addr, resolve_and_pin_endpoint, validate_mcp_endpoint_url,
 };
 use jarvis_context_router_mcp::verifier::{FocusExpectation, UiFrameSnapshot};
 use jarvis_context_router_mcp::{McpEndpointConfig, McpToolCall};
@@ -22,7 +22,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Default)]
 struct RecordingHudSink {
@@ -84,10 +84,55 @@ fn sample_frame(seq: u64, dom_hash: &str) -> UiFrameSnapshot {
     }
 }
 
-#[test]
-fn dns_pinning_blocks_ssrf_and_rebinding_addresses() {
-    // Public HTTPS endpoint must reject any private, loopback, CGNAT, link-local, or ULA IP.
-    let endpoint = validate_mcp_endpoint_url("https://mcp.example.com/mcp")
+/// Read a complete HTTP/1.1 request (looping until `\r\n\r\n` + full `Content-Length` body)
+/// so fragmented TCP reads never flake tests.
+async fn read_full_http_request(socket: &mut TcpStream) -> Option<(String, String)> {
+    let mut raw = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    let header_end = loop {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > 65_536 {
+            return None;
+        }
+    };
+
+    let headers = String::from_utf8_lossy(&raw[..header_end]).to_string();
+    let content_length: usize = headers
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0);
+
+    let body_start = header_end + 4;
+    while raw.len() < body_start + content_length {
+        let n = socket.read(&mut chunk).await.ok()?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&chunk[..n]);
+    }
+    let body_end = (body_start + content_length).min(raw.len());
+    let body = String::from_utf8_lossy(&raw[body_start..body_end]).to_string();
+    Some((headers, body))
+}
+
+#[tokio::test]
+async fn dns_pinning_blocks_ssrf_special_ranges_and_rebinding_addresses() {
+    // Public HTTPS endpoint normalizes host to lowercase and rejects all non-global ranges.
+    let endpoint = validate_mcp_endpoint_url("https://MCP.Example.COM/mcp")
         .expect("public https endpoint should validate");
     assert_eq!(endpoint.host, "mcp.example.com");
     assert_eq!(endpoint.port, 443);
@@ -96,22 +141,31 @@ fn dns_pinning_blocks_ssrf_and_rebinding_addresses() {
     // Empty DNS result fails closed.
     assert!(filter_and_pin_addrs(&endpoint, &[]).is_err());
 
-    // Mixed public + private IP (DNS rebinding) fails closed.
     let public_ip = IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34));
-    let private_v4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5));
-    let cgnat_v4 = IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2));
-    let loopback_v4 = IpAddr::V4(Ipv4Addr::LOCALHOST);
-    let ula_v6 = IpAddr::V6(Ipv6Addr::new(0xfd12, 0x3456, 0, 0, 0, 0, 0, 1));
-    let nat64_v6 = IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x7f00, 1));
+    let forbidden_ips = [
+        IpAddr::V4(Ipv4Addr::new(10, 0, 0, 5)),   // RFC 1918
+        IpAddr::V4(Ipv4Addr::new(100, 64, 1, 2)), // CGNAT
+        IpAddr::V4(Ipv4Addr::LOCALHOST),          // Loopback
+        IpAddr::V4(Ipv4Addr::new(0, 0, 0, 1)),    // 0.0.0.0/8
+        IpAddr::V4(Ipv4Addr::new(192, 0, 0, 1)),  // IETF protocol
+        IpAddr::V4(Ipv4Addr::new(198, 18, 0, 1)), // Benchmarking
+        IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),  // TEST-NET-1
+        IpAddr::V4(Ipv4Addr::new(240, 0, 0, 1)),  // Reserved 240/4
+        IpAddr::V6(Ipv6Addr::new(0xfd12, 0x3456, 0, 0, 0, 0, 0, 1)), // ULA
+        IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 0, 0, 0, 0, 0x7f00, 1)), // NAT64 WK
+        IpAddr::V6(Ipv6Addr::new(0x0064, 0xff9b, 1, 0, 0, 0, 0, 1)), // NAT64 local
+        IpAddr::V6(Ipv6Addr::new(0x2002, 0x0a00, 0, 0, 0, 0, 0, 1)), // 6to4
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0000, 0, 0, 0, 0, 0, 1)), // Teredo
+        IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0, 0, 0, 0, 0, 1)), // Documentation
+        IpAddr::V6(Ipv6Addr::new(0xfec0, 0, 0, 0, 0, 0, 0, 1)), // Site-local
+    ];
 
-    assert!(is_forbidden_ip_addr(private_v4, false));
-    assert!(is_forbidden_ip_addr(cgnat_v4, false));
-    assert!(is_forbidden_ip_addr(loopback_v4, false));
-    assert!(is_forbidden_ip_addr(ula_v6, false));
-    assert!(is_forbidden_ip_addr(nat64_v6, false));
     assert!(!is_forbidden_ip_addr(public_ip, false));
-
-    for bad_ip in [private_v4, cgnat_v4, loopback_v4, ula_v6, nat64_v6] {
+    for bad_ip in forbidden_ips {
+        assert!(
+            is_forbidden_ip_addr(bad_ip, false),
+            "IP {bad_ip} must be forbidden"
+        );
         let mixed = [SocketAddr::new(public_ip, 0), SocketAddr::new(bad_ip, 0)];
         assert!(
             filter_and_pin_addrs(&endpoint, &mixed).is_err(),
@@ -130,17 +184,23 @@ fn dns_pinning_blocks_ssrf_and_rebinding_addresses() {
     assert!(local.is_loopback);
     assert_eq!(local.port, 8765);
     assert!(filter_and_pin_addrs(&local, &[SocketAddr::new(public_ip, 8765)]).is_err());
-    let pinned_local = filter_and_pin_addrs(&local, &[SocketAddr::new(loopback_v4, 0)])
-        .expect("loopback IP should pin");
-    assert_eq!(pinned_local, vec![SocketAddr::new(loopback_v4, 8765)]);
 
-    // Blocked loopback debug port still rejected.
+    // IPv6 loopback literal resolves & pins cleanly without DNS.
+    let pinned_v6 = resolve_and_pin_endpoint("http://[::1]:8765/mcp")
+        .await
+        .expect("IPv6 loopback literal should pin");
+    assert_eq!(
+        pinned_v6.pinned_addrs,
+        vec![SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8765)]
+    );
+
+    // Blocked loopback debug port & non-loopback http still rejected.
     assert!(validate_mcp_endpoint_url("http://127.0.0.1:9222/mcp").is_err());
     assert!(validate_mcp_endpoint_url("http://mcp.example.com/mcp").is_err());
 }
 
 #[test]
-fn config_debug_redacts_mcp_auth_token() {
+fn config_debug_and_serialize_never_leak_mcp_auth_token() {
     let cfg = McpEndpointConfig {
         mcp_url: Some("http://127.0.0.1:8765/mcp".to_string()),
         mcp_auth_token: Some("super-secret-bearer-value".to_string()),
@@ -153,6 +213,13 @@ fn config_debug_redacts_mcp_auth_token() {
         "Debug output must redact auth token: {rendered}"
     );
     assert!(rendered.contains("REDACTED"));
+
+    let json_str = serde_json::to_string(&cfg).expect("serialize config");
+    assert!(
+        !json_str.contains("super-secret-bearer-value"),
+        "Serialize output must omit auth token: {json_str}"
+    );
+    assert!(!json_str.contains("mcp_auth_token"));
 }
 
 /// Spawn a minimal local HTTP Streamable MCP server speaking JSON-RPC 2.0 over TCP
@@ -169,19 +236,14 @@ async fn spawn_mock_streamable_mcp_server(expected_auth: Option<&'static str>) -
                 break;
             };
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 16384];
-                let Ok(n) = socket.read(&mut buf).await else {
+                let Some((headers, body)) = read_full_http_request(&mut socket).await else {
                     return;
                 };
-                if n == 0 {
-                    return;
-                }
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let first_line = req.lines().next().unwrap_or("");
+                let first_line = headers.lines().next().unwrap_or("");
 
                 if let Some(token) = expected_auth {
                     let expected_hdr = format!("authorization: bearer {token}");
-                    if !req.to_ascii_lowercase().contains(&expected_hdr) {
+                    if !headers.to_ascii_lowercase().contains(&expected_hdr) {
                         let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = socket.write_all(resp.as_bytes()).await;
                         return;
@@ -195,8 +257,7 @@ async fn spawn_mock_streamable_mcp_server(expected_auth: Option<&'static str>) -
                     return;
                 }
 
-                let body = req.split("\r\n\r\n").nth(1).unwrap_or("");
-                let Ok(parsed): Result<Value, _> = serde_json::from_str(body) else {
+                let Ok(parsed): Result<Value, _> = serde_json::from_str(&body) else {
                     let resp = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = socket.write_all(resp.as_bytes()).await;
                     return;
@@ -276,17 +337,15 @@ async fn live_rmcp_streamable_client_connects_lists_and_guards_calls() {
     let addr = spawn_mock_streamable_mcp_server(Some("local-test-token")).await;
     let uri = format!("http://{addr}/mcp");
 
-    let opts = RmcpConnectOptions {
-        auth_token: Some("local-test-token".to_string()),
-        connect_timeout: Duration::from_secs(3),
-        allow_stateless: true,
+    let cfg = McpEndpointConfig {
+        mcp_url: Some(uri),
+        mcp_auth_token: Some("local-test-token".to_string()),
+        l2_endpoint: None,
+        l3_model: "gpt-6.3-astra-low".to_string(),
     };
-
-    let client = RmcpStreamableClient::connect_with_options(uri, opts)
+    let mut guarded = GuardedMcpClient::connect_from_config(&cfg)
         .await
-        .expect("live rmcp streamable client should connect to loopback mock server");
-
-    let mut guarded = GuardedMcpClient::new(client);
+        .expect("connect_from_config should connect to loopback mock server");
 
     let tools = guarded
         .list_tools()
@@ -317,6 +376,123 @@ async fn live_rmcp_streamable_client_connects_lists_and_guards_calls() {
         )
         .await;
     assert!(matches!(blocked, Err(DispatchError::Blocked(_))));
+
+    // Missing JARVIS_MCP_URL fails closed with InvalidArguments.
+    let empty_cfg = McpEndpointConfig::default();
+    assert!(matches!(
+        RmcpStreamableClient::connect_from_config(&empty_cfg).await,
+        Err(McpError::InvalidArguments(_))
+    ));
+}
+
+#[tokio::test]
+async fn live_rmcp_client_rejects_redirect_ssrf_bad_tokens_and_stalled_servers() {
+    // 1. Malformed Bearer tokens (CRLF, whitespace, "Bearer " prefix) rejected fail-closed without echoing.
+    for bad in ["tok\r\nX-Injected: 1", "Bearer secret-tok", "has space"] {
+        let err = RmcpStreamableClient::connect_with_options(
+            "http://127.0.0.1:8765/mcp",
+            RmcpConnectOptions {
+                auth_token: Some(bad.to_string()),
+                ..RmcpConnectOptions::default()
+            },
+        )
+        .await
+        .err()
+        .expect("malformed bearer token must fail");
+        assert!(matches!(err, McpError::InvalidArguments(_)));
+        assert!(!err.to_string().contains("secret-tok"));
+        assert!(!err.to_string().contains("X-Injected"));
+    }
+
+    // 2. Wrong bearer token fails handshake with 401.
+    let auth_addr = spawn_mock_streamable_mcp_server(Some("expected-secret")).await;
+    let bad_auth = RmcpStreamableClient::connect_with_options(
+        format!("http://{auth_addr}/mcp"),
+        RmcpConnectOptions {
+            auth_token: Some("wrong-secret".to_string()),
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(2),
+            allow_stateless: true,
+        },
+    )
+    .await;
+    assert!(bad_auth.is_err(), "401 Unauthorized must fail connect");
+
+    // 3. 302 redirect server must NOT be followed (second target listener gets 0 hits).
+    let target_hits = Arc::new(AtomicUsize::new(0));
+    let target_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirect target");
+    let target_addr = target_listener.local_addr().expect("target addr");
+    let hits_clone = Arc::clone(&target_hits);
+    tokio::spawn(async move {
+        if let Ok((_sock, _)) = target_listener.accept().await {
+            hits_clone.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let redir_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind redirect listener");
+    let redir_addr = redir_listener.local_addr().expect("redir local addr");
+    tokio::spawn(async move {
+        if let Ok((mut sock, _)) = redir_listener.accept().await {
+            let _ = read_full_http_request(&mut sock).await;
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{target_addr}/mcp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let redir_res = GuardedMcpClient::connect_rmcp(
+        format!("http://{redir_addr}/mcp"),
+        RmcpConnectOptions {
+            connect_timeout: Duration::from_secs(2),
+            request_timeout: Duration::from_secs(2),
+            ..RmcpConnectOptions::default()
+        },
+    )
+    .await;
+    assert!(redir_res.is_err(), "302 redirect must not be followed");
+    assert_eq!(
+        target_hits.load(Ordering::SeqCst),
+        0,
+        "redirect target listener must receive 0 hits"
+    );
+
+    // 4. Stalled slow-loris server is bounded by request_timeout instead of hanging.
+    let stall_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind stall listener");
+    let stall_addr = stall_listener.local_addr().expect("stall addr");
+    tokio::spawn(async move {
+        if let Ok((_sock, _)) = stall_listener.accept().await {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+    let stall_res = RmcpStreamableClient::connect_with_options(
+        format!("http://{stall_addr}/mcp"),
+        RmcpConnectOptions {
+            connect_timeout: Duration::from_millis(500),
+            request_timeout: Duration::from_millis(150),
+            ..RmcpConnectOptions::default()
+        },
+    )
+    .await;
+    assert!(
+        matches!(stall_res, Err(McpError::Transport(_))),
+        "stalled server must time out cleanly"
+    );
+
+    // 5. RmcpConnectOptions Debug redacts auth_token.
+    let opts = RmcpConnectOptions {
+        auth_token: Some("tok-must-not-leak".to_string()),
+        ..RmcpConnectOptions::default()
+    };
+    let dbg = format!("{opts:?}");
+    assert!(!dbg.contains("tok-must-not-leak"));
+    assert!(dbg.contains("REDACTED"));
 }
 
 #[tokio::test]
@@ -456,10 +632,14 @@ async fn orchestrator_emits_pre_dispatch_hud_dodge_state() {
 }
 
 #[tokio::test]
-async fn orchestrator_retry_inspects_refreshed_post_action_dom_for_captcha() {
+async fn orchestrator_retry_inspects_refreshed_post_action_dom_and_falls_back_on_none() {
+    // 1. Refreshed DOM injects a Turnstile CAPTCHA -> pauses BEFORE retry (1 transport call).
     let (transport, calls) = CountingTransport::new();
-    let hud_sink = RecordingHudSink::default();
-    let mut orch = JarvisOrchestrator::new(transport, hud_sink, OrchestratorConfig::default());
+    let mut orch = JarvisOrchestrator::new(
+        transport,
+        RecordingHudSink::default(),
+        OrchestratorConfig::default(),
+    );
 
     let before = sample_frame(1, "dom-clean");
     let focus = FocusExpectation {
@@ -481,8 +661,6 @@ async fn orchestrator_retry_inspects_refreshed_post_action_dom_for_captcha() {
         approval_token: None,
     };
 
-    // Post-action frame has unchanged DOM hash (so scroll retry would normally fire),
-    // but the freshly captured DOM text now contains an injected Turnstile CAPTCHA!
     let outcome = orch
         .step_turn_with_post_capture(&input, || {
             (
@@ -501,63 +679,44 @@ async fn orchestrator_retry_inspects_refreshed_post_action_dom_for_captcha() {
             )
         })
         .await;
+    assert!(matches!(outcome, OrchestratorOutcome::CaptchaPaused { .. }));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 
-    assert!(
-        matches!(outcome, OrchestratorOutcome::CaptchaPaused { .. }),
-        "expected CaptchaPaused from refreshed post-action DOM, got {outcome:?}"
+    // 2. When post_capture_fn returns `None` (no refreshed DOM), clean retry proceeds normally (2 calls).
+    let (transport2, calls2) = CountingTransport::new();
+    let mut orch2 = JarvisOrchestrator::new(
+        transport2,
+        RecordingHudSink::default(),
+        OrchestratorConfig::default(),
     );
-    assert_eq!(
-        calls.load(Ordering::SeqCst),
-        1,
-        "orchestrator must pause BEFORE retrying when refreshed DOM shows CAPTCHA"
-    );
-}
-
-#[tokio::test]
-async fn live_rmcp_client_rejects_redirect_ssrf_and_unauthorized_token() {
-    // 1. Wrong bearer token must fail handshake with error.
-    let auth_addr = spawn_mock_streamable_mcp_server(Some("expected-secret")).await;
-    let bad_auth = RmcpStreamableClient::connect_with_options(
-        format!("http://{auth_addr}/mcp"),
-        RmcpConnectOptions {
-            auth_token: Some("wrong-secret".to_string()),
-            connect_timeout: Duration::from_secs(2),
-            allow_stateless: true,
-        },
-    )
-    .await;
-    assert!(bad_auth.is_err(), "401 Unauthorized must fail connect");
-
-    // 2. 302 redirect server must be rejected (Policy::none() prevents redirect SSRF).
-    let listener = TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind redirect listener");
-    let redir_addr = listener.local_addr().expect("redir local addr");
-    tokio::spawn(async move {
-        if let Ok((mut sock, _)) = listener.accept().await {
-            let mut buf = [0u8; 4096];
-            let _ = sock.read(&mut buf).await;
-            let resp = "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9222/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-            let _ = sock.write_all(resp.as_bytes()).await;
+    let mut seq = 1u64;
+    let outcome2 = orch2
+        .step_turn_with_post_capture(&input, || {
+            seq += 1;
+            let hash = if seq == 2 {
+                "dom-clean"
+            } else {
+                "dom-scrolled"
+            };
+            (
+                UiFrameSnapshot {
+                    frame_seq: seq,
+                    active_window: "Chromium - Example".to_string(),
+                    active_tab_id: Some("tab-1".to_string()),
+                    url: Some("https://example.com/app".to_string()),
+                    dom_hash: hash.to_string(),
+                    captured_at_ms: 10_100 + seq * 10,
+                },
+                None,
+            )
+        })
+        .await;
+    assert!(matches!(
+        outcome2,
+        OrchestratorOutcome::Executed {
+            retries_used: 1,
+            ..
         }
-    });
-
-    let redir_res = GuardedMcpClient::connect_rmcp(
-        format!("http://{redir_addr}/mcp"),
-        RmcpConnectOptions {
-            connect_timeout: Duration::from_secs(2),
-            ..RmcpConnectOptions::default()
-        },
-    )
-    .await;
-    assert!(redir_res.is_err(), "302 redirect must not be followed");
-
-    // 3. RmcpConnectOptions Debug must redact auth_token.
-    let opts = RmcpConnectOptions {
-        auth_token: Some("tok-must-not-leak".to_string()),
-        ..RmcpConnectOptions::default()
-    };
-    let dbg = format!("{opts:?}");
-    assert!(!dbg.contains("tok-must-not-leak"));
-    assert!(dbg.contains("REDACTED"));
+    ));
+    assert_eq!(calls2.load(Ordering::SeqCst), 2);
 }

@@ -8,7 +8,7 @@ use crate::safety::{
     compute_action_fingerprint, compute_origin_bound_fingerprint, evaluate_tool_call,
     guard_tool_call,
 };
-use crate::url_resolver::{PinnedEndpoint, resolve_and_pin_endpoint};
+use crate::url_resolver::{PinnedEndpoint, resolve_and_pin_endpoint_with_timeout};
 use crate::verifier::{ActionVerifier, FocusExpectation, PreActionFailure, UiFrameSnapshot};
 use crate::{DeltaContext, McpToolCall};
 use rmcp::ServiceExt;
@@ -28,6 +28,9 @@ pub const DEFAULT_MAX_FRAME_AGE_MS: u64 = 1_500;
 
 /// Default connect timeout enforced on live `rmcp` Streamable HTTP connections.
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Default per-RPC request/read timeout enforced on live `rmcp` Streamable HTTP calls.
+pub const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Normalized text result returned by an MCP tool invocation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,8 +100,10 @@ pub trait McpTransport: Send + Sync {
 pub struct RmcpConnectOptions {
     /// Optional Bearer token (without the `Bearer ` prefix); redacted in `Debug`.
     pub auth_token: Option<String>,
-    /// TCP/TLS connect timeout for the DNS-pinned HTTP client.
+    /// DNS + TCP/TLS connect timeout for the DNS-pinned HTTP client.
     pub connect_timeout: Duration,
+    /// Per-RPC handshake / read / call timeout preventing stalled responses from hanging.
+    pub request_timeout: Duration,
     /// Allow stateless Streamable HTTP servers that do not require an SSE session.
     pub allow_stateless: bool,
 }
@@ -108,6 +113,7 @@ impl Default for RmcpConnectOptions {
         Self {
             auth_token: None,
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            request_timeout: DEFAULT_REQUEST_TIMEOUT,
             allow_stateless: true,
         }
     }
@@ -121,22 +127,45 @@ impl fmt::Debug for RmcpConnectOptions {
                 &self.auth_token.as_ref().map(|_| "[REDACTED]"),
             )
             .field("connect_timeout", &self.connect_timeout)
+            .field("request_timeout", &self.request_timeout)
             .field("allow_stateless", &self.allow_stateless)
             .finish()
     }
 }
 
+fn validate_bearer_token(raw: &str) -> Result<String, McpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(McpError::InvalidArguments(
+            "MCP auth token must not be empty".to_string(),
+        ));
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+        return Err(McpError::InvalidArguments(
+            "MCP auth token must omit the `Bearer ` prefix".to_string(),
+        ));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(McpError::InvalidArguments(
+            "MCP auth token contains forbidden whitespace or control characters".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Build a hardened `reqwest::Client` with DNS-pinned connect-time addresses,
-/// redirects disabled (blocking redirect SSRF), proxy bypass disabled, and an
-/// explicit connect timeout.
+/// redirects disabled (blocking redirect SSRF), proxy bypass disabled, an
+/// explicit connect timeout, and an idle read timeout.
 pub fn build_pinned_http_client(
     pinned: &PinnedEndpoint,
     connect_timeout: Duration,
+    read_timeout: Duration,
 ) -> Result<reqwest::Client, McpError> {
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
         .connect_timeout(connect_timeout)
+        .read_timeout(read_timeout)
         .resolve_to_addrs(&pinned.endpoint.host, &pinned.pinned_addrs)
         .build()
         .map_err(|e| McpError::Transport(format!("failed to build pinned HTTP client: {e}")))
@@ -146,6 +175,7 @@ pub fn build_pinned_http_client(
 /// with DNS-pinned IP validation at connect time.
 pub struct RmcpStreamableClient {
     service: RunningService<RoleClient, ()>,
+    request_timeout: Duration,
 }
 
 impl RmcpStreamableClient {
@@ -163,24 +193,32 @@ impl RmcpStreamableClient {
         options: RmcpConnectOptions,
     ) -> Result<Self, McpError> {
         let uri_str = uri.into();
-        let pinned = resolve_and_pin_endpoint(&uri_str)
+        let validated_token = match options.auth_token.as_deref() {
+            Some(raw) if !raw.trim().is_empty() => Some(validate_bearer_token(raw)?),
+            _ => None,
+        };
+
+        let pinned = resolve_and_pin_endpoint_with_timeout(&uri_str, options.connect_timeout)
             .await
-            .map_err(|e| McpError::Transport(format!("endpoint validation failed: {e}")))?;
-        let http_client = build_pinned_http_client(&pinned, options.connect_timeout)?;
+            .map_err(|e| McpError::InvalidArguments(format!("endpoint validation failed: {e}")))?;
+        let http_client =
+            build_pinned_http_client(&pinned, options.connect_timeout, options.request_timeout)?;
 
         let mut transport_cfg = StreamableHttpClientTransportConfig::with_uri(pinned.endpoint.url);
         transport_cfg.allow_stateless = options.allow_stateless;
-        if let Some(token) = options
-            .auth_token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty())
-        {
+        if let Some(token) = validated_token {
             transport_cfg = transport_cfg.auth_header(token);
         }
 
         let transport = StreamableHttpClientTransport::with_client(http_client, transport_cfg);
-        let service = ().serve(transport).await.map_err(|e| McpError::Transport(e.to_string()))?;
-        Ok(Self { service })
+        let service = tokio::time::timeout(options.request_timeout, ().serve(transport))
+            .await
+            .map_err(|_| McpError::Transport("MCP initialize handshake timed out".to_string()))?
+            .map_err(|e| McpError::Transport(e.to_string()))?;
+        Ok(Self {
+            service,
+            request_timeout: options.request_timeout,
+        })
     }
 
     /// Connect using [`McpEndpointConfig`] (`JARVIS_MCP_URL` and optional `JARVIS_MCP_AUTH_TOKEN`).
@@ -201,12 +239,11 @@ impl McpTransport for RmcpStreamableClient {
         &self,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, McpError>> + Send + '_>> {
         Box::pin(async move {
-            let tools = self
-                .service
-                .peer()
-                .list_all_tools()
-                .await
-                .map_err(|e| McpError::Transport(e.to_string()))?;
+            let tools =
+                tokio::time::timeout(self.request_timeout, self.service.peer().list_all_tools())
+                    .await
+                    .map_err(|_| McpError::Transport("MCP tools/list timed out".to_string()))?
+                    .map_err(|e| McpError::Transport(e.to_string()))?;
             Ok(tools.into_iter().map(|t| t.name.into_owned()).collect())
         })
     }
@@ -231,12 +268,11 @@ impl McpTransport for RmcpStreamableClient {
                 }
             }
 
-            let res = self
-                .service
-                .peer()
-                .call_tool(params)
-                .await
-                .map_err(|e| McpError::Transport(e.to_string()))?;
+            let res =
+                tokio::time::timeout(self.request_timeout, self.service.peer().call_tool(params))
+                    .await
+                    .map_err(|_| McpError::Transport("MCP tools/call timed out".to_string()))?
+                    .map_err(|e| McpError::Transport(e.to_string()))?;
 
             let text = res
                 .content

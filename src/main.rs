@@ -7,6 +7,19 @@ use jarvis_hud_overlay::{ConsoleHudSink, HudSink, HudState, LatencyTelemetry};
 use std::process::ExitCode;
 use std::time::Instant;
 
+fn sanitize_doctor_url(raw: &str) -> String {
+    let without_query = raw.split(['?', '#']).next().unwrap_or(raw);
+    if let Some((scheme, rest)) = without_query.split_once("://") {
+        let authority_end = rest.find('/').unwrap_or(rest.len());
+        let authority = &rest[..authority_end];
+        let path = &rest[authority_end..];
+        let safe_authority = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+        format!("{scheme}://{safe_authority}{path}")
+    } else {
+        without_query.to_string()
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
@@ -62,7 +75,11 @@ fn main() -> ExitCode {
         let models = ModelPaths::from_env(ModelProfile::MoonshineBaseEnInt8);
         println!(
             "mcp_url={}",
-            cfg.mcp_url.as_deref().unwrap_or("<unset: JARVIS_MCP_URL>")
+            cfg.mcp_url
+                .as_deref()
+                .map(sanitize_doctor_url)
+                .as_deref()
+                .unwrap_or("<unset: JARVIS_MCP_URL>")
         );
         println!(
             "mcp_auth_token={}",

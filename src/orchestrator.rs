@@ -525,6 +525,53 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             strict_confirmation,
         } = req;
 
+        // Re-check abort signal BEFORE touching HUD dodge or dispatching.
+        if self.abort_latch.signal().is_aborted() {
+            self.record_redacted_queued(&input.chunk.text);
+            let receipt = self.build_stop_receipt("aborted before dispatch");
+            self.hud_sink.render(
+                &HudState::Stopped {
+                    receipt: receipt.clone(),
+                },
+                None,
+            );
+            return OrchestratorOutcome::Aborted { receipt };
+        }
+
+        // Defense-in-depth confirmation guard: sanitize blank tokens to `None` and verify
+        // that a `RequireConfirmation` decision from `StreamingPolicy` can NEVER silently
+        // execute without a valid consumed approval token — even if a caller passes a dummy
+        // token and downstream `evaluate_tool_call` ever drifted to `Allow`.
+        let effective_token = input
+            .approval_token
+            .map(str::trim)
+            .filter(|tok| !tok.is_empty());
+        if strict_confirmation {
+            match evaluate_tool_call(tool_call, ui_ctx) {
+                SafetyVerdict::RequireConfirmation { .. } => {}
+                SafetyVerdict::Block { reason } => {
+                    self.hud_sink.render(
+                        &HudState::Blocked {
+                            reason: reason.clone(),
+                        },
+                        None,
+                    );
+                    return OrchestratorOutcome::Blocked { reason };
+                }
+                SafetyVerdict::Allow => {
+                    let reason =
+                        "confirmation required: downstream safety policy mismatch".to_string();
+                    self.hud_sink.render(
+                        &HudState::Blocked {
+                            reason: reason.clone(),
+                        },
+                        None,
+                    );
+                    return OrchestratorOutcome::Blocked { reason };
+                }
+            }
+        }
+
         // Auto-dodge the HUD pill BEFORE dispatching any click so the pill never intercepts it.
         let hud_dodge = input.target_rect.map(|rect| {
             self.hud_planner
@@ -540,43 +587,6 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                 self.hud_sink.render(&HudState::TemporarilyHidden, None);
             }
             Some(DodgeOutcome::Clear { .. }) | None => {}
-        }
-
-        // Re-check abort signal right before MCP dispatch.
-        if self.abort_latch.signal().is_aborted() {
-            self.record_redacted_queued(&input.chunk.text);
-            let receipt = self.build_stop_receipt("aborted before dispatch");
-            self.hud_sink.render(
-                &HudState::Stopped {
-                    receipt: receipt.clone(),
-                },
-                None,
-            );
-            return OrchestratorOutcome::Aborted { receipt };
-        }
-
-        // Defense-in-depth confirmation guard: sanitize blank tokens to `None` and verify
-        // that a `RequireConfirmation` decision from `StreamingPolicy` can NEVER silently
-        // execute without a non-empty approval token even if downstream classification drifted.
-        let effective_token = input
-            .approval_token
-            .map(str::trim)
-            .filter(|tok| !tok.is_empty());
-        if strict_confirmation
-            && effective_token.is_none()
-            && !matches!(
-                evaluate_tool_call(tool_call, ui_ctx),
-                SafetyVerdict::RequireConfirmation { .. }
-            )
-        {
-            let reason = "confirmation required: missing approval token".to_string();
-            self.hud_sink.render(
-                &HudState::Blocked {
-                    reason: reason.clone(),
-                },
-                None,
-            );
-            return OrchestratorOutcome::Blocked { reason };
         }
 
         let idempotent = is_idempotent_tool_call(tool_call);
@@ -644,7 +654,10 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             && retries_used < self.config.max_idempotent_retries
             && !self.abort_latch.signal().is_aborted()
         {
-            let retry_dom = latest_dom.as_deref().unwrap_or(input.raw_snapshot);
+            let retry_dom = latest_dom
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(input.raw_snapshot);
             if let Some(challenge) = self
                 .captcha
                 .inspect(latest_snapshot.url.as_deref(), retry_dom)

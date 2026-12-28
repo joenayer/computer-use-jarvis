@@ -11,6 +11,7 @@ use serde_json::json;
 use std::collections::HashMap;
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
 
 const NAV_PREFIXES: &[&str] = &["navigate to ", "browse to ", "go to ", "visit ", "open "];
 
@@ -192,12 +193,22 @@ fn is_forbidden_v4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
     if !allow_loopback && v4.is_loopback() {
         return true;
     }
+    let o = v4.octets();
+    let is_this_network = o[0] == 0;
+    let is_ietf_protocol = o[0] == 192 && o[1] == 0 && o[2] == 0;
+    let is_benchmarking = o[0] == 198 && (o[1] == 18 || o[1] == 19);
+    let is_reserved_future = o[0] >= 240;
     v4.is_unspecified()
+        || is_this_network
         || v4.is_private()
         || v4.is_link_local()
         || v4.is_broadcast()
         || v4.is_multicast()
+        || v4.is_documentation()
         || is_cgnat_v4(v4)
+        || is_ietf_protocol
+        || is_benchmarking
+        || is_reserved_future
 }
 
 fn is_forbidden_v6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
@@ -206,14 +217,24 @@ fn is_forbidden_v6(v6: Ipv6Addr, allow_loopback: bool) -> bool {
     }
     let segs = v6.segments();
     let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+    let is_site_local = (segs[0] & 0xffc0) == 0xfec0;
     let is_ula = (segs[0] & 0xfe00) == 0xfc00;
-    let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
+    let is_nat64_well_known = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
+    let is_nat64_local = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001;
+    let is_6to4 = segs[0] == 0x2002;
+    let is_teredo = segs[0] == 0x2001 && segs[1] == 0x0000;
+    let is_doc = segs[0] == 0x2001 && segs[1] == 0x0db8;
     let is_ipv4_compat = segs[..6] == [0; 6] && !v6.is_loopback();
     if v6.is_unspecified()
         || v6.is_multicast()
         || is_link_local
+        || is_site_local
         || is_ula
-        || is_nat64
+        || is_nat64_well_known
+        || is_nat64_local
+        || is_6to4
+        || is_teredo
+        || is_doc
         || is_ipv4_compat
     {
         return true;
@@ -286,7 +307,7 @@ pub fn validate_mcp_endpoint_url(url: &str) -> Result<ValidatedEndpoint, UrlReso
     let default_port = if scheme == "https" { 443 } else { 80 };
     let port = port_opt.unwrap_or(default_port);
     let is_loopback = is_exact_loopback_host(host);
-    let host = host.to_string();
+    let host = host.to_ascii_lowercase();
     Ok(ValidatedEndpoint {
         url: safe_url,
         scheme,
@@ -342,15 +363,28 @@ pub fn filter_and_pin_addrs(
     Ok(pinned)
 }
 
-/// Validate an MCP endpoint URL, resolve its host via DNS, and pin validated IPs
-/// at connect time to prevent DNS-rebinding SSRF.
+/// Validate an MCP endpoint URL, resolve its host via DNS (with a default 5s timeout),
+/// and pin validated IPs at connect time to prevent DNS-rebinding SSRF.
 pub async fn resolve_and_pin_endpoint(url: &str) -> Result<PinnedEndpoint, UrlResolveError> {
+    resolve_and_pin_endpoint_with_timeout(url, Duration::from_secs(5)).await
+}
+
+/// Validate an MCP endpoint URL, resolve its host via DNS within `dns_timeout`,
+/// and pin validated IPs at connect time to prevent DNS-rebinding SSRF.
+pub async fn resolve_and_pin_endpoint_with_timeout(
+    url: &str,
+    dns_timeout: Duration,
+) -> Result<PinnedEndpoint, UrlResolveError> {
     let endpoint = validate_mcp_endpoint_url(url)?;
     let resolved: Vec<SocketAddr> = if let Ok(ip) = endpoint.host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, endpoint.port)]
     } else {
-        tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port))
+        let lookup = tokio::net::lookup_host((endpoint.host.as_str(), endpoint.port));
+        tokio::time::timeout(dns_timeout, lookup)
             .await
+            .map_err(|_| {
+                UrlResolveError::InvalidUrl(format!("DNS lookup timed out for `{}`", endpoint.host))
+            })?
             .map_err(|e| {
                 UrlResolveError::InvalidUrl(format!(
                     "DNS lookup failed for `{}`: {e}",
