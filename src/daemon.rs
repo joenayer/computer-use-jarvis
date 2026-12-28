@@ -17,17 +17,18 @@ use jarvis_context_router_mcp::privacy::FirstFramePreview;
 use jarvis_context_router_mcp::safety::{
     ConfirmationChallenge, SafetyVerdict, TargetUiContext, evaluate_tool_call,
 };
-use jarvis_context_router_mcp::streaming::TranscriptChunk;
+use jarvis_context_router_mcp::streaming::{TranscriptChunk, contains_barge_in};
 use jarvis_context_router_mcp::verifier::{FocusExpectation, UiFrameSnapshot};
 use jarvis_hotkey_abort::AbortSignal;
 use jarvis_hotkey_abort::global_hotkey::OsHotkeyDriver;
 use jarvis_hud_overlay::StopReceipt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Default TTL (ms) for a pending voice confirmation challenge.
 pub const DEFAULT_CONFIRMATION_TTL_MS: u64 = 15_000;
@@ -41,6 +42,90 @@ pub const DEFAULT_MAX_L2_ACTIONS_PER_TURN: usize = 8;
 pub const MAX_ALLOWED_L2_ACTIONS_PER_TURN: usize = 16;
 /// Hard byte cap on a single live ARIA/text snapshot returned by MCP.
 pub const MAX_LIVE_SNAPSHOT_BYTES: usize = 256 * 1024;
+/// Maximum number of queued mid-task voice steering utterances.
+pub const MAX_STEER_QUEUE: usize = 8;
+/// Maximum UTF-8 byte length of a single mid-task voice steer utterance.
+pub const MAX_STEER_UTTERANCE_BYTES: usize = 512;
+/// Maximum consecutive mid-task voice steers permitted within a single turn.
+pub const DEFAULT_MAX_STEERS_PER_TURN: usize = 3;
+
+/// Thread-safe, bounded queue allowing live voice input to steer or barge-in
+/// on an active multi-step L2 plan between steps.
+#[derive(Debug, Clone, Default)]
+pub struct VoiceSteerQueue {
+    inner: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl VoiceSteerQueue {
+    /// Create a new empty [`VoiceSteerQueue`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Validate, sanitize, and enqueue a mid-task voice steering utterance.
+    /// Fails closed on blank input, control characters, oversized utterances,
+    /// or when the queue has reached [`MAX_STEER_QUEUE`].
+    pub fn push(&self, utterance: impl Into<String>) -> Result<(), String> {
+        let raw = utterance.into();
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("steer utterance must not be empty".to_string());
+        }
+        if trimmed.len() > MAX_STEER_UTTERANCE_BYTES {
+            return Err(format!(
+                "steer utterance ({} bytes) exceeds limit ({MAX_STEER_UTTERANCE_BYTES} bytes)",
+                trimmed.len()
+            ));
+        }
+        if trimmed.chars().any(char::is_control) {
+            return Err("steer utterance must not contain control characters".to_string());
+        }
+        let mut queue = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.len() >= MAX_STEER_QUEUE {
+            return Err(format!(
+                "voice steer queue full (max {MAX_STEER_QUEUE} pending utterances)"
+            ));
+        }
+        queue.push_back(trimmed.to_string());
+        Ok(())
+    }
+
+    /// Pop the next queued mid-task steer utterance in FIFO order.
+    #[must_use]
+    pub fn pop(&self) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+    }
+
+    /// Number of currently queued mid-task steer utterances.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+    }
+
+    /// Returns `true` when no mid-task steer utterances are queued.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Discard all queued mid-task steer utterances.
+    pub fn clear(&self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clear();
+    }
+}
 
 /// Deterministic 64-bit FNV-1a content hash for snapshot change and TOCTOU
 /// detection (distinguishes same-length DOM mutations unlike `len:N`).
@@ -108,6 +193,7 @@ pub struct DaemonMetrics {
     pub confirmations_unrelated: u64,
     pub blocked: u64,
     pub captcha_paused: u64,
+    pub mid_task_steers: u64,
 }
 
 /// Classification of a spoken response while a voice confirmation is pending.
@@ -193,10 +279,11 @@ impl PlannedL2Step {
 #[derive(Debug, Clone)]
 enum PendingActionKind {
     VoiceUtterance(String),
-    PlannedL2Call {
-        tool_call: McpToolCall,
-        ui_ctx: Option<TargetUiContext>,
-        force_confirmation: bool,
+    PlannedL2Plan {
+        steps: Vec<PlannedL2Step>,
+        ui_ctxs: Vec<Option<TargetUiContext>>,
+        confirm_step_idx: usize,
+        prompt: String,
     },
 }
 
@@ -517,6 +604,24 @@ impl<C: ContextSnapshotProvider> AsyncPostCapture for LiveContextPostCapture<'_,
     }
 }
 
+enum L2PlanOutcome {
+    Finished(DaemonTurnOutcome),
+    SteerRequested {
+        steps_completed: usize,
+        utterance: String,
+    },
+}
+
+struct L2PlanExecution<'a> {
+    plan: &'a [PlannedL2Step],
+    resolved_ui_ctxs: &'a [Option<TargetUiContext>],
+    prompt: &'a str,
+    ctx: &'a LiveContextSnapshot,
+    controls: &'a [VisibleControl],
+    focus: &'a FocusExpectation,
+    approved_step: Option<(usize, &'a str)>,
+}
+
 /// Auditable per-tick outcome emitted by [`JarvisDaemon::step_tick`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum DaemonTurnOutcome {
@@ -554,6 +659,11 @@ pub enum DaemonTurnOutcome {
     L2Executed {
         steps: usize,
         last_tool: String,
+    },
+    Steered {
+        steps_completed_before_steer: usize,
+        steer_utterance: String,
+        outcome: Box<DaemonTurnOutcome>,
     },
 }
 
@@ -619,13 +729,14 @@ pub struct JarvisDaemon<
     config: DaemonConfig,
     metrics: DaemonMetrics,
     pending_confirmation: Option<PendingConfirmation>,
+    steer_queue: VoiceSteerQueue,
 }
 
 impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P: L2RilPlanner>
     JarvisDaemon<D, M, B, T, P>
 {
     #[must_use]
-    pub const fn new(
+    pub fn new(
         pipeline: LiveVoicePipeline<D, M, B, T>,
         l2_planner: P,
         config: DaemonConfig,
@@ -634,22 +745,16 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             pipeline,
             l2_planner,
             config,
-            metrics: DaemonMetrics {
-                ticks: 0,
-                l1_executed: 0,
-                l2_executed: 0,
-                l3_escalated: 0,
-                aborts: 0,
-                confirmations_requested: 0,
-                confirmations_approved: 0,
-                confirmations_denied: 0,
-                confirmations_expired: 0,
-                confirmations_unrelated: 0,
-                blocked: 0,
-                captcha_paused: 0,
-            },
+            metrics: DaemonMetrics::default(),
             pending_confirmation: None,
+            steer_queue: VoiceSteerQueue::new(),
         }
+    }
+
+    /// Return a cloneable handle to this daemon's live mid-task voice steering queue.
+    #[must_use]
+    pub fn steer_handle(&self) -> VoiceSteerQueue {
+        self.steer_queue.clone()
     }
 
     #[must_use]
@@ -989,15 +1094,15 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         window_title: Some(window_title.to_string()),
                         tab_id: active_tab_id.map(str::to_string),
                     };
-                    let before = self.build_before_frame(
-                        window_title,
-                        raw_snapshot,
-                        url,
-                        active_tab_id,
-                        now_ms,
-                    );
-                    let outcome = match pending.kind {
+                    match pending.kind {
                         PendingActionKind::VoiceUtterance(orig_utterance) => {
+                            let before = self.build_before_frame(
+                                window_title,
+                                raw_snapshot,
+                                url,
+                                active_tab_id,
+                                now_ms,
+                            );
                             let input = TurnInput {
                                 chunk: TranscriptChunk {
                                     text: orig_utterance,
@@ -1012,199 +1117,455 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                                 now_ms,
                                 approval_token: Some(approval_token.as_str()),
                             };
-                            self.pipeline
+                            let outcome = self
+                                .pipeline
                                 .orchestrator_mut()
                                 .step_turn_async_post(&input, post_capture)
-                                .await
+                                .await;
+                            if matches!(outcome, OrchestratorOutcome::Executed { .. }) {
+                                self.metrics.confirmations_approved =
+                                    self.metrics.confirmations_approved.saturating_add(1);
+                            }
+                            return Ok(self.record_outcome_and_map(outcome, None, ctx));
                         }
-                        PendingActionKind::PlannedL2Call {
-                            tool_call,
-                            ui_ctx,
-                            force_confirmation,
+                        PendingActionKind::PlannedL2Plan {
+                            steps,
+                            ui_ctxs,
+                            confirm_step_idx,
+                            prompt,
                         } => {
-                            let fresh_ui_ctx = match resolve_l2_ui_context(&tool_call, &controls) {
-                                Ok(ctx) => ctx,
-                                Err(reason) => {
-                                    self.metrics.confirmations_expired =
-                                        self.metrics.confirmations_expired.saturating_add(1);
-                                    self.pipeline.orchestrator_mut().render_idle_hud();
-                                    return Ok(DaemonTurnOutcome::ConfirmationExpired { reason });
-                                }
-                            };
-                            if fresh_ui_ctx != ui_ctx {
+                            if steps.len() != ui_ctxs.len() || confirm_step_idx >= steps.len() {
                                 self.metrics.confirmations_expired =
                                     self.metrics.confirmations_expired.saturating_add(1);
                                 self.pipeline.orchestrator_mut().render_idle_hud();
                                 return Ok(DaemonTurnOutcome::ConfirmationExpired {
-                                    reason: "L2 target control context changed before approval"
+                                    reason: "pending L2 plan state invalid before approval"
                                         .to_string(),
                                 });
                             }
-                            let input = TurnInput {
-                                chunk: TranscriptChunk {
-                                    text: tool_call.tool.clone(),
-                                    is_final: true,
-                                    stability_ms: u32::MAX,
-                                },
-                                raw_snapshot,
-                                controls: &controls,
-                                target_rect: None,
-                                expected_focus: &focus,
-                                before_frame: &before,
-                                now_ms,
-                                approval_token: Some(approval_token.as_str()),
-                            };
-                            self.pipeline
-                                .orchestrator_mut()
-                                .dispatch_planned_l2_call_async_post(
-                                    &tool_call,
-                                    fresh_ui_ctx.as_ref(),
-                                    &input,
-                                    force_confirmation,
-                                    &[],
+                            let mut fresh_ui_ctxs = Vec::with_capacity(steps.len());
+                            for (step, expected_ctx) in steps.iter().zip(ui_ctxs.iter()) {
+                                let fresh_ctx = match resolve_l2_ui_context(&step.call, &controls) {
+                                    Ok(c) => c,
+                                    Err(reason) => {
+                                        self.metrics.confirmations_expired =
+                                            self.metrics.confirmations_expired.saturating_add(1);
+                                        self.pipeline.orchestrator_mut().render_idle_hud();
+                                        return Ok(DaemonTurnOutcome::ConfirmationExpired {
+                                            reason,
+                                        });
+                                    }
+                                };
+                                if &fresh_ctx != expected_ctx {
+                                    self.metrics.confirmations_expired =
+                                        self.metrics.confirmations_expired.saturating_add(1);
+                                    self.pipeline.orchestrator_mut().render_idle_hud();
+                                    return Ok(DaemonTurnOutcome::ConfirmationExpired {
+                                        reason: "L2 target control context changed before approval"
+                                            .to_string(),
+                                    });
+                                }
+                                fresh_ui_ctxs.push(fresh_ctx);
+                            }
+
+                            if steps.len() == 1 {
+                                let before = self.build_before_frame(
+                                    window_title,
+                                    raw_snapshot,
+                                    url,
+                                    active_tab_id,
+                                    now_ms,
+                                );
+                                let input = TurnInput {
+                                    chunk: TranscriptChunk {
+                                        text: steps[0].call.tool.clone(),
+                                        is_final: true,
+                                        stability_ms: u32::MAX,
+                                    },
+                                    raw_snapshot,
+                                    controls: &controls,
+                                    target_rect: None,
+                                    expected_focus: &focus,
+                                    before_frame: &before,
+                                    now_ms,
+                                    approval_token: Some(approval_token.as_str()),
+                                };
+                                let outcome = self
+                                    .pipeline
+                                    .orchestrator_mut()
+                                    .dispatch_planned_l2_call_async_post(
+                                        &steps[0].call,
+                                        fresh_ui_ctxs[0].as_ref(),
+                                        &input,
+                                        steps[0].force_confirmation,
+                                        &[],
+                                        post_capture,
+                                    )
+                                    .await;
+                                if matches!(outcome, OrchestratorOutcome::Executed { .. }) {
+                                    self.metrics.confirmations_approved =
+                                        self.metrics.confirmations_approved.saturating_add(1);
+                                }
+                                return Ok(self.record_outcome_and_map(outcome, None, ctx));
+                            }
+
+                            let approved_exec = self
+                                .execute_l2_plan(
+                                    L2PlanExecution {
+                                        plan: &steps,
+                                        resolved_ui_ctxs: &fresh_ui_ctxs,
+                                        prompt: &prompt,
+                                        ctx,
+                                        controls: &controls,
+                                        focus: &focus,
+                                        approved_step: Some((
+                                            confirm_step_idx,
+                                            approval_token.as_str(),
+                                        )),
+                                    },
                                     post_capture,
                                 )
-                                .await
+                                .await;
+                            match approved_exec {
+                                L2PlanOutcome::Finished(outcome) => return Ok(outcome),
+                                L2PlanOutcome::SteerRequested {
+                                    steps_completed,
+                                    utterance,
+                                } => {
+                                    self.metrics.mid_task_steers =
+                                        self.metrics.mid_task_steers.saturating_add(1);
+                                    let steer_chunk = TranscriptChunk {
+                                        text: utterance.clone(),
+                                        is_final: true,
+                                        stability_ms: u32::MAX,
+                                    };
+                                    let inner = self
+                                        .route_with_steering(
+                                            steer_chunk,
+                                            ctx,
+                                            post_capture,
+                                            1,
+                                            vec![(steps_completed, utterance)],
+                                        )
+                                        .await?;
+                                    return Ok(inner);
+                                }
+                            }
                         }
-                    };
-                    if matches!(outcome, OrchestratorOutcome::Executed { .. }) {
-                        self.metrics.confirmations_approved =
-                            self.metrics.confirmations_approved.saturating_add(1);
                     }
-                    return Ok(self.record_outcome_and_map(outcome, None, ctx));
                 }
             }
         }
 
-        // Standard L1 turn evaluation.
-        let utterance_text = chunk.text.clone();
+        self.route_with_steering(chunk, ctx, post_capture, 0, Vec::new())
+            .await
+    }
+
+    async fn route_with_steering<PC>(
+        &mut self,
+        initial_chunk: TranscriptChunk,
+        ctx: &LiveContextSnapshot,
+        post_capture: &mut PC,
+        mut steer_depth: usize,
+        mut steer_trail: Vec<(usize, String)>,
+    ) -> Result<DaemonTurnOutcome, String>
+    where
+        PC: AsyncPostCapture + ?Sized,
+    {
+        let window_title = ctx.window_title.as_str();
+        let raw_snapshot = ctx.raw_snapshot.as_str();
+        let url = ctx.url.as_deref();
+        let active_tab_id = ctx.active_tab_id.as_deref();
+        let now_ms = ctx.captured_at_ms;
         let controls = parse_snapshot_controls(raw_snapshot);
         let focus = FocusExpectation {
             window_title: Some(window_title.to_string()),
             tab_id: active_tab_id.map(str::to_string),
         };
-        let before =
-            self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
-        let input = TurnInput {
-            chunk,
-            raw_snapshot,
-            controls: &controls,
-            target_rect: None,
-            expected_focus: &focus,
-            before_frame: &before,
-            now_ms,
-            approval_token: None,
-        };
-        let outcome = self
-            .pipeline
-            .orchestrator_mut()
-            .step_turn_async_post(&input, post_capture)
-            .await;
 
-        let OrchestratorOutcome::EscalatedL3 {
-            prompt,
-            redacted_snapshot,
-        } = outcome
-        else {
-            return Ok(self.record_outcome_and_map(
-                outcome,
-                Some(PendingActionKind::VoiceUtterance(utterance_text)),
-                ctx,
-            ));
-        };
+        let mut current_chunk = initial_chunk;
 
-        // L2 streaming RIL fallback using ONLY the already-redacted snapshot.
-        let abort_signal = self.pipeline.abort_signal();
-        if abort_signal.is_aborted() {
-            let aborted = self
+        let final_outcome = loop {
+            let utterance_text = current_chunk.text.clone();
+            let before =
+                self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
+            let input = TurnInput {
+                chunk: current_chunk,
+                raw_snapshot,
+                controls: &controls,
+                target_rect: None,
+                expected_focus: &focus,
+                before_frame: &before,
+                now_ms,
+                approval_token: None,
+            };
+            let outcome = self
                 .pipeline
-                .emit_aborted(window_title, raw_snapshot, now_ms)
+                .orchestrator_mut()
+                .step_turn_async_post(&input, post_capture)
                 .await;
-            return Ok(self.record_outcome_and_map(aborted, None, ctx));
-        }
 
-        let plan = match self
-            .l2_planner
-            .plan_ril(&prompt, &redacted_snapshot, &abort_signal)
-            .await
-        {
-            Ok(plan) => plan,
-            Err(err) => {
-                if abort_signal.is_aborted() {
-                    let aborted = self
-                        .pipeline
-                        .emit_aborted(window_title, raw_snapshot, now_ms)
-                        .await;
-                    return Ok(self.record_outcome_and_map(aborted, None, ctx));
-                }
-                self.metrics.blocked = self.metrics.blocked.saturating_add(1);
-                return Ok(DaemonTurnOutcome::Blocked {
-                    reason: format!("L2 planner error: {err}"),
-                });
-            }
-        };
-
-        if plan.is_empty() {
-            self.metrics.l3_escalated = self.metrics.l3_escalated.saturating_add(1);
-            return Ok(DaemonTurnOutcome::EscalatedL3 {
+            let OrchestratorOutcome::EscalatedL3 {
                 prompt,
                 redacted_snapshot,
-            });
-        }
+            } = outcome
+            else {
+                break self.record_outcome_and_map(
+                    outcome,
+                    Some(PendingActionKind::VoiceUtterance(utterance_text)),
+                    ctx,
+                );
+            };
 
-        if plan.len() > self.config.max_l2_actions_per_turn {
-            self.metrics.blocked = self.metrics.blocked.saturating_add(1);
-            return Ok(DaemonTurnOutcome::Blocked {
-                reason: format!(
-                    "L2 plan has {} actions, exceeding cap {}",
-                    plan.len(),
-                    self.config.max_l2_actions_per_turn
-                ),
-            });
-        }
+            // L2 streaming RIL fallback using ONLY the already-redacted snapshot.
+            let abort_signal = self.pipeline.abort_signal();
+            if abort_signal.is_aborted() {
+                let aborted = self
+                    .pipeline
+                    .emit_aborted(window_title, raw_snapshot, now_ms)
+                    .await;
+                break self.record_outcome_and_map(aborted, None, ctx);
+            }
 
-        // Pre-dispatch safety & grounding scan across the entire L2 plan so a
-        // blocked or ungrounded later step never leaves partial side effects
-        // from earlier steps.
-        let mut resolved_ui_ctxs: Vec<Option<TargetUiContext>> = Vec::with_capacity(plan.len());
-        for step in &plan {
-            let ui_ctx = match resolve_l2_ui_context(&step.call, &controls) {
-                Ok(ctx) => ctx,
-                Err(reason) => {
+            let plan = match self
+                .l2_planner
+                .plan_ril(&prompt, &redacted_snapshot, &abort_signal)
+                .await
+            {
+                Ok(plan) => plan,
+                Err(err) => {
+                    if abort_signal.is_aborted() {
+                        let aborted = self
+                            .pipeline
+                            .emit_aborted(window_title, raw_snapshot, now_ms)
+                            .await;
+                        break self.record_outcome_and_map(aborted, None, ctx);
+                    }
                     self.metrics.blocked = self.metrics.blocked.saturating_add(1);
-                    return Ok(DaemonTurnOutcome::Blocked { reason });
+                    break DaemonTurnOutcome::Blocked {
+                        reason: format!("L2 planner error: {err}"),
+                    };
                 }
             };
-            if let SafetyVerdict::Block { reason } = evaluate_tool_call(&step.call, ui_ctx.as_ref())
-            {
-                self.metrics.blocked = self.metrics.blocked.saturating_add(1);
-                return Ok(DaemonTurnOutcome::Blocked { reason });
+
+            if plan.is_empty() {
+                self.metrics.l3_escalated = self.metrics.l3_escalated.saturating_add(1);
+                break DaemonTurnOutcome::EscalatedL3 {
+                    prompt,
+                    redacted_snapshot,
+                };
             }
-            resolved_ui_ctxs.push(ui_ctx);
+
+            if plan.len() > self.config.max_l2_actions_per_turn {
+                self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                break DaemonTurnOutcome::Blocked {
+                    reason: format!(
+                        "L2 plan has {} actions, exceeding cap {}",
+                        plan.len(),
+                        self.config.max_l2_actions_per_turn
+                    ),
+                };
+            }
+
+            // Atomic pre-dispatch scan across the entire L2 plan: reject any
+            // ungrounded/blocked step AND detect any confirmation-requiring step
+            // BEFORE executing step 0 so zero partial side effects occur.
+            let mut resolved_ui_ctxs: Vec<Option<TargetUiContext>> = Vec::with_capacity(plan.len());
+            let mut first_confirm_idx: Option<usize> = None;
+            let mut pre_block_reason: Option<String> = None;
+            for (idx, step) in plan.iter().enumerate() {
+                let ui_ctx = match resolve_l2_ui_context(&step.call, &controls) {
+                    Ok(c) => c,
+                    Err(reason) => {
+                        pre_block_reason = Some(reason);
+                        break;
+                    }
+                };
+                match evaluate_tool_call(&step.call, ui_ctx.as_ref()) {
+                    SafetyVerdict::Block { reason } => {
+                        pre_block_reason = Some(reason);
+                        break;
+                    }
+                    SafetyVerdict::RequireConfirmation { .. } => {
+                        if first_confirm_idx.is_none() {
+                            first_confirm_idx = Some(idx);
+                        }
+                    }
+                    SafetyVerdict::Allow => {
+                        if step.force_confirmation && first_confirm_idx.is_none() {
+                            first_confirm_idx = Some(idx);
+                        }
+                    }
+                }
+                resolved_ui_ctxs.push(ui_ctx);
+            }
+
+            if let Some(reason) = pre_block_reason {
+                self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                break DaemonTurnOutcome::Blocked { reason };
+            }
+
+            if let Some(confirm_idx) = first_confirm_idx {
+                let step = &plan[confirm_idx];
+                let step_before =
+                    self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
+                let step_input = TurnInput {
+                    chunk: TranscriptChunk {
+                        text: prompt.clone(),
+                        is_final: true,
+                        stability_ms: u32::MAX,
+                    },
+                    raw_snapshot,
+                    controls: &controls,
+                    target_rect: None,
+                    expected_focus: &focus,
+                    before_frame: &step_before,
+                    now_ms,
+                    approval_token: None,
+                };
+                let confirm_out = self
+                    .pipeline
+                    .orchestrator_mut()
+                    .dispatch_planned_l2_call_async_post(
+                        &step.call,
+                        resolved_ui_ctxs[confirm_idx].as_ref(),
+                        &step_input,
+                        step.force_confirmation,
+                        &[],
+                        post_capture,
+                    )
+                    .await;
+                let pending_kind = Some(PendingActionKind::PlannedL2Plan {
+                    steps: plan,
+                    ui_ctxs: resolved_ui_ctxs,
+                    confirm_step_idx: confirm_idx,
+                    prompt,
+                });
+                break self.record_outcome_and_map(confirm_out, pending_kind, ctx);
+            }
+
+            match self
+                .execute_l2_plan(
+                    L2PlanExecution {
+                        plan: &plan,
+                        resolved_ui_ctxs: &resolved_ui_ctxs,
+                        prompt: &prompt,
+                        ctx,
+                        controls: &controls,
+                        focus: &focus,
+                        approved_step: None,
+                    },
+                    post_capture,
+                )
+                .await
+            {
+                L2PlanOutcome::Finished(outcome) => break outcome,
+                L2PlanOutcome::SteerRequested {
+                    steps_completed,
+                    utterance,
+                } => {
+                    if steer_depth >= DEFAULT_MAX_STEERS_PER_TURN {
+                        self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                        break DaemonTurnOutcome::Blocked {
+                            reason: format!(
+                                "mid-task voice steer limit ({DEFAULT_MAX_STEERS_PER_TURN}) exceeded"
+                            ),
+                        };
+                    }
+                    steer_depth = steer_depth.saturating_add(1);
+                    self.metrics.mid_task_steers = self.metrics.mid_task_steers.saturating_add(1);
+                    steer_trail.push((steps_completed, utterance.clone()));
+                    current_chunk = TranscriptChunk {
+                        text: utterance,
+                        is_final: true,
+                        stability_ms: u32::MAX,
+                    };
+                }
+            }
+        };
+
+        if matches!(final_outcome, DaemonTurnOutcome::Aborted { .. }) {
+            return Ok(final_outcome);
         }
+
+        let wrapped = steer_trail.into_iter().rev().fold(
+            final_outcome,
+            |acc, (steps_completed_before_steer, steer_utterance)| DaemonTurnOutcome::Steered {
+                steps_completed_before_steer,
+                steer_utterance,
+                outcome: Box::new(acc),
+            },
+        );
+        Ok(wrapped)
+    }
+
+    async fn execute_l2_plan<PC>(
+        &mut self,
+        exec: L2PlanExecution<'_>,
+        post_capture: &mut PC,
+    ) -> L2PlanOutcome
+    where
+        PC: AsyncPostCapture + ?Sized,
+    {
+        let L2PlanExecution {
+            plan,
+            resolved_ui_ctxs,
+            prompt,
+            ctx,
+            controls,
+            focus,
+            approved_step,
+        } = exec;
+        let window_title = ctx.window_title.as_str();
+        let raw_snapshot = ctx.raw_snapshot.as_str();
+        let url = ctx.url.as_deref();
+        let active_tab_id = ctx.active_tab_id.as_deref();
+        let now_ms = ctx.captured_at_ms;
 
         let mut executed_steps = 0usize;
         let mut last_tool = String::new();
-        for (idx, (step, ui_ctx)) in plan.iter().zip(resolved_ui_ctxs).enumerate() {
+
+        for (idx, (step, ui_ctx)) in plan.iter().zip(resolved_ui_ctxs.iter()).enumerate() {
+            if let Some(steer_text) = self.steer_queue.pop() {
+                if let Some(kw) = contains_barge_in(&steer_text) {
+                    let remaining_tools: Vec<&str> =
+                        plan[idx..].iter().map(|s| s.call.tool.as_str()).collect();
+                    let aborted = self.pipeline.orchestrator_mut().abort_with_queued(
+                        &format!("mid-task voice barge-in (`{kw}`)"),
+                        &remaining_tools,
+                    );
+                    return L2PlanOutcome::Finished(
+                        self.record_outcome_and_map(aborted, None, ctx),
+                    );
+                }
+                return L2PlanOutcome::SteerRequested {
+                    steps_completed: executed_steps,
+                    utterance: steer_text,
+                };
+            }
+
             let remaining_tools: Vec<&str> = plan[idx.saturating_add(1)..]
                 .iter()
                 .map(|s| s.call.tool.as_str())
                 .collect();
             let step_before =
                 self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
+            let step_token = approved_step
+                .filter(|(approved_idx, _)| *approved_idx == idx)
+                .map(|(_, tok)| tok);
             let step_input = TurnInput {
                 chunk: TranscriptChunk {
-                    text: prompt.clone(),
+                    text: prompt.to_string(),
                     is_final: true,
                     stability_ms: u32::MAX,
                 },
                 raw_snapshot,
-                controls: &controls,
+                controls,
                 target_rect: None,
-                expected_focus: &focus,
+                expected_focus: focus,
                 before_frame: &step_before,
                 now_ms,
-                approval_token: None,
+                approval_token: step_token,
             };
             let step_out = self
                 .pipeline
@@ -1222,24 +1583,34 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 OrchestratorOutcome::Executed { tool, .. } => {
                     executed_steps = executed_steps.saturating_add(1);
                     self.metrics.l2_executed = self.metrics.l2_executed.saturating_add(1);
+                    if step_token.is_some() {
+                        self.metrics.confirmations_approved =
+                            self.metrics.confirmations_approved.saturating_add(1);
+                    }
                     last_tool = tool;
                 }
                 OrchestratorOutcome::Aborted { receipt } => {
+                    self.pending_confirmation = None;
                     self.metrics.aborts = self.metrics.aborts.saturating_add(1);
-                    return Ok(DaemonTurnOutcome::Aborted { receipt });
+                    return L2PlanOutcome::Finished(DaemonTurnOutcome::Aborted { receipt });
                 }
                 other => {
-                    let pending_kind = Some(PendingActionKind::PlannedL2Call {
-                        tool_call: step.call.clone(),
-                        ui_ctx,
-                        force_confirmation: step.force_confirmation,
+                    let pending_kind = Some(PendingActionKind::PlannedL2Plan {
+                        steps: plan[idx..].to_vec(),
+                        ui_ctxs: resolved_ui_ctxs[idx..].to_vec(),
+                        confirm_step_idx: 0,
+                        prompt: prompt.to_string(),
                     });
-                    return Ok(self.record_outcome_and_map(other, pending_kind, ctx));
+                    return L2PlanOutcome::Finished(self.record_outcome_and_map(
+                        other,
+                        pending_kind,
+                        ctx,
+                    ));
                 }
             }
         }
 
-        Ok(DaemonTurnOutcome::L2Executed {
+        L2PlanOutcome::Finished(DaemonTurnOutcome::L2Executed {
             steps: executed_steps,
             last_tool,
         })

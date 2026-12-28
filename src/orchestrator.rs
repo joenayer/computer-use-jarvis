@@ -822,6 +822,29 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
         self.record_redacted_queued(summary);
     }
 
+    /// Trigger an immediate abort, record all remaining unexecuted queued
+    /// actions (redacted) into the stop-receipt log, render `HudState::Stopped`,
+    /// and return `OrchestratorOutcome::Aborted`.
+    pub fn abort_with_queued(
+        &mut self,
+        reason: &str,
+        remaining_queued: &[&str],
+    ) -> OrchestratorOutcome {
+        self.abort_latch
+            .handle_event(HotkeyEvent::AbortTriggered, Instant::now());
+        for queued in remaining_queued {
+            self.record_redacted_queued(queued);
+        }
+        let receipt = self.build_stop_receipt(reason);
+        self.hud_sink.render(
+            &HudState::Stopped {
+                receipt: receipt.clone(),
+            },
+            None,
+        );
+        OrchestratorOutcome::Aborted { receipt }
+    }
+
     /// Reset the HUD sink to `HudState::Idle` (e.g., after a pending voice
     /// confirmation is denied, expired, or cleared).
     pub fn render_idle_hud(&mut self) {
