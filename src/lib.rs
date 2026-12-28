@@ -5,6 +5,7 @@ pub mod bench;
 pub mod bench_diff;
 pub mod bench_live;
 pub mod bench_pack;
+pub mod bench_trend;
 pub mod daemon;
 pub mod live_session;
 pub mod orchestrator;
