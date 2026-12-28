@@ -13,6 +13,8 @@ use jarvis_audio_stt::capture::{AudioCaptureConfig, detect_default_input_backend
 use jarvis_audio_stt::native_mic::{NativeMicProcess, probe_native_mic_binary};
 use jarvis_audio_stt::streaming_stt::SherpaCliSttBackend;
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
+use jarvis_context_router_mcp::l2_live::L2ClientConfig;
+use jarvis_context_router_mcp::l3_live::L3ClientConfig;
 use jarvis_context_router_mcp::mcp_client::DEFAULT_CONNECT_TIMEOUT;
 use jarvis_context_router_mcp::url_resolver::resolve_and_pin_endpoint_with_timeout;
 use jarvis_context_router_mcp::{McpEndpointConfig, RouteDecision, route_input};
@@ -333,6 +335,11 @@ fn main() -> ExitCode {
                 pinned_mcp.pinned_addrs.len()
             );
             if let Some(l2_url) = cfg.l2_endpoint.as_deref() {
+                if let Some(l2_key) = cfg.l2_api_key.as_deref() {
+                    L2ClientConfig::new(l2_url, &cfg.l2_model)
+                        .and_then(|c| c.with_api_key(l2_key))
+                        .map_err(|e| format!("JARVIS_L2_API_KEY validation failed: {e}"))?;
+                }
                 let pinned_l2 =
                     resolve_and_pin_endpoint_with_timeout(l2_url, DEFAULT_CONNECT_TIMEOUT)
                         .await
@@ -347,6 +354,11 @@ fn main() -> ExitCode {
                 println!("l2_endpoint=optional-unset");
             }
             if let Some(l3_url) = cfg.l3_endpoint.as_deref() {
+                if let Some(l3_key) = cfg.l3_api_key.as_deref() {
+                    L3ClientConfig::new(l3_url, &cfg.l3_model)
+                        .and_then(|c| c.with_api_key(l3_key))
+                        .map_err(|e| format!("JARVIS_L3_API_KEY validation failed: {e}"))?;
+                }
                 let pinned_l3 =
                     resolve_and_pin_endpoint_with_timeout(l3_url, DEFAULT_CONNECT_TIMEOUT)
                         .await

@@ -13,6 +13,7 @@
 
 use crate::grounding::VisibleControl;
 use crate::l2_stream::{L2StreamEvent, SseRilAccumulator, build_ril_chat_request};
+use crate::live_common::{sanitize_error_snippet, validate_bearer_api_key, wait_for_abort};
 use crate::mcp_client::build_pinned_http_client;
 use crate::url_resolver::resolve_and_pin_endpoint_with_timeout;
 use jarvis_hotkey_abort::AbortSignal;
@@ -92,23 +93,7 @@ impl fmt::Display for L2LiveError {
 impl std::error::Error for L2LiveError {}
 
 fn validate_api_key(raw: &str) -> Result<String, L2LiveError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(L2LiveError::InvalidConfig(
-            "L2 API key must not be empty".to_string(),
-        ));
-    }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
-        return Err(L2LiveError::InvalidConfig(
-            "L2 API key must omit the `Bearer ` prefix".to_string(),
-        ));
-    }
-    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(L2LiveError::InvalidConfig(
-            "L2 API key contains forbidden whitespace or control characters".to_string(),
-        ));
-    }
-    Ok(trimmed.to_string())
+    validate_bearer_api_key("L2", raw).map_err(L2LiveError::InvalidConfig)
 }
 
 impl L2ClientConfig {
@@ -267,7 +252,7 @@ impl L2LiveClient {
             () = wait_for_abort(abort_signal) => return Err(L2LiveError::Aborted),
             res = tokio::time::timeout(send_budget, req.send()) => {
                 res.map_err(|_| L2LiveError::Transport("L2 request timed out".to_string()))?
-                    .map_err(|e| L2LiveError::Transport(format!("L2 request failed: {e}")))?
+                    .map_err(|e| L2LiveError::Transport(format!("L2 request failed: {}", e.without_url())))?
             }
         };
 
@@ -278,11 +263,15 @@ impl L2LiveClient {
         let status = response.status();
         if !status.is_success() {
             let mut err_snippet = String::new();
-            if let Ok(Ok(Some(chunk))) =
-                tokio::time::timeout(Duration::from_secs(2), response.chunk()).await
+            if let Some(err_budget) = step_budget(Duration::from_secs(2))
+                && let Ok(Ok(Some(chunk))) =
+                    tokio::time::timeout(err_budget, response.chunk()).await
             {
-                let capped = &chunk[..chunk.len().min(256)];
-                err_snippet = sanitize_error_snippet(capped);
+                err_snippet = sanitize_error_snippet(
+                    &chunk,
+                    custom_mask_patterns,
+                    self.config.api_key.as_deref(),
+                );
             }
             return Err(L2LiveError::HttpStatus(status.as_u16(), err_snippet));
         }
@@ -304,7 +293,7 @@ impl L2LiveClient {
                 () = wait_for_abort(abort_signal) => return Err(L2LiveError::Aborted),
                 res = tokio::time::timeout(chunk_budget, response.chunk()) => {
                     res.map_err(|_| L2LiveError::Transport("L2 SSE stream read timed out".to_string()))?
-                        .map_err(|e| L2LiveError::Transport(format!("L2 SSE read error: {e}")))?
+                        .map_err(|e| L2LiveError::Transport(format!("L2 SSE read error: {}", e.without_url())))?
                 }
             };
             let Some(chunk) = next_chunk else {
@@ -368,19 +357,4 @@ impl L2LiveClient {
 
         Ok(collected)
     }
-}
-
-async fn wait_for_abort(abort_signal: &AbortSignal) {
-    while !abort_signal.is_aborted() {
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-}
-
-fn sanitize_error_snippet(raw: &[u8]) -> String {
-    String::from_utf8_lossy(raw)
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .trim()
-        .to_string()
 }
