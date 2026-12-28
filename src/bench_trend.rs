@@ -210,7 +210,8 @@ pub fn discover_trend_report_files(
         }
         if !entry_meta.is_file() {
             return Err(BenchDiffError::InvalidPath(format!(
-                "trend report entry '{file_name}' is not a regular file"
+                "trend report entry '{}' is not a regular file",
+                sanitize_hud_text(&file_name)
             )));
         }
         json_files.push((file_name, path));
@@ -298,14 +299,19 @@ pub fn evaluate_bench_trend_gates(
             }
         }
     }
-    if let Some(limit) = gates.max_vision_tokens_increase
-        && report.vision_tokens_delta > 0
-        && (report.vision_tokens_delta as u64) > limit
-    {
-        violations.push(format!(
-            "vision tokens increased by {:+} across {} runs (max allowed +{limit})",
-            report.vision_tokens_delta, report.run_count
-        ));
+    if let Some(limit) = gates.max_vision_tokens_increase {
+        let vision_increase = match (report.points.first(), report.points.last()) {
+            (Some(first), Some(last)) => last
+                .total_vision_tokens
+                .saturating_sub(first.total_vision_tokens),
+            _ => report.vision_tokens_delta.max(0) as u64,
+        };
+        if vision_increase > limit {
+            violations.push(format!(
+                "vision tokens increased by +{vision_increase} across {} runs (max allowed +{limit})",
+                report.run_count
+            ));
+        }
     }
     if let Some(limit) = gates.max_category_pass_at_1_drop_pp {
         for ct in &report.category_trends {
@@ -362,14 +368,13 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(limit) = gates.max_category_vision_tokens_increase {
         for ct in &report.category_trends {
-            if ct.runs_observed >= 2
-                && ct.vision_tokens_delta > 0
-                && (ct.vision_tokens_delta as u64) > limit
-            {
+            let cat_increase = ct
+                .latest_vision_tokens
+                .saturating_sub(ct.first_vision_tokens);
+            if ct.runs_observed >= 2 && cat_increase > limit {
                 violations.push(format!(
-                    "category '{}' vision tokens increased by {:+} across {} runs (max allowed +{limit})",
+                    "category '{}' vision tokens increased by +{cat_increase} across {} runs (max allowed +{limit})",
                     sanitize_hud_text(&ct.category),
-                    ct.vision_tokens_delta,
                     ct.runs_observed
                 ));
             }

@@ -1092,6 +1092,11 @@ fn try_parse_trend_common_flag(
                     sanitize_hud_text(raw)
                 ))
             })?;
+            if !val.is_finite() || val < 1.0 {
+                return Err(CliError(
+                    "--max-category-p95-ratio must be finite and >= 1.0".to_string(),
+                ));
+            }
             common.gates.max_category_p95_ratio = Some(val);
             Ok(true)
         }

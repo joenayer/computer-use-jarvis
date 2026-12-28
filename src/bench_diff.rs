@@ -673,42 +673,58 @@ pub(crate) fn validate_category_breakdown_rows(
     Ok(())
 }
 
+#[derive(Default)]
+struct DerivedCatAcc {
+    total: usize,
+    pass_at_1: usize,
+    pass_all: usize,
+    vision: u64,
+    p50s: Vec<u64>,
+    p95s: Vec<u64>,
+}
+
 pub(crate) fn derive_category_rows_from_results(
     results: &[LiveBenchTaskResult],
 ) -> Vec<BenchBreakdownRow> {
-    let mut grouped: BTreeMap<String, (usize, usize, usize, u64)> = BTreeMap::new();
+    let mut grouped: BTreeMap<String, DerivedCatAcc> = BTreeMap::new();
     for res in results {
         let entry = grouped.entry(format!("{:?}", res.category)).or_default();
-        entry.0 = entry.0.saturating_add(1);
+        entry.total = entry.total.saturating_add(1);
         if res.pass_at_1 {
-            entry.1 = entry.1.saturating_add(1);
+            entry.pass_at_1 = entry.pass_at_1.saturating_add(1);
         }
         if res.pass_all {
-            entry.2 = entry.2.saturating_add(1);
+            entry.pass_all = entry.pass_all.saturating_add(1);
         }
         let task_vision = u64::from(res.vision_tokens).saturating_mul(u64::from(res.total_trials));
-        entry.3 = entry.3.saturating_add(task_vision);
+        entry.vision = entry.vision.saturating_add(task_vision);
+        entry.p50s.push(res.p50_latency_us);
+        entry.p95s.push(res.p95_latency_us);
     }
     grouped
         .into_iter()
-        .map(|(label, (total, p1, pall, vision))| BenchBreakdownRow {
-            label,
-            total_tasks: total,
-            pass_at_1_count: p1,
-            pass_at_1_pct: if total == 0 {
-                0.0
-            } else {
-                (p1 as f64 / total as f64) * 100.0
-            },
-            pass_all_count: pall,
-            pass_all_pct: if total == 0 {
-                0.0
-            } else {
-                (pall as f64 / total as f64) * 100.0
-            },
-            p50_latency_us: 0,
-            p95_latency_us: 0,
-            vision_tokens: vision,
+        .map(|(label, mut acc)| {
+            acc.p50s.sort_unstable();
+            acc.p95s.sort_unstable();
+            BenchBreakdownRow {
+                label,
+                total_tasks: acc.total,
+                pass_at_1_count: acc.pass_at_1,
+                pass_at_1_pct: if acc.total == 0 {
+                    0.0
+                } else {
+                    (acc.pass_at_1 as f64 / acc.total as f64) * 100.0
+                },
+                pass_all_count: acc.pass_all,
+                pass_all_pct: if acc.total == 0 {
+                    0.0
+                } else {
+                    (acc.pass_all as f64 / acc.total as f64) * 100.0
+                },
+                p50_latency_us: crate::bench_live::percentile_us(&acc.p50s, 50),
+                p95_latency_us: crate::bench_live::percentile_us(&acc.p95s, 95),
+                vision_tokens: acc.vision,
+            }
         })
         .collect()
 }
