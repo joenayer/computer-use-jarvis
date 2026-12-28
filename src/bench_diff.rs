@@ -87,6 +87,14 @@ pub struct RegressionThresholds {
     /// stays flat while multi-trial reliability degrades).
     #[serde(default)]
     pub max_category_pass_all_drop_pp: Option<f64>,
+    /// Optional maximum allowed ratio of current to baseline `p95` latency
+    /// for any individual category (catches masked per-category latency spikes).
+    #[serde(default)]
+    pub max_category_p95_latency_ratio: Option<f64>,
+    /// Optional maximum allowed increase in `vision_tokens` for any individual
+    /// category (catches masked per-category vision token regressions).
+    #[serde(default)]
+    pub max_category_vision_token_increase: Option<u64>,
     /// When `true`, treat any category present in the baseline but absent from
     /// the current run as a regression (prevents silent coverage drops).
     #[serde(default)]
@@ -111,6 +119,8 @@ impl Default for RegressionThresholds {
             max_p95_latency_ratio: None,
             max_category_pass_at_1_drop_pp: None,
             max_category_pass_all_drop_pp: None,
+            max_category_p95_latency_ratio: None,
+            max_category_vision_token_increase: None,
             fail_on_removed_category: false,
             fail_on_removed_suite: false,
             fail_on_removed_task: false,
@@ -156,6 +166,13 @@ impl RegressionThresholds {
                 "max_category_pass_all_drop_pp must be finite in 0.0..=100.0".to_string(),
             ));
         }
+        if let Some(cat_ratio) = self.max_category_p95_latency_ratio
+            && (!cat_ratio.is_finite() || cat_ratio < 1.0)
+        {
+            return Err(BenchDiffError::InvalidThreshold(
+                "max_category_p95_latency_ratio must be finite and >= 1.0".to_string(),
+            ));
+        }
         Ok(())
     }
 }
@@ -170,6 +187,10 @@ pub struct CategoryBaselineDiff {
     pub pass_all_delta_pp: f64,
     pub p50_latency_delta_us: i128,
     pub p95_latency_delta_us: i128,
+    #[serde(default)]
+    pub baseline_p95_latency_us: u64,
+    #[serde(default)]
+    pub current_p95_latency_us: u64,
     pub vision_tokens_delta: i128,
 }
 
@@ -551,6 +572,8 @@ pub(crate) fn compute_category_diffs(
                     - i128::from(base.p50_latency_us),
                 p95_latency_delta_us: i128::from(curr.p95_latency_us)
                     - i128::from(base.p95_latency_us),
+                baseline_p95_latency_us: base.p95_latency_us,
+                current_p95_latency_us: curr.p95_latency_us,
                 vision_tokens_delta: i128::from(curr.vision_tokens)
                     - i128::from(base.vision_tokens),
             });
@@ -594,6 +617,42 @@ pub(crate) fn evaluate_category_regressions(
                     sanitize_markdown_cell(&cdiff.category),
                     -cdiff.pass_all_delta_pp,
                     max_all_drop
+                ));
+            }
+        }
+    }
+    if let Some(max_ratio) = thresholds.max_category_p95_latency_ratio {
+        for cdiff in category_diffs {
+            if cdiff.baseline_p95_latency_us == 0 && cdiff.current_p95_latency_us > 0 {
+                reasons.push(format!(
+                    "{scope_prefix}category {} p95 latency regressed from 0us to {}us (max ratio {:.2}x)",
+                    sanitize_markdown_cell(&cdiff.category),
+                    cdiff.current_p95_latency_us,
+                    max_ratio
+                ));
+            } else if cdiff.baseline_p95_latency_us > 0 {
+                let ratio =
+                    cdiff.current_p95_latency_us as f64 / cdiff.baseline_p95_latency_us as f64;
+                if ratio > max_ratio + FLOAT_EPS {
+                    reasons.push(format!(
+                        "{scope_prefix}category {} p95 latency ratio {:.2}x ({}us vs {}us) exceeds {:.2}x",
+                        sanitize_markdown_cell(&cdiff.category),
+                        ratio,
+                        cdiff.current_p95_latency_us,
+                        cdiff.baseline_p95_latency_us,
+                        max_ratio
+                    ));
+                }
+            }
+        }
+    }
+    if let Some(max_vision_inc) = thresholds.max_category_vision_token_increase {
+        for cdiff in category_diffs {
+            if cdiff.vision_tokens_delta > i128::from(max_vision_inc) {
+                reasons.push(format!(
+                    "{scope_prefix}category {} vision_tokens increased by +{} (allowed <= +{max_vision_inc})",
+                    sanitize_markdown_cell(&cdiff.category),
+                    cdiff.vision_tokens_delta
                 ));
             }
         }

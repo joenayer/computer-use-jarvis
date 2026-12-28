@@ -453,8 +453,22 @@ pub struct BenchPackBaselineDiff {
     pub suite_diffs: Vec<BenchBaselineDiff>,
     pub added_suites: Vec<String>,
     pub removed_suites: Vec<String>,
+    /// Total tasks belonging to suites in `removed_suites` (0 when no suites were removed).
+    #[serde(default)]
+    pub removed_suite_task_count: usize,
     pub regressed: bool,
     pub regression_reasons: Vec<String>,
+}
+
+impl BenchPackBaselineDiff {
+    /// Total removed tasks across both overlapping suites and wholly removed suites.
+    #[must_use]
+    pub fn total_removed_tasks(&self) -> usize {
+        self.suite_diffs
+            .iter()
+            .map(|s| s.removed_tasks.len())
+            .fold(self.removed_suite_task_count, usize::saturating_add)
+    }
 }
 
 fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), BenchDiffError> {
@@ -771,8 +785,23 @@ pub fn compare_bench_pack_reports(
     let suite_thresholds = RegressionThresholds {
         fail_on_removed_category: false,
         fail_on_removed_suite: false,
+        max_category_pass_at_1_drop_pp: if has_shared_categories {
+            thresholds.max_category_pass_at_1_drop_pp
+        } else {
+            None
+        },
         max_category_pass_all_drop_pp: if has_shared_categories {
             thresholds.max_category_pass_all_drop_pp
+        } else {
+            None
+        },
+        max_category_p95_latency_ratio: if has_shared_categories {
+            thresholds.max_category_p95_latency_ratio
+        } else {
+            None
+        },
+        max_category_vision_token_increase: if has_shared_categories {
+            thresholds.max_category_vision_token_increase
         } else {
             None
         },
@@ -869,9 +898,12 @@ pub fn compare_bench_pack_reports(
             ));
         }
     }
-    if thresholds.fail_on_removed_task {
-        for suite_name in &removed_suites {
-            if let Some(base_suite) = base_map.get(suite_name.as_str()) {
+    let mut removed_suite_task_count = 0usize;
+    for suite_name in &removed_suites {
+        if let Some(base_suite) = base_map.get(suite_name.as_str()) {
+            removed_suite_task_count =
+                removed_suite_task_count.saturating_add(base_suite.results.len());
+            if thresholds.fail_on_removed_task {
                 let mut task_ids: Vec<&str> =
                     base_suite.results.iter().map(|r| r.id.as_str()).collect();
                 task_ids.sort_unstable();
@@ -916,6 +948,7 @@ pub fn compare_bench_pack_reports(
         suite_diffs,
         added_suites,
         removed_suites,
+        removed_suite_task_count,
         regressed,
         regression_reasons,
     })
