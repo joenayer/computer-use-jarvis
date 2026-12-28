@@ -21,7 +21,7 @@ use crate::bench_pack::{
 };
 use jarvis_hud_overlay::surface::sanitize_hud_text;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -75,6 +75,14 @@ pub struct TrendGateThresholds {
     pub max_suite_p95_ratio: Option<f64>,
     #[serde(default)]
     pub max_suite_vision_tokens_increase: Option<u64>,
+    #[serde(default)]
+    pub max_suite_transport_errors_increase: Option<u64>,
+    #[serde(default)]
+    pub fail_on_removed_suite: Option<bool>,
+    #[serde(default)]
+    pub fail_on_removed_category: Option<bool>,
+    #[serde(default)]
+    pub fail_on_removed_task: Option<bool>,
 }
 
 impl TrendGateThresholds {
@@ -206,6 +214,18 @@ pub fn resolve_effective_trend_gates(
         max_suite_vision_tokens_increase: cli_overrides
             .max_suite_vision_tokens_increase
             .or(base.max_suite_vision_tokens_increase),
+        max_suite_transport_errors_increase: cli_overrides
+            .max_suite_transport_errors_increase
+            .or(base.max_suite_transport_errors_increase),
+        fail_on_removed_suite: cli_overrides
+            .fail_on_removed_suite
+            .or(base.fail_on_removed_suite),
+        fail_on_removed_category: cli_overrides
+            .fail_on_removed_category
+            .or(base.fail_on_removed_category),
+        fail_on_removed_task: cli_overrides
+            .fail_on_removed_task
+            .or(base.fail_on_removed_task),
     };
     effective.validate()?;
     Ok(effective)
@@ -510,7 +530,55 @@ pub fn evaluate_bench_trend_gates(
             }
         }
     }
+    if let Some(limit) = gates.max_suite_transport_errors_increase {
+        for st in &report.suite_trends {
+            let suite_increase = st
+                .latest_transport_errors
+                .saturating_sub(st.first_transport_errors);
+            if st.runs_observed >= 2 && suite_increase > limit {
+                violations.push(format!(
+                    "suite '{}' transport errors increased by +{suite_increase} across {} runs (max allowed +{limit})",
+                    sanitize_hud_text(&st.suite_name),
+                    st.runs_observed
+                ));
+            }
+        }
+    }
+    if gates.fail_on_removed_suite == Some(true) && !report.removed_suites.is_empty() {
+        let preview = format_sanitized_preview(&report.removed_suites, 5);
+        violations.push(format!(
+            "removed suites between first and latest run ({}): {preview}",
+            report.removed_suites.len()
+        ));
+    }
+    if gates.fail_on_removed_category == Some(true) && !report.removed_categories.is_empty() {
+        let preview = format_sanitized_preview(&report.removed_categories, 5);
+        violations.push(format!(
+            "removed categories between first and latest run ({}): {preview}",
+            report.removed_categories.len()
+        ));
+    }
+    if gates.fail_on_removed_task == Some(true) && !report.removed_tasks.is_empty() {
+        let preview = format_sanitized_preview(&report.removed_tasks, 5);
+        violations.push(format!(
+            "removed tasks between first and latest run ({}): {preview}",
+            report.removed_tasks.len()
+        ));
+    }
     Ok(violations)
+}
+
+fn format_sanitized_preview(items: &[String], max_shown: usize) -> String {
+    let shown: Vec<String> = items
+        .iter()
+        .take(max_shown)
+        .map(|s| sanitize_hud_text(s))
+        .collect();
+    if items.len() > max_shown {
+        format!("{} (+{} more)", shown.join(", "), items.len() - max_shown)
+    } else {
+        shown.join(", ")
+    }
 }
 
 /// Homogeneous artifact kind of a benchmark trend series.
@@ -638,6 +706,12 @@ pub struct BenchTrendReport {
     pub category_trends: Vec<TrendCategorySummary>,
     #[serde(default)]
     pub suite_trends: Vec<TrendSuiteSummary>,
+    #[serde(default)]
+    pub removed_suites: Vec<String>,
+    #[serde(default)]
+    pub removed_categories: Vec<String>,
+    #[serde(default)]
+    pub removed_tasks: Vec<String>,
 }
 
 struct CategoryTrendAcc {
@@ -846,6 +920,13 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
     let mut task_history: BTreeMap<(Option<String>, String), TaskFlakeAcc> = BTreeMap::new();
     let mut category_history: BTreeMap<String, CategoryTrendAcc> = BTreeMap::new();
     let mut suite_history: BTreeMap<String, SuiteTrendAcc> = BTreeMap::new();
+    let mut first_tasks: BTreeSet<String> = BTreeSet::new();
+    let mut latest_tasks: BTreeSet<String> = BTreeSet::new();
+    let mut first_categories: BTreeSet<String> = BTreeSet::new();
+    let mut latest_categories: BTreeSet<String> = BTreeSet::new();
+    let mut first_suites: BTreeSet<String> = BTreeSet::new();
+    let mut latest_suites: BTreeSet<String> = BTreeSet::new();
+    let last_idx = paths.len() - 1;
 
     for (idx, path) in paths.iter().enumerate() {
         let label = format!("trend[{idx}]");
@@ -900,9 +981,26 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                             last_pass_all: None,
                         })
                         .record(r.pass_at_1, r.pass_all);
+                    if idx == 0 {
+                        first_tasks.insert(r.id.clone());
+                    }
+                    if idx == last_idx {
+                        latest_tasks.insert(r.id.clone());
+                    }
                 }
                 let run_rows = derive_category_rows_from_report(&report);
                 record_run_category_rows(&run_rows, &mut category_history)?;
+                for row in &run_rows {
+                    if row.total_tasks == 0 {
+                        continue;
+                    }
+                    if idx == 0 {
+                        first_categories.insert(row.label.clone());
+                    }
+                    if idx == last_idx {
+                        latest_categories.insert(row.label.clone());
+                    }
+                }
                 points.push(BenchTrendPoint {
                     index: idx,
                     label: point_label,
@@ -950,10 +1048,35 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                                 last_pass_all: None,
                             })
                             .record(r.pass_at_1, r.pass_all);
+                        if idx == 0 {
+                            first_tasks.insert(format!("{}::{}", suite.suite_name, r.id));
+                        }
+                        if idx == last_idx {
+                            latest_tasks.insert(format!("{}::{}", suite.suite_name, r.id));
+                        }
+                    }
+                    if suite.total_tasks > 0 {
+                        if idx == 0 {
+                            first_suites.insert(suite.suite_name.clone());
+                        }
+                        if idx == last_idx {
+                            latest_suites.insert(suite.suite_name.clone());
+                        }
                     }
                 }
                 let run_rows = derive_pack_category_rows(&pack);
                 record_run_category_rows(&run_rows, &mut category_history)?;
+                for row in &run_rows {
+                    if row.total_tasks == 0 {
+                        continue;
+                    }
+                    if idx == 0 {
+                        first_categories.insert(row.label.clone());
+                    }
+                    if idx == last_idx {
+                        latest_categories.insert(row.label.clone());
+                    }
+                }
                 record_run_suite_rows(&pack.suites, &mut suite_history)?;
                 points.push(BenchTrendPoint {
                     index: idx,
@@ -1090,6 +1213,13 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         })
         .collect();
 
+    let removed_suites: Vec<String> = first_suites.difference(&latest_suites).cloned().collect();
+    let removed_categories: Vec<String> = first_categories
+        .difference(&latest_categories)
+        .cloned()
+        .collect();
+    let removed_tasks: Vec<String> = first_tasks.difference(&latest_tasks).cloned().collect();
+
     Ok(BenchTrendReport {
         artifact_kind,
         run_count: points.len(),
@@ -1108,6 +1238,9 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         flaky_tasks,
         category_trends,
         suite_trends,
+        removed_suites,
+        removed_categories,
+        removed_tasks,
     })
 }
 
@@ -1246,6 +1379,53 @@ pub fn render_bench_trend_markdown(report: &BenchTrendReport) -> String {
                 ft.pass_at_1_runs,
                 ft.pass_all_runs,
                 ft.flips
+            );
+        }
+    }
+    if !report.removed_suites.is_empty()
+        || !report.removed_categories.is_empty()
+        || !report.removed_tasks.is_empty()
+    {
+        let _ = writeln!(md);
+        let _ = writeln!(md, "### Coverage Loss");
+        let _ = writeln!(md);
+        if !report.removed_suites.is_empty() {
+            let names: Vec<String> = report
+                .removed_suites
+                .iter()
+                .map(|s| format!("`{}`", sanitize_markdown_cell(s)))
+                .collect();
+            let _ = writeln!(
+                md,
+                "- **Removed Suites ({}):** {}",
+                report.removed_suites.len(),
+                names.join(", ")
+            );
+        }
+        if !report.removed_categories.is_empty() {
+            let names: Vec<String> = report
+                .removed_categories
+                .iter()
+                .map(|s| format!("`{}`", sanitize_markdown_cell(s)))
+                .collect();
+            let _ = writeln!(
+                md,
+                "- **Removed Categories ({}):** {}",
+                report.removed_categories.len(),
+                names.join(", ")
+            );
+        }
+        if !report.removed_tasks.is_empty() {
+            let names: Vec<String> = report
+                .removed_tasks
+                .iter()
+                .map(|s| format!("`{}`", sanitize_markdown_cell(s)))
+                .collect();
+            let _ = writeln!(
+                md,
+                "- **Removed Tasks ({}):** {}",
+                report.removed_tasks.len(),
+                names.join(", ")
             );
         }
     }

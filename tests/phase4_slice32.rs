@@ -513,6 +513,9 @@ fn evaluate_trend_gates_enforces_transport_and_per_suite_gates() {
                 transport_errors_delta: 0,
             },
         ],
+        removed_suites: Vec::new(),
+        removed_categories: Vec::new(),
+        removed_tasks: Vec::new(),
     };
 
     let strict = TrendGateThresholds {
@@ -715,6 +718,8 @@ fn binary_bench_trend_and_trend_dir_enforce_suite_and_transport_gates() {
             "2.0",
             "--max-suite-vision-increase",
             "10",
+            "--max-suite-transport-errors-increase",
+            "1",
             "--format",
             "markdown",
             "--out",

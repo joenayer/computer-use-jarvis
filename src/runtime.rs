@@ -1209,6 +1209,49 @@ fn try_parse_trend_common_flag(
             common.gates.max_suite_vision_tokens_increase = Some(val);
             Ok(true)
         }
+        "--max-suite-transport-errors-increase" => {
+            if common.gates.max_suite_transport_errors_increase.is_some() {
+                return Err(CliError(
+                    "duplicate --max-suite-transport-errors-increase flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-suite-transport-errors-increase")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-suite-transport-errors-increase value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_suite_transport_errors_increase = Some(val);
+            Ok(true)
+        }
+        "--fail-on-removed-suite" => {
+            if common.gates.fail_on_removed_suite.is_some() {
+                return Err(CliError(
+                    "duplicate --fail-on-removed-suite flag".to_string(),
+                ));
+            }
+            common.gates.fail_on_removed_suite = Some(true);
+            Ok(true)
+        }
+        "--fail-on-removed-category" => {
+            if common.gates.fail_on_removed_category.is_some() {
+                return Err(CliError(
+                    "duplicate --fail-on-removed-category flag".to_string(),
+                ));
+            }
+            common.gates.fail_on_removed_category = Some(true);
+            Ok(true)
+        }
+        "--fail-on-removed-task" => {
+            if common.gates.fail_on_removed_task.is_some() {
+                return Err(CliError(
+                    "duplicate --fail-on-removed-task flag".to_string(),
+                ));
+            }
+            common.gates.fail_on_removed_task = Some(true);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }

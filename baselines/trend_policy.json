@@ -12,5 +12,9 @@
   "max_suite_pass_at_1_drop_pp": 0.0,
   "max_suite_pass_all_drop_pp": 0.0,
   "max_suite_p95_ratio": 1.5,
-  "max_suite_vision_tokens_increase": 0
+  "max_suite_vision_tokens_increase": 0,
+  "max_suite_transport_errors_increase": 0,
+  "fail_on_removed_suite": true,
+  "fail_on_removed_category": true,
+  "fail_on_removed_task": true
 }
