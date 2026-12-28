@@ -328,4 +328,222 @@ async fn tampered_report_category_breakdown_fails_closed_and_legacy_empty_derive
     let mut tampered_sum = base.clone();
     tampered_sum.category_breakdown.pop();
     assert!(compare_bench_reports(&tampered_sum, &base, &RegressionThresholds::default()).is_err());
+
+    // Tampered category_breakdown swapping pass counts between two categories while
+    // preserving aggregate totals MUST fail closed (per-category reconciliation).
+    let mut swapped = base.clone();
+    assert!(swapped.category_breakdown.len() >= 2);
+    let cat0_label = swapped.category_breakdown[0].label.clone();
+    let idx0 = swapped
+        .results
+        .iter()
+        .position(|r| format!("{:?}", r.category) == cat0_label)
+        .expect("cat0 task");
+    swapped.results[idx0].pass_at_1 = false;
+    swapped.results[idx0].pass_all = false;
+    swapped.pass_at_1_count -= 1;
+    swapped.pass_all_count -= 1;
+    swapped.pass_at_1_pct = (swapped.pass_at_1_count as f64 / swapped.total_tasks as f64) * 100.0;
+    swapped.pass_all_pct = (swapped.pass_all_count as f64 / swapped.total_tasks as f64) * 100.0;
+    swapped.category_breakdown[1].pass_at_1_count -= 1;
+    swapped.category_breakdown[1].pass_all_count -= 1;
+    swapped.category_breakdown[1].pass_at_1_pct = (swapped.category_breakdown[1].pass_at_1_count
+        as f64
+        / swapped.category_breakdown[1].total_tasks as f64)
+        * 100.0;
+    swapped.category_breakdown[1].pass_all_pct = (swapped.category_breakdown[1].pass_all_count
+        as f64
+        / swapped.category_breakdown[1].total_tasks as f64)
+        * 100.0;
+    assert!(
+        compare_bench_reports(&swapped, &base, &RegressionThresholds::default()).is_err(),
+        "swapped category counts preserving aggregate sums must fail closed"
+    );
+
+    // Tampered category_breakdown renaming a category while preserving sums MUST fail closed.
+    let mut renamed = base.clone();
+    renamed.category_breakdown[0].label = "RenamedCategory".to_string();
+    assert!(
+        compare_bench_reports(&renamed, &base, &RegressionThresholds::default()).is_err(),
+        "renamed category must fail closed against underlying results"
+    );
+
+    // Vision tokens overflow (u64::MAX + 1) in category_breakdown MUST fail closed.
+    let mut overflow = base.clone();
+    overflow.category_breakdown[0].vision_tokens = u64::MAX;
+    overflow.category_breakdown[1].vision_tokens = 1;
+    overflow.total_vision_tokens = u64::MAX;
+    assert!(
+        compare_bench_reports(&overflow, &base, &RegressionThresholds::default()).is_err(),
+        "vision_tokens u64 overflow must fail closed"
+    );
+}
+
+#[tokio::test]
+async fn legacy_trials_vision_tokens_float_eps_pack_masked_regression_cli_fail_and_md_sanitization()
+{
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let rt15 = manifest_dir.join("suites/realtime_bench_15.jsonl");
+    let tasks = load_external_bench_file(&rt15).expect("load rt15");
+    let mut base = run_external_bench_suite("realtime_bench_15", &tasks, 2).await;
+
+    // 1) Legacy report with trials=2 and non-zero vision_tokens must multiply by total_trials.
+    base.results[0].vision_tokens = 100;
+    let first_cat = format!("{:?}", base.results[0].category);
+    let added_vision = 100u64 * u64::from(base.results[0].total_trials);
+    base.total_vision_tokens = added_vision;
+    for row in &mut base.category_breakdown {
+        if row.label == first_cat {
+            row.vision_tokens = added_vision;
+        }
+    }
+    let mut legacy = base.clone();
+    legacy.category_breakdown.clear();
+    let legacy_diff = compare_bench_reports(&legacy, &base, &RegressionThresholds::default())
+        .expect("legacy trials>1 vision_tokens comparison");
+    let first_cat_diff = legacy_diff
+        .category_diffs
+        .iter()
+        .find(|c| c.category == first_cat)
+        .expect("first category diff");
+    assert_eq!(
+        first_cat_diff.vision_tokens_delta, 0,
+        "legacy report with trials>1 must multiply task vision_tokens by total_trials"
+    );
+
+    // 2) FLOAT_EPS boundary: exact drop == max_category_pass_at_1_drop_pp passes,
+    //    drop > max_drop + FLOAT_EPS fails.
+    let mut dropped = base.clone();
+    let life_idx = dropped
+        .results
+        .iter()
+        .position(|r| format!("{:?}", r.category) == "Life")
+        .expect("life task");
+    dropped.results[life_idx].pass_at_1 = false;
+    dropped.results[life_idx].pass_all = false;
+    dropped.pass_at_1_count -= 1;
+    dropped.pass_all_count -= 1;
+    dropped.pass_at_1_pct = (dropped.pass_at_1_count as f64 / dropped.total_tasks as f64) * 100.0;
+    dropped.pass_all_pct = (dropped.pass_all_count as f64 / dropped.total_tasks as f64) * 100.0;
+    let mut exact_life_drop = 0.0;
+    for row in &mut dropped.category_breakdown {
+        if row.label == "Life" {
+            let old_pct = row.pass_at_1_pct;
+            row.pass_at_1_count -= 1;
+            row.pass_all_count -= 1;
+            row.pass_at_1_pct = (row.pass_at_1_count as f64 / row.total_tasks as f64) * 100.0;
+            row.pass_all_pct = (row.pass_all_count as f64 / row.total_tasks as f64) * 100.0;
+            exact_life_drop = old_pct - row.pass_at_1_pct;
+        }
+    }
+    let at_boundary = compare_bench_reports(
+        &base,
+        &dropped,
+        &RegressionThresholds {
+            max_pass_at_1_drop_pp: 100.0,
+            max_pass_all_drop_pp: 100.0,
+            max_category_pass_at_1_drop_pp: Some(exact_life_drop),
+            ..Default::default()
+        },
+    )
+    .expect("exact boundary compare");
+    assert!(
+        !at_boundary.regressed,
+        "drop == max_category_pass_at_1_drop_pp must pass within FLOAT_EPS"
+    );
+    let over_boundary = compare_bench_reports(
+        &base,
+        &dropped,
+        &RegressionThresholds {
+            max_pass_at_1_drop_pp: 100.0,
+            max_pass_all_drop_pp: 100.0,
+            max_category_pass_at_1_drop_pp: Some((exact_life_drop - 0.01).max(0.0)),
+            ..Default::default()
+        },
+    )
+    .expect("over boundary compare");
+    assert!(over_boundary.regressed);
+
+    // 3) Pack-level legacy empty category_breakdown + masked category regression.
+    let suites_dir = manifest_dir.join("suites");
+    let pack = run_bench_pack_replay(&suites_dir, 2)
+        .await
+        .expect("run pack");
+    let mut legacy_pack = pack.clone();
+    legacy_pack.category_breakdown.clear();
+    let legacy_pack_diff =
+        compare_bench_pack_reports(&legacy_pack, &pack, &RegressionThresholds::default())
+            .expect("legacy pack without category_breakdown");
+    assert!(!legacy_pack_diff.regressed);
+    assert!(legacy_pack_diff.category_diffs.len() >= 4);
+
+    // 4) Binary CLI E2E failure path when a category drops beyond --max-category-pass-at-1-drop.
+    let tmp = unique_temp_dir("cat-cli-fail");
+    let base_suite_path = tmp.join("base_report.json");
+    export_bench_pack_report(&pack, &base_suite_path, BenchReportFormat::Json)
+        .expect("export base pack");
+    let mod_suites_dir = tmp.join("suites_regressed");
+    std::fs::create_dir_all(&mod_suites_dir).expect("mkdir mod suites");
+    for entry in std::fs::read_dir(&suites_dir).expect("read suites") {
+        let entry = entry.expect("entry");
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
+            let mut content = std::fs::read_to_string(&path).expect("read suite");
+            if path.file_name().and_then(|n| n.to_str()) == Some("realtime_bench_15.jsonl") {
+                let updated = content.replacen(
+                    "\"expected\":{\"ExecutedTool\":\"browser_act\"}",
+                    "\"expected\":\"Blocked\"",
+                    1,
+                );
+                assert_ne!(updated, content, "must mutate first task expectation");
+                content = updated;
+            }
+            std::fs::write(mod_suites_dir.join(entry.file_name()), content).expect("write suite");
+        }
+    }
+    let bin = env!("CARGO_BIN_EXE_computer-use-jarvis");
+    let fail_out = Command::new(bin)
+        .args([
+            "--bench-pack",
+            mod_suites_dir.to_str().expect("utf8"),
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_suite_path.to_str().expect("utf8"),
+            "--max-pass-at-1-drop",
+            "100.0",
+            "--max-pass-all-drop",
+            "100.0",
+            "--max-category-pass-at-1-drop",
+            "5.0",
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run failing pack category gate");
+    assert!(
+        !fail_out.status.success(),
+        "CLI must exit non-zero when category drop exceeds --max-category-pass-at-1-drop"
+    );
+    let stderr = String::from_utf8_lossy(&fail_out.stderr);
+    assert!(
+        stderr.contains("category") && stderr.contains("pass@1"),
+        "expected category pass@1 regression on stderr, got: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // 5) Markdown sanitization for hostile category names.
+    let mut hostile_diff = legacy_diff.clone();
+    hostile_diff.category_diffs[0].category = "Cat|Evil\n\x1b[31m\u{202E}<script>".to_string();
+    let md = render_baseline_diff_markdown(&hostile_diff);
+    assert!(!md.contains('\x1b'));
+    assert!(!md.contains('\u{202E}'));
+    assert!(!md.contains("<script>"));
+    let mut hostile_pack_diff = legacy_pack_diff.clone();
+    hostile_pack_diff.category_diffs[0].category =
+        "Pack|Evil\n\x1b[31m\u{202E}<script>".to_string();
+    let pack_md = render_pack_baseline_diff_markdown(&hostile_pack_diff);
+    assert!(!pack_md.contains('\x1b'));
+    assert!(!pack_md.contains('\u{202E}'));
+    assert!(!pack_md.contains("<script>"));
 }

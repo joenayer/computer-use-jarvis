@@ -347,7 +347,8 @@ fn parse_bench_common_flags(
                 let raw = next_flag_value(args, &mut idx, "--max-category-pass-at-1-drop")?;
                 let val: f64 = raw.parse().map_err(|_| {
                     CliError(format!(
-                        "invalid --max-category-pass-at-1-drop value: {raw}"
+                        "invalid --max-category-pass-at-1-drop value: {}",
+                        sanitize_hud_text(raw)
                     ))
                 })?;
                 if !val.is_finite() || !(0.0..=100.0).contains(&val) {

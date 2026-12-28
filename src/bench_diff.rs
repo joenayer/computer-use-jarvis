@@ -8,8 +8,8 @@
 #[cfg(unix)]
 use crate::bench_live::unix_no_follow_nonblock_flags;
 use crate::bench_live::{
-    BenchBreakdownRow, LiveBenchReport, MAX_BENCH_TRIALS, is_invisible_or_bidi,
-    sanitize_markdown_cell, validate_safe_file_path,
+    BenchBreakdownRow, LiveBenchReport, LiveBenchTaskResult, MAX_BENCH_TRIALS,
+    is_invisible_or_bidi, sanitize_markdown_cell, validate_safe_file_path,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -269,8 +269,10 @@ pub(crate) fn validate_report_invariants(
         }
     }
     if !report.category_breakdown.is_empty() {
+        let expected_rows = derive_category_rows_from_results(&report.results);
         validate_category_breakdown_rows(
             &report.category_breakdown,
+            &expected_rows,
             report.total_tasks,
             report.pass_at_1_count,
             report.pass_all_count,
@@ -283,6 +285,7 @@ pub(crate) fn validate_report_invariants(
 
 pub(crate) fn validate_category_breakdown_rows(
     rows: &[BenchBreakdownRow],
+    expected_rows: &[BenchBreakdownRow],
     expected_total_tasks: usize,
     expected_pass_at_1: usize,
     expected_pass_all: usize,
@@ -344,7 +347,13 @@ pub(crate) fn validate_category_breakdown_rows(
         cat_sum_tasks = cat_sum_tasks.saturating_add(row.total_tasks);
         cat_sum_pass_at_1 = cat_sum_pass_at_1.saturating_add(row.pass_at_1_count);
         cat_sum_pass_all = cat_sum_pass_all.saturating_add(row.pass_all_count);
-        cat_sum_vision = cat_sum_vision.saturating_add(row.vision_tokens);
+        cat_sum_vision = cat_sum_vision
+            .checked_add(row.vision_tokens)
+            .ok_or_else(|| {
+                BenchDiffError::InvalidReport(format!(
+                    "{scope} category_breakdown vision_tokens sum overflowed u64"
+                ))
+            })?;
     }
     if cat_sum_tasks != expected_total_tasks {
         return Err(BenchDiffError::InvalidReport(format!(
@@ -366,15 +375,43 @@ pub(crate) fn validate_category_breakdown_rows(
             "{scope} category_breakdown vision_tokens sum ({cat_sum_vision}) does not match total_vision_tokens ({expected_vision_tokens})"
         )));
     }
+    let expected_map: BTreeMap<&str, &BenchBreakdownRow> = expected_rows
+        .iter()
+        .map(|r| (r.label.as_str(), r))
+        .collect();
+    if rows.len() != expected_map.len() {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{scope} category_breakdown category count ({}) does not match underlying results ({})",
+            rows.len(),
+            expected_map.len()
+        )));
+    }
+    for row in rows {
+        let Some(exp) = expected_map.get(row.label.as_str()) else {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{scope} category_breakdown contains unexpected category '{}'",
+                sanitize_markdown_cell(&row.label)
+            )));
+        };
+        if row.total_tasks != exp.total_tasks
+            || row.pass_at_1_count != exp.pass_at_1_count
+            || row.pass_all_count != exp.pass_all_count
+            || row.vision_tokens != exp.vision_tokens
+        {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{scope} category_breakdown row '{}' does not match underlying results",
+                sanitize_markdown_cell(&row.label)
+            )));
+        }
+    }
     Ok(())
 }
 
-pub(crate) fn derive_category_rows_from_report(report: &LiveBenchReport) -> Vec<BenchBreakdownRow> {
-    if !report.category_breakdown.is_empty() {
-        return report.category_breakdown.clone();
-    }
+pub(crate) fn derive_category_rows_from_results(
+    results: &[LiveBenchTaskResult],
+) -> Vec<BenchBreakdownRow> {
     let mut grouped: BTreeMap<String, (usize, usize, usize, u64)> = BTreeMap::new();
-    for res in &report.results {
+    for res in results {
         let entry = grouped.entry(format!("{:?}", res.category)).or_default();
         entry.0 = entry.0.saturating_add(1);
         if res.pass_at_1 {
@@ -383,7 +420,8 @@ pub(crate) fn derive_category_rows_from_report(report: &LiveBenchReport) -> Vec<
         if res.pass_all {
             entry.2 = entry.2.saturating_add(1);
         }
-        entry.3 = entry.3.saturating_add(u64::from(res.vision_tokens));
+        let task_vision = u64::from(res.vision_tokens).saturating_mul(u64::from(res.total_trials));
+        entry.3 = entry.3.saturating_add(task_vision);
     }
     grouped
         .into_iter()
@@ -407,6 +445,13 @@ pub(crate) fn derive_category_rows_from_report(report: &LiveBenchReport) -> Vec<
             vision_tokens: vision,
         })
         .collect()
+}
+
+pub(crate) fn derive_category_rows_from_report(report: &LiveBenchReport) -> Vec<BenchBreakdownRow> {
+    if !report.category_breakdown.is_empty() {
+        return report.category_breakdown.clone();
+    }
+    derive_category_rows_from_results(&report.results)
 }
 
 pub(crate) fn compute_category_diffs(

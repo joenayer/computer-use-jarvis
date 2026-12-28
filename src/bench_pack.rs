@@ -548,7 +548,13 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
         sum_tasks = sum_tasks.saturating_add(suite.total_tasks);
         sum_pass_at_1 = sum_pass_at_1.saturating_add(suite.pass_at_1_count);
         sum_pass_all = sum_pass_all.saturating_add(suite.pass_all_count);
-        sum_vision = sum_vision.saturating_add(suite.total_vision_tokens);
+        sum_vision = sum_vision
+            .checked_add(suite.total_vision_tokens)
+            .ok_or_else(|| {
+                BenchDiffError::InvalidReport(format!(
+                    "{label} pack report suite vision_tokens sum overflowed u64"
+                ))
+            })?;
         sum_safety = sum_safety.saturating_add(suite.safety_blocks);
         sum_steers = sum_steers.saturating_add(suite.mid_task_steers);
         sum_transport = sum_transport.saturating_add(suite.transport_errors);
@@ -637,8 +643,10 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
         )));
     }
     if !pack.category_breakdown.is_empty() {
+        let expected_cat_rows = derive_pack_category_rows_from_suites(&pack.suites);
         validate_category_breakdown_rows(
             &pack.category_breakdown,
+            &expected_cat_rows,
             pack.total_tasks,
             pack.overall_pass_at_1_count,
             pack.overall_pass_all_count,
@@ -658,12 +666,9 @@ pub fn load_bench_pack_report_file(path: &Path) -> Result<BenchPackReport, Bench
     Ok(pack)
 }
 
-fn derive_pack_category_rows(pack: &BenchPackReport) -> Vec<BenchBreakdownRow> {
-    if !pack.category_breakdown.is_empty() {
-        return pack.category_breakdown.clone();
-    }
+fn derive_pack_category_rows_from_suites(suites: &[LiveBenchReport]) -> Vec<BenchBreakdownRow> {
     let mut grouped: BTreeMap<String, (usize, usize, usize, u64)> = BTreeMap::new();
-    for suite in &pack.suites {
+    for suite in suites {
         for row in derive_category_rows_from_report(suite) {
             let entry = grouped.entry(row.label).or_default();
             entry.0 = entry.0.saturating_add(row.total_tasks);
@@ -694,6 +699,13 @@ fn derive_pack_category_rows(pack: &BenchPackReport) -> Vec<BenchBreakdownRow> {
             vision_tokens: vision,
         })
         .collect()
+}
+
+fn derive_pack_category_rows(pack: &BenchPackReport) -> Vec<BenchBreakdownRow> {
+    if !pack.category_breakdown.is_empty() {
+        return pack.category_breakdown.clone();
+    }
+    derive_pack_category_rows_from_suites(&pack.suites)
 }
 
 /// Compare a fresh [`BenchPackReport`] against a baseline pack report using
