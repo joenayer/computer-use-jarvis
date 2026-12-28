@@ -764,6 +764,9 @@ fn record_run_suite_rows(
     suite_history: &mut BTreeMap<String, SuiteTrendAcc>,
 ) -> Result<(), BenchDiffError> {
     for suite in suites {
+        if suite.total_tasks == 0 {
+            continue;
+        }
         if let Some(acc) = suite_history.get_mut(&suite.suite_name) {
             acc.record(suite);
         } else {

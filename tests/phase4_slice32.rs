@@ -733,3 +733,100 @@ fn binary_bench_trend_and_trend_dir_enforce_suite_and_transport_gates() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn suite_trend_edge_cases_cap_overflow_single_obs_zero_tasks_and_transport_decrease() {
+    let dir = unique_temp_dir("suite-edges");
+
+    // 1. End-to-end runs_observed == 1 skip + total_tasks == 0 suite skipped cleanly
+    //    + transport-error decrease (5 -> 2) passes max_transport_errors_increase: Some(0)
+    let p1 = make_pack_report(vec![
+        make_suite_report(
+            "stable_suite",
+            vec![make_task("s1", BenchCategory::Work, true, true, 100, 10)],
+            100,
+            100,
+            5,
+        ),
+        make_suite_report("empty_suite", Vec::new(), 0, 0, 0),
+    ]);
+    let p2 = make_pack_report(vec![
+        make_suite_report(
+            "stable_suite",
+            vec![make_task("s1", BenchCategory::Work, true, true, 100, 10)],
+            100,
+            100,
+            2,
+        ),
+        make_suite_report(
+            "only_in_run2",
+            vec![make_task("n1", BenchCategory::Form, false, false, 500, 99)],
+            500,
+            500,
+            0,
+        ),
+    ]);
+    let f1 = dir.join("e1.json");
+    let f2 = dir.join("e2.json");
+    fs::write(&f1, serde_json::to_string_pretty(&p1).unwrap()).unwrap();
+    fs::write(&f2, serde_json::to_string_pretty(&p2).unwrap()).unwrap();
+
+    let trend = analyze_bench_trend_files(&[f1.as_path(), f2.as_path()]).expect("analyze edges");
+    assert_eq!(trend.transport_errors_delta, -3);
+    assert!(
+        !trend
+            .suite_trends
+            .iter()
+            .any(|s| s.suite_name == "empty_suite"),
+        "zero-task suite must be skipped"
+    );
+    let only_r2 = trend
+        .suite_trends
+        .iter()
+        .find(|s| s.suite_name == "only_in_run2")
+        .expect("only_in_run2 present");
+    assert_eq!(only_r2.runs_observed, 1);
+
+    let strict_zero = TrendGateThresholds {
+        max_transport_errors_increase: Some(0),
+        max_suite_pass_at_1_drop_pp: Some(0.0),
+        max_suite_pass_all_drop_pp: Some(0.0),
+        max_suite_p95_ratio: Some(1.0),
+        max_suite_vision_tokens_increase: Some(0),
+        ..Default::default()
+    };
+    let violations = evaluate_bench_trend_gates(&trend, &strict_zero).expect("evaluate strict");
+    assert!(
+        violations.is_empty(),
+        "transport decrease + single-obs suite should pass, got {violations:?}"
+    );
+
+    // 2. Exceeding MAX_TREND_SUITES (256) across pack runs fails closed
+    //    Use 9 packs x 30 unique suites = 270 > 256 (each pack stays <= MAX_PACK_SUITES = 32)
+    let mut cap_paths = Vec::new();
+    for run_idx in 0..9usize {
+        let suites: Vec<LiveBenchReport> = (0..30usize)
+            .map(|i| {
+                let name = format!("s_{run_idx}_{i}");
+                make_suite_report(
+                    &name,
+                    vec![make_task("t1", BenchCategory::Work, true, true, 100, 10)],
+                    100,
+                    100,
+                    0,
+                )
+            })
+            .collect();
+        let pack = make_pack_report(suites);
+        let p = dir.join(format!("cap_{run_idx}.json"));
+        fs::write(&p, serde_json::to_string_pretty(&pack).unwrap()).unwrap();
+        cap_paths.push(p);
+    }
+    let refs: Vec<&std::path::Path> = cap_paths.iter().map(PathBuf::as_path).collect();
+    assert!(matches!(
+        analyze_bench_trend_files(&refs),
+        Err(BenchDiffError::IncompatibleReports(msg)) if msg.contains("suite cap")
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
