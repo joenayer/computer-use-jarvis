@@ -416,6 +416,8 @@ async fn live_bench_jsonl_loader_runs_official_tasks_and_enforces_security_caps(
             trials: 5,
             json_output: true,
             execution_mode: None,
+            no_l2: false,
+            no_l3: false,
         })
     );
 }

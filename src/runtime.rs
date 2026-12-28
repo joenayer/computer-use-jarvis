@@ -102,6 +102,8 @@ pub struct BenchLiveCliOptions {
     pub trials: u8,
     pub json_output: bool,
     pub execution_mode: Option<BenchExecutionMode>,
+    pub no_l2: bool,
+    pub no_l3: bool,
 }
 
 /// Top-level CLI command parsed from process arguments.
@@ -148,6 +150,8 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         trials: 3,
         json_output: false,
         execution_mode: None,
+        no_l2: false,
+        no_l3: false,
     };
     let mut idx = 1usize;
     while idx < args.len() {
@@ -183,6 +187,12 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
                     ));
                 }
                 opts.execution_mode = Some(BenchExecutionMode::Replay);
+            }
+            "--no-l2" => {
+                opts.no_l2 = true;
+            }
+            "--no-l3" => {
+                opts.no_l3 = true;
             }
             unknown => {
                 return Err(CliError(format!("unknown --bench-live flag: {unknown}")));
