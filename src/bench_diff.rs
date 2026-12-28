@@ -25,16 +25,16 @@ const FLOAT_EPS: f64 = 1e-9;
 const fn unix_no_follow_nonblock_flags() -> i32 {
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     {
-        // O_NOFOLLOW (0o100000) | O_NONBLOCK (0o004000)
-        0x10000 | 0x800
+        // O_NOFOLLOW (0o100_000 = 0x8000) | O_NONBLOCK (0o004_000 = 0x800)
+        0o100_000 | 0o004_000
     }
     #[cfg(all(
         target_os = "linux",
         not(any(target_arch = "aarch64", target_arch = "arm"))
     ))]
     {
-        // O_NOFOLLOW (0o400000) | O_NONBLOCK (0o004000)
-        0x20000 | 0x800
+        // O_NOFOLLOW (0o400_000 = 0x20000) | O_NONBLOCK (0o004_000 = 0x800)
+        0o400_000 | 0o004_000
     }
     #[cfg(any(
         target_os = "macos",
