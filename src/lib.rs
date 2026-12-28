@@ -1,0 +1,5 @@
+//! End-to-end voice-first computer-use orchestrator and deterministic
+//! Realtime-Bench 1.5 / SkyBench replay harness for `computer-use-jarvis`.
+
+pub mod bench;
+pub mod orchestrator;

@@ -43,7 +43,9 @@ jarvis-audio-stt.workspace = true
 jarvis-hotkey-abort.workspace = true
 jarvis-context-router-mcp.workspace = true
 jarvis-hud-overlay.workspace = true
+serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

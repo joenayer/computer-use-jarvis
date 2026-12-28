@@ -115,7 +115,9 @@ dependencies = [
  "jarvis-context-router-mcp",
  "jarvis-hotkey-abort",
  "jarvis-hud-overlay",
+ "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

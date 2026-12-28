@@ -183,6 +183,56 @@ fn extract_authority(after_slashes: &str) -> &str {
     &after_slashes[..end]
 }
 
+fn is_cgnat_v4(v4: Ipv4Addr) -> bool {
+    let o = v4.octets();
+    o[0] == 100 && (64..=127).contains(&o[1])
+}
+
+fn is_forbidden_v4(v4: Ipv4Addr, allow_loopback: bool) -> bool {
+    if !allow_loopback && v4.is_loopback() {
+        return true;
+    }
+    v4.is_unspecified()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_broadcast()
+        || v4.is_multicast()
+        || is_cgnat_v4(v4)
+}
+
+fn is_forbidden_ip_host(host: &str) -> bool {
+    let trimmed = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if trimmed.contains('%') {
+        return true;
+    }
+    if let Ok(v4) = trimmed.parse::<Ipv4Addr>() {
+        return is_forbidden_v4(v4, true);
+    }
+    if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+        let segs = v6.segments();
+        let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+        let is_ula = (segs[0] & 0xfe00) == 0xfc00;
+        let is_nat64 = segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2..6] == [0; 4];
+        let is_ipv4_compat = segs[..6] == [0; 6] && !v6.is_loopback();
+        if v6.is_unspecified()
+            || v6.is_multicast()
+            || is_link_local
+            || is_ula
+            || is_nat64
+            || is_ipv4_compat
+        {
+            return true;
+        }
+        if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+            return is_forbidden_v4(mapped_v4, false);
+        }
+    }
+    false
+}
+
 /// Validate that a URL uses an allowed scheme (`https://` or loopback `http://`)
 /// and passes strict authority, port, userinfo, backslash, and punycode checks.
 pub fn validate_safe_url(url: &str) -> Result<String, UrlResolveError> {
@@ -210,7 +260,20 @@ pub fn validate_safe_url(url: &str) -> Result<String, UrlResolveError> {
                 ));
             };
             let authority = extract_authority(after_slashes);
-            let (host, _port) = parse_authority(authority)?;
+            let (host, port) = parse_authority(authority)?;
+            if is_forbidden_ip_host(host) {
+                return Err(UrlResolveError::InvalidUrl(format!(
+                    "disallowed IP literal host `{host}`"
+                )));
+            }
+            if is_exact_loopback_host(host)
+                && let Some(p) = port
+                && BLOCKED_LOOPBACK_PORTS.contains(&p)
+            {
+                return Err(UrlResolveError::InvalidUrl(format!(
+                    "loopback debug port `{p}` is blocked"
+                )));
+            }
             if !is_exact_loopback_host(host)
                 && host.parse::<Ipv4Addr>().is_err()
                 && host.parse::<Ipv6Addr>().is_err()
@@ -230,6 +293,11 @@ pub fn validate_safe_url(url: &str) -> Result<String, UrlResolveError> {
             };
             let authority = extract_authority(after_slashes);
             let (host, port) = parse_authority(authority)?;
+            if is_forbidden_ip_host(host) {
+                return Err(UrlResolveError::InvalidUrl(format!(
+                    "disallowed IP literal host `{host}`"
+                )));
+            }
             if !is_exact_loopback_host(host) {
                 return Err(UrlResolveError::ForbiddenScheme(
                     "http (non-loopback)".to_string(),
