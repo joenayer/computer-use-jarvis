@@ -798,10 +798,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
             if let Err(err) = validate_export_target(Path::new(out_path)) {
-                eprintln!(
-                    "bench-trend export failed: {}",
-                    sanitize_hud_text(&err.to_string())
-                );
+                eprintln!("bench-trend export failed: {}", sanitize_hud_text(&err));
                 return ExitCode::FAILURE;
             }
         }

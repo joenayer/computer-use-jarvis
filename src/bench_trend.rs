@@ -23,6 +23,9 @@ use std::path::Path;
 /// Maximum number of benchmark report artifacts accepted in a single trend run.
 pub const MAX_TREND_REPORTS: usize = 64;
 
+/// Maximum number of unique tasks tracked across all reports in a trend analysis.
+pub const MAX_TREND_UNIQUE_TASKS: usize = 10_000;
+
 /// Homogeneous artifact kind of a benchmark trend series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -148,7 +151,7 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
     let mut expected_kind: Option<BenchArtifactKind> = None;
     let mut expected_trials: Option<u8> = None;
     let mut points = Vec::with_capacity(paths.len());
-    let mut task_history: BTreeMap<String, TaskFlakeAcc> = BTreeMap::new();
+    let mut task_history: BTreeMap<(Option<String>, String), TaskFlakeAcc> = BTreeMap::new();
 
     for (idx, path) in paths.iter().enumerate() {
         let label = format!("trend[{idx}]");
@@ -185,8 +188,16 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                     Some(_) => {}
                 }
                 for r in &report.results {
+                    let key = (None, r.id.clone());
+                    if !task_history.contains_key(&key)
+                        && task_history.len() >= MAX_TREND_UNIQUE_TASKS
+                    {
+                        return Err(BenchDiffError::IncompatibleReports(format!(
+                            "benchmark trend exceeds maximum unique task cap ({MAX_TREND_UNIQUE_TASKS})"
+                        )));
+                    }
                     task_history
-                        .entry(r.id.clone())
+                        .entry(key)
                         .or_insert(TaskFlakeAcc {
                             runs_observed: 0,
                             pass_at_1_runs: 0,
@@ -225,7 +236,14 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                 }
                 for suite in &pack.suites {
                     for r in &suite.results {
-                        let key = format!("{}::{}", suite.suite_name, r.id);
+                        let key = (Some(suite.suite_name.clone()), r.id.clone());
+                        if !task_history.contains_key(&key)
+                            && task_history.len() >= MAX_TREND_UNIQUE_TASKS
+                        {
+                            return Err(BenchDiffError::IncompatibleReports(format!(
+                                "benchmark trend exceeds maximum unique task cap ({MAX_TREND_UNIQUE_TASKS})"
+                            )));
+                        }
                         task_history
                             .entry(key)
                             .or_insert(TaskFlakeAcc {
@@ -276,15 +294,19 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
 
     let mut flaky_tasks: Vec<FlakyTaskSummary> = task_history
         .into_iter()
-        .filter(|(_, acc)| {
-            acc.flips > 0 || (acc.pass_all_runs > 0 && acc.pass_all_runs < acc.runs_observed)
-        })
-        .map(|(task_id, acc)| FlakyTaskSummary {
-            task_id,
-            runs_observed: acc.runs_observed,
-            pass_at_1_runs: acc.pass_at_1_runs,
-            pass_all_runs: acc.pass_all_runs,
-            flips: acc.flips,
+        .filter(|(_, acc)| acc.flips > 0 || acc.pass_at_1_runs > acc.pass_all_runs)
+        .map(|((suite_name, id), acc)| {
+            let task_id = match suite_name {
+                Some(suite) => format!("{suite}::{id}"),
+                None => id,
+            };
+            FlakyTaskSummary {
+                task_id,
+                runs_observed: acc.runs_observed,
+                pass_at_1_runs: acc.pass_at_1_runs,
+                pass_all_runs: acc.pass_all_runs,
+                flips: acc.flips,
+            }
         })
         .collect();
     flaky_tasks.sort_by(|a, b| {
@@ -388,7 +410,11 @@ pub fn render_bench_trend_markdown(report: &BenchTrendReport) -> String {
         let _ = writeln!(md);
         let _ = writeln!(md, "### Flaky Tasks ({})", report.flaky_tasks.len());
         let _ = writeln!(md);
-        let _ = writeln!(md, "| Task | Runs | Pass@1 Runs | Pass^k Runs | Flips |");
+        let _ = writeln!(
+            md,
+            "| Task | Runs | Pass@1 Runs | Pass^{} Runs | Flips |",
+            report.trials
+        );
         let _ = writeln!(md, "|---|---:|---:|---:|---:|");
         for ft in &report.flaky_tasks {
             let _ = writeln!(

@@ -439,7 +439,8 @@ impl BenchReportFormat {
             "json" => Ok(Self::Json),
             "markdown" => Ok(Self::Markdown),
             _ => Err(format!(
-                "invalid --format value '{raw}': expected 'json' or 'markdown'"
+                "invalid --format value '{}': expected 'json' or 'markdown'",
+                sanitize_hud_text(raw)
             )),
         }
     }

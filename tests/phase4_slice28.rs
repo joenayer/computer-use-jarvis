@@ -71,6 +71,27 @@ fn cli_parses_bench_trend_flags_and_enforces_validation() {
             "--fail-on-flaky",
         ],
         vec!["--bench-trend", "r1.json", "r2.json", "--out", "r2.json"],
+        vec!["--bench-trend", "r1.json", "r2.json", "--out"],
+        vec![
+            "--bench-trend",
+            "r1.json",
+            "r2.json",
+            "--out",
+            "a.md",
+            "--out",
+            "b.md",
+        ],
+        vec!["--bench-trend", "r1.json", "r2.json", "--format"],
+        vec![
+            "--bench-trend",
+            "r1.json",
+            "r2.json",
+            "--format",
+            "json",
+            "--format",
+            "markdown",
+        ],
+        vec!["--bench-trend", "r1.json", "r2.json", "--json", "r3.json"],
         vec!["--bench-trend", "r1.json", "r2.json", "--unknown-flag"],
     ] {
         let argv: Vec<String> = bad.into_iter().map(String::from).collect();
@@ -79,6 +100,10 @@ fn cli_parses_bench_trend_flags_and_enforces_validation() {
             "expected error for argv={argv:?}"
         );
     }
+
+    // Adversarial --format value is sanitized in error output
+    let bad_fmt_err = BenchReportFormat::parse("yaml\x1b[31mred\x1b[0m").unwrap_err();
+    assert!(!bad_fmt_err.contains('\x1b'), "err={bad_fmt_err}");
 
     // Reject > MAX_TREND_REPORTS paths
     let mut too_many = vec!["--bench-trend".to_string()];
@@ -138,15 +163,22 @@ fn analyze_bench_trend_files_detects_pack_deltas_flaky_tasks_and_fails_closed() 
     assert_eq!(trend.flaky_tasks[0].pass_all_runs, 2);
     assert_eq!(trend.flaky_tasks[0].flips, 2);
 
-    // Markdown rendering & atomic export
+    // Markdown rendering & atomic export (JSON + Markdown, interpolated Pass^N header)
     let md = render_bench_trend_markdown(&trend);
     assert!(md.starts_with("## Benchmark Trend Report"));
     assert!(md.contains(&expected_key));
+    assert!(
+        md.contains(&format!("| Pass^{} Runs |", base_pack.trials)),
+        "md={md}"
+    );
     let out_json = dir.join("trend_out.json");
     export_bench_trend_report(&trend, &out_json, BenchReportFormat::Json).expect("export json");
     let reloaded: BenchTrendReport =
         serde_json::from_str(&fs::read_to_string(&out_json).unwrap()).expect("reload trend");
     assert_eq!(reloaded, trend);
+    let out_md = dir.join("trend_out.md");
+    export_bench_trend_report(&trend, &out_md, BenchReportFormat::Markdown).expect("export md");
+    assert_eq!(fs::read_to_string(&out_md).unwrap(), md);
 
     // Fail closed on mixed Pack + Suite reports
     let suite_path = dir.join("suite_only.json");
@@ -263,7 +295,26 @@ fn binary_bench_trend_supports_json_markdown_export_collision_and_fail_on_flaky(
     assert!(md_stdout.status.success());
     assert!(String::from_utf8_lossy(&md_stdout.stdout).starts_with("## Benchmark Trend Report"));
 
-    // 4. Canonical collision (--out ./suite_r1.json) must fail closed without clobbering
+    // 4. Binary --out *.json export
+    let out_json_cli = dir.join("cli_trend.json");
+    let json_export_run = Command::new(bin)
+        .args([
+            "--bench-trend",
+            s1.to_str().unwrap(),
+            s2.to_str().unwrap(),
+            "--out",
+            out_json_cli.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run --bench-trend --out *.json");
+    assert!(json_export_run.status.success());
+    let exported_cli: BenchTrendReport =
+        serde_json::from_str(&fs::read_to_string(&out_json_cli).unwrap())
+            .expect("parse cli_trend.json");
+    assert_eq!(exported_cli.artifact_kind, TrendArtifactKind::Suite);
+    assert_eq!(exported_cli.flaky_tasks.len(), 1);
+
+    // 5. Canonical collision (--out ./suite_r1.json) must fail closed without clobbering
     let orig = fs::read(&s1).unwrap();
     let dotted = dir.join(".").join("suite_r1.json");
     let collide = Command::new(bin)
@@ -278,6 +329,147 @@ fn binary_bench_trend_supports_json_markdown_export_collision_and_fail_on_flaky(
         .expect("run colliding --bench-trend");
     assert_eq!(collide.status.code(), Some(1));
     assert_eq!(fs::read(&s1).unwrap(), orig);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bench_trend_catches_intra_run_flakiness_avoids_delimiter_collision_and_validates_edge_cases() {
+    let dir = unique_temp_dir("edge_cases");
+    let base_pack: BenchPackReport = serde_json::from_str(
+        &fs::read_to_string("baselines/replay_pack_t2.json").expect("read pack baseline"),
+    )
+    .expect("parse pack baseline");
+
+    // 1. Consistent intra-run flakiness (pass_at_1=true, pass_all=false in ALL runs -> flips=0)
+    let mut intra = base_pack.suites[0].clone();
+    intra.results[0].pass_at_1 = true;
+    intra.results[0].pass_all = false;
+    intra.pass_all_count = intra.pass_all_count.saturating_sub(1);
+    intra.pass_all_pct = (intra.pass_all_count as f64 / intra.total_tasks as f64) * 100.0;
+    intra.category_breakdown.clear();
+    let intra_r1 = dir.join("intra_r1.json");
+    let intra_r2 = dir.join("intra_r2.json");
+    let intra_json = serde_json::to_string_pretty(&intra).unwrap();
+    fs::write(&intra_r1, &intra_json).unwrap();
+    fs::write(&intra_r2, &intra_json).unwrap();
+
+    let intra_trend = analyze_bench_trend_files(&[intra_r1.as_path(), intra_r2.as_path()])
+        .expect("analyze consistent intra-run flaky suite");
+    assert_eq!(intra_trend.flaky_tasks.len(), 1);
+    assert_eq!(intra_trend.flaky_tasks[0].task_id, intra.results[0].id);
+    assert_eq!(intra_trend.flaky_tasks[0].runs_observed, 2);
+    assert_eq!(intra_trend.flaky_tasks[0].pass_at_1_runs, 2);
+    assert_eq!(intra_trend.flaky_tasks[0].pass_all_runs, 0);
+    assert_eq!(intra_trend.flaky_tasks[0].flips, 0);
+
+    // 2. Pack `::` delimiter collision safety: ("a::b", "c") vs ("a", "b::c") stay distinct
+    let mut delim_pack = base_pack.clone();
+    assert!(delim_pack.suites.len() >= 2);
+    delim_pack.suites[0].suite_name = "a::b".to_string();
+    delim_pack.suites[0].results[0].id = "c".to_string();
+    delim_pack.suites[0].results[0].pass_at_1 = false;
+    delim_pack.suites[0].results[0].pass_all = false;
+    delim_pack.suites[0].pass_at_1_count = delim_pack.suites[0].pass_at_1_count.saturating_sub(1);
+    delim_pack.suites[0].pass_at_1_pct = (delim_pack.suites[0].pass_at_1_count as f64
+        / delim_pack.suites[0].total_tasks as f64)
+        * 100.0;
+    delim_pack.suites[0].pass_all_count = delim_pack.suites[0].pass_all_count.saturating_sub(1);
+    delim_pack.suites[0].pass_all_pct = (delim_pack.suites[0].pass_all_count as f64
+        / delim_pack.suites[0].total_tasks as f64)
+        * 100.0;
+    delim_pack.suites[0].category_breakdown.clear();
+    delim_pack.overall_pass_at_1_count = delim_pack.overall_pass_at_1_count.saturating_sub(1);
+    delim_pack.overall_pass_at_1_pct =
+        (delim_pack.overall_pass_at_1_count as f64 / delim_pack.total_tasks as f64) * 100.0;
+    delim_pack.overall_pass_all_count = delim_pack.overall_pass_all_count.saturating_sub(1);
+    delim_pack.overall_pass_all_pct =
+        (delim_pack.overall_pass_all_count as f64 / delim_pack.total_tasks as f64) * 100.0;
+    delim_pack.category_breakdown.clear();
+    delim_pack.suites[1].suite_name = "a".to_string();
+    delim_pack.suites[1].results[0].id = "b::c".to_string();
+    // Both tasks are completely stable across runs (one always fails, one always passes) -> 0 flaky!
+    let d1 = dir.join("delim_r1.json");
+    let d2 = dir.join("delim_r2.json");
+    let delim_json = serde_json::to_string_pretty(&delim_pack).unwrap();
+    fs::write(&d1, &delim_json).unwrap();
+    fs::write(&d2, &delim_json).unwrap();
+    let delim_trend = analyze_bench_trend_files(&[d1.as_path(), d2.as_path()])
+        .expect("analyze delimiter-safe pack");
+    assert!(
+        delim_trend.flaky_tasks.is_empty(),
+        "distinct (suite, id) pairs must not collide: {:?}",
+        delim_trend.flaky_tasks
+    );
+
+    // 3. Task appearing/disappearing across runs: no spurious flips when stable when present
+    let mut shrink = base_pack.suites[0].clone();
+    let dropped_task = shrink.results.pop().expect("at least one task");
+    shrink.total_tasks = shrink.results.len();
+    shrink.pass_at_1_count = shrink.results.iter().filter(|r| r.pass_at_1).count();
+    shrink.pass_all_count = shrink.results.iter().filter(|r| r.pass_all).count();
+    shrink.pass_at_1_pct = (shrink.pass_at_1_count as f64 / shrink.total_tasks as f64) * 100.0;
+    shrink.pass_all_pct = (shrink.pass_all_count as f64 / shrink.total_tasks as f64) * 100.0;
+    shrink.total_vision_tokens = shrink
+        .results
+        .iter()
+        .map(|r| u64::from(r.vision_tokens))
+        .sum();
+    shrink.category_breakdown.clear();
+    let full_suite_path = dir.join("full_suite.json");
+    let shrink_suite_path = dir.join("shrink_suite.json");
+    fs::write(
+        &full_suite_path,
+        serde_json::to_string_pretty(&base_pack.suites[0]).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        &shrink_suite_path,
+        serde_json::to_string_pretty(&shrink).unwrap(),
+    )
+    .unwrap();
+    let appear_trend =
+        analyze_bench_trend_files(&[full_suite_path.as_path(), shrink_suite_path.as_path()])
+            .expect("analyze task disappearance");
+    assert!(
+        appear_trend
+            .flaky_tasks
+            .iter()
+            .all(|ft| ft.task_id != dropped_task.id),
+        "disappearing stable task must not be flagged flaky"
+    );
+
+    // 4. Mismatched trials count rejected
+    let mut diff_trials = base_pack.suites[0].clone();
+    diff_trials.trials = diff_trials.trials.saturating_add(1);
+    let diff_trials_path = dir.join("diff_trials.json");
+    fs::write(
+        &diff_trials_path,
+        serde_json::to_string_pretty(&diff_trials).unwrap(),
+    )
+    .unwrap();
+    let trial_err =
+        analyze_bench_trend_files(&[full_suite_path.as_path(), diff_trials_path.as_path()])
+            .expect_err("mismatched trials must fail");
+    assert!(trial_err.to_string().contains("trial count mismatch"));
+
+    // 5. Duplicate task IDs / invalid invariants rejected
+    let mut dup_suite = base_pack.suites[0].clone();
+    dup_suite.results[1].id = dup_suite.results[0].id.clone();
+    let dup_suite_path = dir.join("dup_suite.json");
+    fs::write(
+        &dup_suite_path,
+        serde_json::to_string_pretty(&dup_suite).unwrap(),
+    )
+    .unwrap();
+    assert!(
+        analyze_bench_trend_files(&[full_suite_path.as_path(), dup_suite_path.as_path()]).is_err()
+    );
+
+    // 6. Direct API rejection of > MAX_TREND_REPORTS
+    let too_many_paths: Vec<&std::path::Path> =
+        vec![full_suite_path.as_path(); MAX_TREND_REPORTS + 1];
+    assert!(analyze_bench_trend_files(&too_many_paths).is_err());
 
     let _ = fs::remove_dir_all(&dir);
 }
