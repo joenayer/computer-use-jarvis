@@ -834,6 +834,7 @@ pub fn compare_bench_pack_reports(
         &category_diffs,
         &removed_categories,
         thresholds,
+        current.trials,
         "pack ",
         &mut regression_reasons,
     );

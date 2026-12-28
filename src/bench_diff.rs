@@ -82,6 +82,11 @@ pub struct RegressionThresholds {
     /// pass@1 stays flat while one category degrades).
     #[serde(default)]
     pub max_category_pass_at_1_drop_pp: Option<f64>,
+    /// Optional maximum allowed drop in any individual category's `pass^K`
+    /// percentage points (catches masked per-category flakiness where `pass@1`
+    /// stays flat while multi-trial reliability degrades).
+    #[serde(default)]
+    pub max_category_pass_all_drop_pp: Option<f64>,
     /// When `true`, treat any category present in the baseline but absent from
     /// the current run as a regression (prevents silent coverage drops).
     #[serde(default)]
@@ -90,6 +95,10 @@ pub struct RegressionThresholds {
     /// the current pack as a regression (prevents dropping overlapping-category suites).
     #[serde(default)]
     pub fail_on_removed_suite: bool,
+    /// When `true`, treat any task present in the baseline suite but absent from
+    /// the current suite as a regression (prevents silent single-task coverage drops).
+    #[serde(default)]
+    pub fail_on_removed_task: bool,
 }
 
 impl Default for RegressionThresholds {
@@ -101,8 +110,10 @@ impl Default for RegressionThresholds {
             max_vision_token_increase: 0,
             max_p95_latency_ratio: None,
             max_category_pass_at_1_drop_pp: None,
+            max_category_pass_all_drop_pp: None,
             fail_on_removed_category: false,
             fail_on_removed_suite: false,
+            fail_on_removed_task: false,
         }
     }
 }
@@ -136,6 +147,13 @@ impl RegressionThresholds {
         {
             return Err(BenchDiffError::InvalidThreshold(
                 "max_category_pass_at_1_drop_pp must be finite in 0.0..=100.0".to_string(),
+            ));
+        }
+        if let Some(cat_all_drop) = self.max_category_pass_all_drop_pp
+            && (!cat_all_drop.is_finite() || !(0.0..=100.0).contains(&cat_all_drop))
+        {
+            return Err(BenchDiffError::InvalidThreshold(
+                "max_category_pass_all_drop_pp must be finite in 0.0..=100.0".to_string(),
             ));
         }
         Ok(())
@@ -512,6 +530,7 @@ pub(crate) fn evaluate_category_regressions(
     category_diffs: &[CategoryBaselineDiff],
     removed_categories: &[String],
     thresholds: &RegressionThresholds,
+    trials: u8,
     scope_prefix: &str,
     reasons: &mut Vec<String>,
 ) {
@@ -523,6 +542,18 @@ pub(crate) fn evaluate_category_regressions(
                     sanitize_markdown_cell(&cdiff.category),
                     -cdiff.pass_at_1_delta_pp,
                     max_drop
+                ));
+            }
+        }
+    }
+    if let Some(max_all_drop) = thresholds.max_category_pass_all_drop_pp {
+        for cdiff in category_diffs {
+            if -cdiff.pass_all_delta_pp > max_all_drop + FLOAT_EPS {
+                reasons.push(format!(
+                    "{scope_prefix}category {} pass^{trials} dropped by {:.2}pp (allowed drop <= {:.2}pp)",
+                    sanitize_markdown_cell(&cdiff.category),
+                    -cdiff.pass_all_delta_pp,
+                    max_all_drop
                 ));
             }
         }
@@ -772,9 +803,18 @@ pub fn compare_bench_reports(
         &category_diffs,
         &removed_categories,
         thresholds,
+        current.trials,
         "",
         &mut regression_reasons,
     );
+    if thresholds.fail_on_removed_task {
+        for task_id in &removed_tasks {
+            regression_reasons.push(format!(
+                "task {} was removed from benchmark results",
+                sanitize_markdown_cell(task_id)
+            ));
+        }
+    }
 
     let regressed = !regression_reasons.is_empty();
     Ok(BenchBaselineDiff {
