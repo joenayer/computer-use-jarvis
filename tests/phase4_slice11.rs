@@ -419,6 +419,7 @@ async fn live_bench_jsonl_loader_runs_official_tasks_and_enforces_security_caps(
             no_l2: false,
             no_l3: false,
             out_path: None,
+            diff_out_path: None,
             report_format: None,
             compare_baseline: None,
             thresholds_file: None,

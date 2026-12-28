@@ -1735,7 +1735,7 @@ pub(crate) fn validate_safe_file_path(path: &Path, label: &str) -> Result<(), St
     Ok(())
 }
 
-fn validate_export_target(path: &Path) -> Result<(), String> {
+pub fn validate_export_target(path: &Path) -> Result<(), String> {
     validate_safe_file_path(path, "export")?;
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {

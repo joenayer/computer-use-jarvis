@@ -8,8 +8,9 @@
 #[cfg(unix)]
 use crate::bench_live::unix_no_follow_nonblock_flags;
 use crate::bench_live::{
-    BenchBreakdownRow, LiveBenchReport, LiveBenchTaskResult, MAX_BENCH_TRIALS,
+    BenchBreakdownRow, BenchReportFormat, LiveBenchReport, LiveBenchTaskResult, MAX_BENCH_TRIALS,
     is_invisible_or_bidi, sanitize_markdown_cell, validate_safe_file_path,
+    write_atomic_export_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -17,7 +18,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::fs::{Metadata, OpenOptions};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Hard cap on baseline JSON report size (4 MiB).
 pub const MAX_BASELINE_REPORT_BYTES: u64 = 4 * 1024 * 1024;
@@ -1246,4 +1247,94 @@ pub fn render_baseline_diff_markdown(diff: &BenchBaselineDiff) -> String {
     append_sanitized_task_list(&mut md, "Added Tasks", &diff.added_tasks);
     append_sanitized_task_list(&mut md, "Removed Tasks", &diff.removed_tasks);
     md
+}
+
+fn strip_cur_dir_components(path: &Path) -> PathBuf {
+    let mut cleaned = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            cleaned.push(comp.as_os_str());
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        cleaned
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_prefix(r"\\?\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
+fn normalize_path_for_collision(path: &Path) -> PathBuf {
+    if let Ok(canonical) = std::fs::canonicalize(path) {
+        return strip_windows_verbatim_prefix(canonical);
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let norm_parent = match std::fs::canonicalize(parent) {
+        Ok(canonical) => strip_windows_verbatim_prefix(canonical),
+        Err(_) => strip_cur_dir_components(parent),
+    };
+    let joined = match path.file_name() {
+        Some(name) => norm_parent.join(name),
+        None => norm_parent,
+    };
+    strip_cur_dir_components(&joined)
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
+    a == b
+        || a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
+/// Ensure an export destination `target` (such as `--diff-out`) does not
+/// resolve to the same file as any of the labeled `others` paths (such as
+/// `--out`, `--compare-baseline`, or `--thresholds-file`).
+pub fn ensure_distinct_export_path(target: &Path, others: &[(&str, &Path)]) -> Result<(), String> {
+    let norm_target = normalize_path_for_collision(target);
+    for (label, other) in others {
+        if target == *other
+            || normalized_paths_equal(&norm_target, &normalize_path_for_collision(other))
+        {
+            return Err(format!(
+                "--diff-out target collides with {label} path; use a distinct output file"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Export a standalone [`BenchBaselineDiff`] atomically as JSON or Markdown.
+pub fn export_baseline_diff(
+    diff: &BenchBaselineDiff,
+    path: &Path,
+    format: BenchReportFormat,
+) -> Result<(), String> {
+    let payload = match format {
+        BenchReportFormat::Json => serde_json::to_string_pretty(diff)
+            .map_err(|err| format!("failed to serialize baseline diff as JSON: {err}"))?,
+        BenchReportFormat::Markdown => render_baseline_diff_markdown(diff)
+            .trim_start_matches('\n')
+            .to_string(),
+    };
+    write_atomic_export_file(path, payload.as_bytes())
 }

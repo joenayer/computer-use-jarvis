@@ -2,18 +2,19 @@ use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
 use computer_use_jarvis::bench_diff::{
-    compare_bench_reports, load_bench_report_file, render_baseline_diff_markdown,
-    resolve_effective_thresholds,
+    compare_bench_reports, ensure_distinct_export_path, export_baseline_diff,
+    load_bench_report_file, render_baseline_diff_markdown, resolve_effective_thresholds,
 };
 use computer_use_jarvis::bench_live::{
     BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, export_bench_report_with_diff,
     filter_external_bench_tasks, load_external_bench_file, render_skydive_markdown,
     resolve_bench_execution_mode, run_external_bench_suite, run_external_bench_suite_live_3layer,
+    validate_export_target,
 };
 use computer_use_jarvis::bench_pack::{
-    compare_bench_pack_reports, export_bench_pack_report_with_diff, load_bench_pack_report_file,
-    render_pack_baseline_diff_markdown, render_pack_markdown, run_bench_pack_live_3layer_filtered,
-    run_bench_pack_replay_filtered,
+    compare_bench_pack_reports, export_bench_pack_report_with_diff, export_pack_baseline_diff,
+    load_bench_pack_report_file, render_pack_baseline_diff_markdown, render_pack_markdown,
+    run_bench_pack_live_3layer_filtered, run_bench_pack_replay_filtered,
 };
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
@@ -39,6 +40,50 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+fn infer_export_format(path: &str, explicit: Option<BenchReportFormat>) -> BenchReportFormat {
+    explicit.unwrap_or_else(|| {
+        let lower = path.to_ascii_lowercase();
+        if lower.ends_with(".md") || lower.ends_with(".markdown") {
+            BenchReportFormat::Markdown
+        } else {
+            BenchReportFormat::Json
+        }
+    })
+}
+
+fn infer_diff_export_format(path: &str, explicit: Option<BenchReportFormat>) -> BenchReportFormat {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        BenchReportFormat::Markdown
+    } else if lower.ends_with(".json") {
+        BenchReportFormat::Json
+    } else {
+        explicit.unwrap_or(BenchReportFormat::Json)
+    }
+}
+
+fn validate_diff_out_distinct(
+    diff_out: Option<&str>,
+    out_path: Option<&str>,
+    compare_baseline: Option<&str>,
+    thresholds_file: Option<&str>,
+) -> Result<(), String> {
+    let Some(target) = diff_out else {
+        return Ok(());
+    };
+    let mut others: Vec<(&str, &Path)> = Vec::with_capacity(3);
+    if let Some(p) = out_path {
+        others.push(("--out", Path::new(p)));
+    }
+    if let Some(p) = compare_baseline {
+        others.push(("--compare-baseline", Path::new(p)));
+    }
+    if let Some(p) = thresholds_file {
+        others.push(("--thresholds-file", Path::new(p)));
+    }
+    ensure_distinct_export_path(Path::new(target), &others)
+}
 
 fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -138,10 +183,10 @@ fn main() -> ExitCode {
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         println!(
-            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--diff-out PATH] [--format json|markdown] [--compare-baseline PATH] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         println!(
-            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-suite] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--diff-out PATH] [--format json|markdown] [--compare-baseline PATH] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-suite] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
@@ -165,6 +210,15 @@ fn main() -> ExitCode {
             eprintln!(
                 "bench-live thresholds policy failed: fail_on_removed_suite is only valid with --bench-pack"
             );
+            return ExitCode::FAILURE;
+        }
+        if let Err(err) = validate_diff_out_distinct(
+            opts.diff_out_path.as_deref(),
+            opts.out_path.as_deref(),
+            opts.compare_baseline.as_deref(),
+            opts.thresholds_file.as_deref(),
+        ) {
+            eprintln!("bench-live diff export failed: {}", sanitize_hud_text(&err));
             return ExitCode::FAILURE;
         }
         let baseline_report = match opts.compare_baseline.as_deref() {
@@ -257,15 +311,14 @@ fn main() -> ExitCode {
             },
             None => None,
         };
+        if let Some(diff_out_path) = opts.diff_out_path.as_deref()
+            && let Err(err) = validate_export_target(Path::new(diff_out_path))
+        {
+            eprintln!("bench-live diff export failed: {}", sanitize_hud_text(&err));
+            return ExitCode::FAILURE;
+        }
         if let Some(out_path) = opts.out_path.as_deref() {
-            let export_fmt = opts.report_format.unwrap_or_else(|| {
-                let lower = out_path.to_ascii_lowercase();
-                if lower.ends_with(".md") || lower.ends_with(".markdown") {
-                    BenchReportFormat::Markdown
-                } else {
-                    BenchReportFormat::Json
-                }
-            });
+            let export_fmt = infer_export_format(out_path, opts.report_format);
             if let Err(err) = export_bench_report_with_diff(
                 &report,
                 baseline_diff.as_ref(),
@@ -273,6 +326,15 @@ fn main() -> ExitCode {
                 export_fmt,
             ) {
                 eprintln!("bench-live export failed: {}", sanitize_hud_text(&err));
+                return ExitCode::FAILURE;
+            }
+        }
+        if let (Some(diff_out_path), Some(diff)) =
+            (opts.diff_out_path.as_deref(), baseline_diff.as_ref())
+        {
+            let diff_fmt = infer_diff_export_format(diff_out_path, opts.report_format);
+            if let Err(err) = export_baseline_diff(diff, Path::new(diff_out_path), diff_fmt) {
+                eprintln!("bench-live diff export failed: {}", sanitize_hud_text(&err));
                 return ExitCode::FAILURE;
             }
         }
@@ -367,6 +429,15 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if let Err(err) = validate_diff_out_distinct(
+            opts.diff_out_path.as_deref(),
+            opts.out_path.as_deref(),
+            opts.compare_baseline.as_deref(),
+            opts.thresholds_file.as_deref(),
+        ) {
+            eprintln!("bench-pack diff export failed: {}", sanitize_hud_text(&err));
+            return ExitCode::FAILURE;
+        }
         let baseline_pack = match opts.compare_baseline.as_deref() {
             Some(path) => match load_bench_pack_report_file(Path::new(path)) {
                 Ok(pack) => Some(pack),
@@ -448,15 +519,14 @@ fn main() -> ExitCode {
             }
             None => None,
         };
+        if let Some(diff_out_path) = opts.diff_out_path.as_deref()
+            && let Err(err) = validate_export_target(Path::new(diff_out_path))
+        {
+            eprintln!("bench-pack diff export failed: {}", sanitize_hud_text(&err));
+            return ExitCode::FAILURE;
+        }
         if let Some(out_path) = opts.out_path.as_deref() {
-            let export_fmt = opts.report_format.unwrap_or_else(|| {
-                let lower = out_path.to_ascii_lowercase();
-                if lower.ends_with(".md") || lower.ends_with(".markdown") {
-                    BenchReportFormat::Markdown
-                } else {
-                    BenchReportFormat::Json
-                }
-            });
+            let export_fmt = infer_export_format(out_path, opts.report_format);
             if let Err(err) = export_bench_pack_report_with_diff(
                 &pack,
                 baseline_diff.as_ref(),
@@ -464,6 +534,15 @@ fn main() -> ExitCode {
                 export_fmt,
             ) {
                 eprintln!("bench-pack export failed: {}", sanitize_hud_text(&err));
+                return ExitCode::FAILURE;
+            }
+        }
+        if let (Some(diff_out_path), Some(diff)) =
+            (opts.diff_out_path.as_deref(), baseline_diff.as_ref())
+        {
+            let diff_fmt = infer_diff_export_format(diff_out_path, opts.report_format);
+            if let Err(err) = export_pack_baseline_diff(diff, Path::new(diff_out_path), diff_fmt) {
+                eprintln!("bench-pack diff export failed: {}", sanitize_hud_text(&err));
                 return ExitCode::FAILURE;
             }
         }
