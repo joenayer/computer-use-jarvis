@@ -82,6 +82,14 @@ pub struct RegressionThresholds {
     /// pass@1 stays flat while one category degrades).
     #[serde(default)]
     pub max_category_pass_at_1_drop_pp: Option<f64>,
+    /// When `true`, treat any category present in the baseline but absent from
+    /// the current run as a regression (prevents silent coverage drops).
+    #[serde(default)]
+    pub fail_on_removed_category: bool,
+    /// When `true`, treat any suite present in the baseline pack but absent from
+    /// the current pack as a regression (prevents dropping overlapping-category suites).
+    #[serde(default)]
+    pub fail_on_removed_suite: bool,
 }
 
 impl Default for RegressionThresholds {
@@ -93,6 +101,8 @@ impl Default for RegressionThresholds {
             max_vision_token_increase: 0,
             max_p95_latency_ratio: None,
             max_category_pass_at_1_drop_pp: None,
+            fail_on_removed_category: false,
+            fail_on_removed_suite: false,
         }
     }
 }
@@ -161,6 +171,10 @@ pub struct BenchBaselineDiff {
     pub transport_errors_delta: i128,
     #[serde(default)]
     pub category_diffs: Vec<CategoryBaselineDiff>,
+    #[serde(default)]
+    pub added_categories: Vec<String>,
+    #[serde(default)]
+    pub removed_categories: Vec<String>,
     pub newly_failing_tasks: Vec<String>,
     pub newly_passing_tasks: Vec<String>,
     #[serde(default)]
@@ -457,7 +471,7 @@ pub(crate) fn derive_category_rows_from_report(report: &LiveBenchReport) -> Vec<
 pub(crate) fn compute_category_diffs(
     baseline_rows: &[BenchBreakdownRow],
     current_rows: &[BenchBreakdownRow],
-) -> Vec<CategoryBaselineDiff> {
+) -> (Vec<CategoryBaselineDiff>, Vec<String>, Vec<String>) {
     let base_map: BTreeMap<&str, &BenchBreakdownRow> = baseline_rows
         .iter()
         .map(|r| (r.label.as_str(), r))
@@ -465,6 +479,8 @@ pub(crate) fn compute_category_diffs(
     let curr_map: BTreeMap<&str, &BenchBreakdownRow> =
         current_rows.iter().map(|r| (r.label.as_str(), r)).collect();
     let mut diffs = Vec::new();
+    let mut added_categories = Vec::new();
+    let mut removed_categories = Vec::new();
     for (cat, base) in &base_map {
         if let Some(curr) = curr_map.get(cat) {
             diffs.push(CategoryBaselineDiff {
@@ -480,27 +496,42 @@ pub(crate) fn compute_category_diffs(
                 vision_tokens_delta: i128::from(curr.vision_tokens)
                     - i128::from(base.vision_tokens),
             });
+        } else {
+            removed_categories.push((*cat).to_string());
         }
     }
-    diffs
+    for cat in curr_map.keys() {
+        if !base_map.contains_key(cat) {
+            added_categories.push((*cat).to_string());
+        }
+    }
+    (diffs, added_categories, removed_categories)
 }
 
 pub(crate) fn evaluate_category_regressions(
     category_diffs: &[CategoryBaselineDiff],
+    removed_categories: &[String],
     thresholds: &RegressionThresholds,
     scope_prefix: &str,
     reasons: &mut Vec<String>,
 ) {
-    let Some(max_drop) = thresholds.max_category_pass_at_1_drop_pp else {
-        return;
-    };
-    for cdiff in category_diffs {
-        if -cdiff.pass_at_1_delta_pp > max_drop + FLOAT_EPS {
+    if let Some(max_drop) = thresholds.max_category_pass_at_1_drop_pp {
+        for cdiff in category_diffs {
+            if -cdiff.pass_at_1_delta_pp > max_drop + FLOAT_EPS {
+                reasons.push(format!(
+                    "{scope_prefix}category {} pass@1 dropped by {:.2}pp (allowed drop <= {:.2}pp)",
+                    sanitize_markdown_cell(&cdiff.category),
+                    -cdiff.pass_at_1_delta_pp,
+                    max_drop
+                ));
+            }
+        }
+    }
+    if thresholds.fail_on_removed_category {
+        for cat in removed_categories {
             reasons.push(format!(
-                "{scope_prefix}category {} pass@1 dropped by {:.2}pp (allowed drop <= {:.2}pp)",
-                sanitize_markdown_cell(&cdiff.category),
-                -cdiff.pass_at_1_delta_pp,
-                max_drop
+                "{scope_prefix}category {} was removed from benchmark results",
+                sanitize_markdown_cell(cat)
             ));
         }
     }
@@ -510,29 +541,32 @@ pub(crate) fn append_category_diffs_markdown(
     md: &mut String,
     trials: u8,
     category_diffs: &[CategoryBaselineDiff],
+    added_categories: &[String],
+    removed_categories: &[String],
 ) {
-    if category_diffs.is_empty() {
-        return;
-    }
-    let _ = writeln!(md, "\n### Per-Category Deltas\n");
-    let _ = writeln!(
-        md,
-        "| Category | Tasks (Base -> Curr) | Pass@1 Delta | Pass^{trials} Delta | p95 Delta | Vision Delta |"
-    );
-    let _ = writeln!(md, "| --- | ---: | ---: | ---: | ---: | ---: |");
-    for cdiff in category_diffs {
+    if !category_diffs.is_empty() {
+        let _ = writeln!(md, "\n### Per-Category Deltas\n");
         let _ = writeln!(
             md,
-            "| {} | {} -> {} | {:+.2}pp | {:+.2}pp | {:+}us | {:+} |",
-            sanitize_markdown_cell(&cdiff.category),
-            cdiff.baseline_tasks,
-            cdiff.current_tasks,
-            cdiff.pass_at_1_delta_pp,
-            cdiff.pass_all_delta_pp,
-            cdiff.p95_latency_delta_us,
-            cdiff.vision_tokens_delta,
+            "| Category | Tasks (Base -> Curr) | Pass@1 Delta | Pass^{trials} Delta | p95 Delta | Vision Delta |"
         );
+        let _ = writeln!(md, "| --- | ---: | ---: | ---: | ---: | ---: |");
+        for cdiff in category_diffs {
+            let _ = writeln!(
+                md,
+                "| {} | {} -> {} | {:+.2}pp | {:+.2}pp | {:+}us | {:+} |",
+                sanitize_markdown_cell(&cdiff.category),
+                cdiff.baseline_tasks,
+                cdiff.current_tasks,
+                cdiff.pass_at_1_delta_pp,
+                cdiff.pass_all_delta_pp,
+                cdiff.p95_latency_delta_us,
+                cdiff.vision_tokens_delta,
+            );
+        }
     }
+    append_sanitized_task_list(md, "Added Categories", added_categories);
+    append_sanitized_task_list(md, "Removed Categories", removed_categories);
 }
 
 pub(crate) fn read_bounded_baseline_bytes(path: &Path) -> Result<Vec<u8>, BenchDiffError> {
@@ -732,8 +766,15 @@ pub fn compare_bench_reports(
 
     let base_cat_rows = derive_category_rows_from_report(baseline);
     let curr_cat_rows = derive_category_rows_from_report(current);
-    let category_diffs = compute_category_diffs(&base_cat_rows, &curr_cat_rows);
-    evaluate_category_regressions(&category_diffs, thresholds, "", &mut regression_reasons);
+    let (category_diffs, added_categories, removed_categories) =
+        compute_category_diffs(&base_cat_rows, &curr_cat_rows);
+    evaluate_category_regressions(
+        &category_diffs,
+        &removed_categories,
+        thresholds,
+        "",
+        &mut regression_reasons,
+    );
 
     let regressed = !regression_reasons.is_empty();
     Ok(BenchBaselineDiff {
@@ -749,6 +790,8 @@ pub fn compare_bench_reports(
         safety_blocks_delta,
         transport_errors_delta,
         category_diffs,
+        added_categories,
+        removed_categories,
         newly_failing_tasks,
         newly_passing_tasks,
         newly_failing_pass_at_1_tasks,
@@ -813,7 +856,13 @@ pub fn render_baseline_diff_markdown(diff: &BenchBaselineDiff) -> String {
         diff.transport_errors_delta
     ));
 
-    append_category_diffs_markdown(&mut md, diff.current_trials, &diff.category_diffs);
+    append_category_diffs_markdown(
+        &mut md,
+        diff.current_trials,
+        &diff.category_diffs,
+        &diff.added_categories,
+        &diff.removed_categories,
+    );
 
     if !diff.regression_reasons.is_empty() {
         md.push_str("\n### Regression Reasons\n\n");

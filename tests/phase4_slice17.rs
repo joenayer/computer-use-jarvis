@@ -194,6 +194,8 @@ fn compare_bench_reports_flags_regressions_across_all_thresholds() {
         max_vision_token_increase: 0,
         max_p95_latency_ratio: Some(2.0),
         max_category_pass_at_1_drop_pp: None,
+        fail_on_removed_category: false,
+        fail_on_removed_suite: false,
     };
     let diff = compare_bench_reports(&baseline, &current, &thresholds).expect("compare reports");
     assert!(diff.regressed);

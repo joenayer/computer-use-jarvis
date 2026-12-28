@@ -68,6 +68,8 @@ fn cli_parses_bench_pack_baseline_and_thresholds_and_rejects_duplicate_booleans(
             max_vision_token_increase: 8,
             max_p95_latency_ratio: Some(1.75),
             max_category_pass_at_1_drop_pp: None,
+            fail_on_removed_category: false,
+            fail_on_removed_suite: false,
         }
     );
 
