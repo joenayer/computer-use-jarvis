@@ -26,6 +26,21 @@ pub const LINUX_SYN_DROPPED: u16 = 3;
 /// Linux `EV_KEY` event type constant.
 pub const LINUX_EV_KEY: u16 = 1;
 
+/// Standard Linux `input-event-codes.h` scancode for `KEY_ESC`.
+pub const LINUX_KEY_ESC: u16 = 1;
+
+/// Standard Linux `input-event-codes.h` scancode for `KEY_LEFTCTRL`.
+pub const LINUX_KEY_LEFTCTRL: u16 = 29;
+
+/// Standard Linux `input-event-codes.h` scancode for `KEY_LEFTSHIFT`.
+pub const LINUX_KEY_LEFTSHIFT: u16 = 42;
+
+/// Standard Linux `input-event-codes.h` scancode for `KEY_LEFTALT`.
+pub const LINUX_KEY_LEFTALT: u16 = 56;
+
+/// Standard Linux `input-event-codes.h` scancode for `KEY_SPACE`.
+pub const LINUX_KEY_SPACE: u16 = 57;
+
 /// Maximum accepted byte length for a cross-platform key-event token line.
 pub const MAX_KEY_EVENT_LINE_BYTES: usize = 256;
 
@@ -151,14 +166,9 @@ impl LinuxEvdevKeyDecoder {
         mods.into_iter().collect()
     }
 
-    /// Process a decoded [`LinuxInputEvent`] and feed any resulting
-    /// [`RawKeyEvent`] into `router`.
-    pub fn process_event(
-        &mut self,
-        ev: &LinuxInputEvent,
-        now: Instant,
-        router: &mut GlobalHotkeyRouter,
-    ) -> Option<HotkeyEvent> {
+    /// Decode a [`LinuxInputEvent`] into a [`RawKeyEvent`], updating tracked
+    /// modifier scancodes and automatically resetting on `SYN_DROPPED`.
+    pub fn decode_raw_event(&mut self, ev: &LinuxInputEvent, now: Instant) -> Option<RawKeyEvent> {
         if ev.event_type == LINUX_EV_SYN && ev.code == LINUX_SYN_DROPPED {
             self.reset();
             return None;
@@ -187,16 +197,27 @@ impl LinuxEvdevKeyDecoder {
                     2 => (true, true),
                     _ => return None,
                 };
-                let raw = RawKeyEvent {
+                Some(RawKeyEvent {
                     key,
                     modifiers: self.active_modifiers(),
                     pressed,
                     is_repeat,
                     at: now,
-                };
-                router.process_raw(raw)
+                })
             }
         }
+    }
+
+    /// Process a decoded [`LinuxInputEvent`] and feed any resulting
+    /// [`RawKeyEvent`] into `router`.
+    pub fn process_event(
+        &mut self,
+        ev: &LinuxInputEvent,
+        now: Instant,
+        router: &mut GlobalHotkeyRouter,
+    ) -> Option<HotkeyEvent> {
+        let raw = self.decode_raw_event(ev, now)?;
+        router.process_raw(raw)
     }
 }
 

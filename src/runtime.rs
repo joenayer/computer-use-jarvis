@@ -2,6 +2,7 @@
 //! HUD sink, and end-to-end `JarvisDaemon` runner wired to real `rmcp`
 //! Streamable HTTP and live L2 SSE streaming.
 
+use crate::bench_live::BenchExecutionMode;
 use crate::daemon::{
     DEFAULT_CONFIRMATION_TTL_MS, DEFAULT_MAX_L2_ACTIONS_PER_TURN, DaemonConfig, DaemonMetrics,
     DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, LiveL2RilPlanner, McpContextProvider,
@@ -9,7 +10,10 @@ use crate::daemon::{
 };
 use crate::live_session::{LiveSessionConfig, LiveVoicePipeline};
 use crate::orchestrator::{JarvisOrchestrator, OrchestratorConfig};
-use jarvis_audio_stt::capture::{AudioCaptureConfig, PcmFrame, ScriptedMicSource};
+use jarvis_audio_stt::capture::{
+    AudioCaptureConfig, AudioCaptureError, PcmFrame, ScriptedMicSource,
+};
+use jarvis_audio_stt::native_mic::Pcm16StreamCapture;
 use jarvis_audio_stt::streaming_stt::{StreamingSttConfig, StreamingSttSession};
 use jarvis_audio_stt::{ModelProfile, SttBackend, TranscriptEvent, VadEndpointer};
 use jarvis_context_router_mcp::l2_live::{L2ClientConfig, L2LiveClient};
@@ -19,10 +23,15 @@ use jarvis_context_router_mcp::mcp_client::{
 use jarvis_context_router_mcp::url_resolver::validate_mcp_endpoint_url;
 use jarvis_context_router_mcp::{McpEndpointConfig, McpToolCall};
 use jarvis_hotkey_abort::global_hotkey::{
-    GlobalHotkeyRouter, HotkeyBinding, RawKeyEvent, VirtualHotkeyDriver,
+    GlobalHotkeyRouter, HotkeyBinding, KeyCode, RawKeyEvent, VirtualHotkeyDriver,
+};
+use jarvis_hotkey_abort::native_driver::{
+    LINUX_INPUT_EVENT_SIZE_64, LinuxEvdevKeyDecoder, MAX_KEY_EVENT_LINE_BYTES,
+    decode_linux_input_event_64, parse_key_event_token_line,
 };
 use jarvis_hotkey_abort::{AbortSignal, SharedAbortLatch};
 use jarvis_hud_overlay::dodge::{HudAnchor, HudLayout, ScreenRect};
+use jarvis_hud_overlay::native_hud::{HudOutputMode, NativeHudDriver};
 use jarvis_hud_overlay::surface::{DpiScale, ManagedHudOverlay, sanitize_hud_text};
 use jarvis_hud_overlay::{HudSink, HudState, LatencyTelemetry};
 use serde::{Deserialize, Serialize};
@@ -61,6 +70,9 @@ pub struct DaemonCliOptions {
     pub no_l2: bool,
     pub json_hud: bool,
     pub stdin_voice: bool,
+    pub native_mic: bool,
+    pub native_hotkey: bool,
+    pub native_hud: bool,
 }
 
 impl Default for DaemonCliOptions {
@@ -73,6 +85,9 @@ impl Default for DaemonCliOptions {
             no_l2: false,
             json_hud: false,
             stdin_voice: false,
+            native_mic: false,
+            native_hotkey: false,
+            native_hud: false,
         }
     }
 }
@@ -83,6 +98,7 @@ pub struct BenchLiveCliOptions {
     pub suite_path: String,
     pub trials: u8,
     pub json_output: bool,
+    pub execution_mode: Option<BenchExecutionMode>,
 }
 
 /// Top-level CLI command parsed from process arguments.
@@ -128,6 +144,7 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         suite_path: first.clone(),
         trials: 3,
         json_output: false,
+        execution_mode: None,
     };
     let mut idx = 1usize;
     while idx < args.len() {
@@ -147,6 +164,22 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
             }
             "--json" => {
                 opts.json_output = true;
+            }
+            "--live-mcp" => {
+                if opts.execution_mode == Some(BenchExecutionMode::Replay) {
+                    return Err(CliError(
+                        "cannot combine --live-mcp and --replay".to_string(),
+                    ));
+                }
+                opts.execution_mode = Some(BenchExecutionMode::LiveMcp);
+            }
+            "--replay" => {
+                if opts.execution_mode == Some(BenchExecutionMode::LiveMcp) {
+                    return Err(CliError(
+                        "cannot combine --live-mcp and --replay".to_string(),
+                    ));
+                }
+                opts.execution_mode = Some(BenchExecutionMode::Replay);
             }
             unknown => {
                 return Err(CliError(format!("unknown --bench-live flag: {unknown}")));
@@ -209,9 +242,18 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliOptions, CliError> {
             "--no-l2" => opts.no_l2 = true,
             "--json-hud" => opts.json_hud = true,
             "--stdin-voice" => opts.stdin_voice = true,
+            "--native-mic" => opts.native_mic = true,
+            "--native-hotkey" => opts.native_hotkey = true,
+            "--native-hud" => opts.native_hud = true,
             other => return Err(CliError(format!("unknown --daemon flag: {other}"))),
         }
         idx = idx.saturating_add(1);
+    }
+
+    if opts.stdin_voice && opts.native_mic {
+        return Err(CliError(
+            "cannot combine --stdin-voice and --native-mic".to_string(),
+        ));
     }
 
     // Validate daemon bounds up front.
@@ -308,6 +350,9 @@ impl DaemonRuntimeConfig {
         }
         if self.cli.max_turns == Some(0) {
             return Err("max_turns must be >= 1".to_string());
+        }
+        if self.cli.stdin_voice && self.cli.native_mic {
+            return Err("cannot combine --stdin-voice and --native-mic".to_string());
         }
         HotkeyBinding::parse(&self.cli.ptt_chord)
             .map_err(|err| format!("invalid ptt_chord '{}': {err}", self.cli.ptt_chord))?;
@@ -636,11 +681,8 @@ where
 
     let mut daemon = JarvisDaemon::new(pipeline, planner, cfg.daemon);
     let mut ctx_provider = McpContextProvider::new(SharedRmcpTransport(Arc::clone(&client)));
-    let mut jsonl_sink = if cfg.cli.json_hud {
-        Some(JsonlHudSink::new(hud_writer))
-    } else {
-        None
-    };
+    let mut hud_output =
+        RuntimeHudOutput::from_cli(cfg.cli.native_hud, cfg.cli.json_hud, hud_writer);
 
     // Move blocking `BufRead::read_until` off Tokio worker threads onto a
     // dedicated OS reader thread so `Ctrl+C` / `shutdown_notify` wakes
@@ -735,18 +777,343 @@ where
         let outcome = daemon.step_tick_live(&mut ctx_provider, now_ms).await?;
         turns_executed = turns_executed.saturating_add(1);
 
-        if let Some(sink) = jsonl_sink.as_mut() {
-            let hud = daemon.pipeline().hud();
-            for frame in hud.frames_since(last_hud_total) {
-                sink.render(&frame.state, frame.telemetry.as_ref());
-            }
-            last_hud_total = hud.total_recorded();
+        let hud = daemon.pipeline().hud();
+        for frame in hud.frames_since(last_hud_total) {
+            hud_output.render(&frame.state, frame.telemetry.as_ref());
         }
+        last_hud_total = hud.total_recorded();
 
         if matches!(outcome, DaemonTurnOutcome::Aborted { .. }) {
             break ShutdownReason::Aborted;
         }
     };
+
+    Ok(DaemonRunSummary {
+        turns_executed,
+        metrics: daemon.metrics().clone(),
+        shutdown_reason,
+    })
+}
+
+enum RuntimeHudOutput<W: Write + Send> {
+    None,
+    Jsonl(JsonlHudSink<W>),
+    Native(Box<NativeHudDriver<W>>),
+}
+
+impl<W: Write + Send> RuntimeHudOutput<W> {
+    fn from_cli(native_hud: bool, json_hud: bool, writer: W) -> Self {
+        if native_hud {
+            let layout = default_daemon_hud_layout();
+            let mode = if json_hud {
+                HudOutputMode::JsonlIpc
+            } else {
+                HudOutputMode::TerminalStatusBar
+            };
+            Self::Native(Box::new(NativeHudDriver::new(
+                layout,
+                DpiScale::default(),
+                writer,
+                mode,
+            )))
+        } else if json_hud {
+            Self::Jsonl(JsonlHudSink::new(writer))
+        } else {
+            Self::None
+        }
+    }
+
+    fn render(&mut self, state: &HudState, telemetry: Option<&LatencyTelemetry>) {
+        match self {
+            Self::None => {}
+            Self::Jsonl(sink) => sink.render(state, telemetry),
+            Self::Native(driver) => driver.render(state, telemetry),
+        }
+    }
+}
+
+fn default_daemon_hud_layout() -> HudLayout {
+    HudLayout::new(
+        ScreenRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        },
+        320,
+        44,
+        16,
+        HudAnchor::BottomRight,
+    )
+}
+
+/// Source of native OS hotkey events fed into [`run_native_daemon_with_drivers`].
+pub enum NativeHotkeyEventStream<H> {
+    /// Raw 24-byte 64-bit Linux `evdev` `struct input_event` byte stream.
+    EvdevBytes(H),
+    /// Cross-platform line-delimited key-event protocol (`DOWN Alt+Space`, `UP Escape`).
+    LineProtocol(H),
+}
+
+fn read_all_native_hotkey_events<H: BufRead>(
+    stream: NativeHotkeyEventStream<H>,
+    start_instant: Instant,
+) -> Result<Vec<RawKeyEvent>, String> {
+    let mut events = Vec::new();
+    match stream {
+        NativeHotkeyEventStream::EvdevBytes(mut reader) => {
+            let mut decoder = LinuxEvdevKeyDecoder::new();
+            let mut base_us: Option<i128> = None;
+            let mut buf = [0u8; LINUX_INPUT_EVENT_SIZE_64];
+            loop {
+                match reader.read_exact(&mut buf) {
+                    Ok(()) => {
+                        let ev = decode_linux_input_event_64(&buf);
+                        let ts_us = i128::from(ev.tv_sec)
+                            .saturating_mul(1_000_000)
+                            .saturating_add(i128::from(ev.tv_usec));
+                        let origin = *base_us.get_or_insert(ts_us);
+                        let delta_us = ts_us.saturating_sub(origin).max(0);
+                        let delta_u64 = u64::try_from(delta_us).unwrap_or(u64::MAX);
+                        let at = start_instant + Duration::from_micros(delta_u64);
+                        if let Some(raw) = decoder.decode_raw_event(&ev, at) {
+                            events.push(raw);
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+                    Err(err) => return Err(format!("failed reading evdev hotkey stream: {err}")),
+                }
+            }
+        }
+        NativeHotkeyEventStream::LineProtocol(mut reader) => {
+            let mut step: u64 = 0;
+            loop {
+                let mut raw = Vec::new();
+                let mut limited = reader
+                    .by_ref()
+                    .take((MAX_KEY_EVENT_LINE_BYTES as u64).saturating_add(1));
+                let n = limited
+                    .read_until(b'\n', &mut raw)
+                    .map_err(|err| format!("failed reading hotkey line stream: {err}"))?;
+                if n == 0 {
+                    break;
+                }
+                if raw.len() > MAX_KEY_EVENT_LINE_BYTES {
+                    return Err(format!(
+                        "hotkey line exceeded {MAX_KEY_EVENT_LINE_BYTES} byte limit"
+                    ));
+                }
+                let line = String::from_utf8(raw)
+                    .map_err(|err| format!("hotkey line is not valid UTF-8: {err}"))?;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                step = step.saturating_add(1);
+                let at = start_instant + Duration::from_millis(step.saturating_mul(40));
+                if let Some(mut parsed) = parse_key_event_token_line(trimmed)
+                    .map_err(|err| format!("invalid hotkey event line '{trimmed}': {err}"))?
+                {
+                    parsed.at = at;
+                    events.push(parsed);
+                }
+            }
+        }
+    }
+    Ok(events)
+}
+
+/// Connect to the configured MCP server (and optional L2 SSE planner) and run
+/// [`JarvisDaemon`] directly wired to native PCM16 audio capture
+/// ([`Pcm16StreamCapture`]), native OS hotkey decoding
+/// ([`NativeHotkeyEventStream`]), a real [`SttBackend`], and [`NativeHudDriver`].
+pub async fn run_native_daemon_with_drivers<R, H, S, W>(
+    cfg: &DaemonRuntimeConfig,
+    mut pcm_capture: Pcm16StreamCapture<R>,
+    hotkey_stream: NativeHotkeyEventStream<H>,
+    stt_backend: S,
+    hud_writer: W,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) -> Result<DaemonRunSummary, String>
+where
+    R: Read + Send,
+    H: BufRead + Send + 'static,
+    S: SttBackend + Send,
+    W: Write + Send,
+{
+    cfg.validate()?;
+    if !cfg.cli.native_mic {
+        return Err("run_native_daemon_with_drivers requires --native-mic".to_string());
+    }
+
+    let mcp_url = cfg
+        .endpoint
+        .mcp_url
+        .as_deref()
+        .ok_or_else(|| "JARVIS_MCP_URL is unset".to_string())?;
+    let connect_opts = RmcpConnectOptions {
+        auth_token: cfg.endpoint.mcp_auth_token.clone(),
+        ..RmcpConnectOptions::default()
+    };
+
+    let client = Arc::new(
+        RmcpStreamableClient::connect_with_options(mcp_url, connect_opts)
+            .await
+            .map_err(|err| format!("failed to connect MCP server: {err}"))?,
+    );
+
+    let planner = if !cfg.cli.no_l2
+        && let Some(l2_url) = cfg
+            .endpoint
+            .l2_endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        let mut l2_cfg = L2ClientConfig::new(l2_url, &cfg.endpoint.l2_model)
+            .map_err(|err| format!("failed to configure L2 client: {err}"))?;
+        if let Some(key) = cfg.endpoint.l2_api_key.as_deref() {
+            l2_cfg = l2_cfg
+                .with_api_key(key)
+                .map_err(|err| format!("invalid JARVIS_L2_API_KEY: {err}"))?;
+        }
+        let l2_client = L2LiveClient::connect(l2_cfg)
+            .await
+            .map_err(|err| format!("failed to initialize L2 client: {err}"))?;
+        RuntimeL2Planner::Live(LiveL2RilPlanner::new(l2_client))
+    } else {
+        RuntimeL2Planner::Noop(NoopL2RilPlanner)
+    };
+
+    let binding = HotkeyBinding::parse(&cfg.cli.ptt_chord)
+        .map_err(|err| format!("invalid ptt_chord: {err}"))?;
+    let latch = SharedAbortLatch::new(Duration::from_millis(400));
+
+    let hud_overlay = ManagedHudOverlay::new(default_daemon_hud_layout(), DpiScale::default());
+    let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
+        SharedRmcpTransport(Arc::clone(&client)),
+        hud_overlay,
+        OrchestratorConfig::default(),
+        latch.clone(),
+    );
+    let hotkey_router = GlobalHotkeyRouter::with_shared_latch(binding.clone(), latch);
+    let stt_session = StreamingSttSession::new(
+        stt_backend,
+        VadEndpointer::new(0.01, 1),
+        StreamingSttConfig::default(),
+    )?;
+    let mic = ScriptedMicSource::new("native-mic", AudioCaptureConfig::default(), Vec::new());
+    let driver = VirtualHotkeyDriver::default();
+    let pipeline = LiveVoicePipeline::new(
+        driver,
+        hotkey_router,
+        mic,
+        stt_session,
+        orchestrator,
+        LiveSessionConfig::default(),
+    );
+
+    let mut daemon = JarvisDaemon::new(pipeline, planner, cfg.daemon);
+    let mut ctx_provider = McpContextProvider::new(SharedRmcpTransport(Arc::clone(&client)));
+    let mut hud_output =
+        RuntimeHudOutput::from_cli(cfg.cli.native_hud, cfg.cli.json_hud, hud_writer);
+
+    let start_instant = Instant::now();
+    let hotkey_events = tokio::task::spawn_blocking(move || {
+        read_all_native_hotkey_events(hotkey_stream, start_instant)
+    })
+    .await
+    .map_err(|err| format!("native hotkey reader task failed: {err}"))??;
+
+    let mut last_hud_total: u64 = 0;
+    let mut turns_executed = 0usize;
+    let mut pending_events = 0usize;
+    let mut escape_presses_in_batch = 0usize;
+    let mut shutdown_reason = ShutdownReason::InputEof;
+
+    for raw in hotkey_events {
+        if shutdown.load(Ordering::Acquire) {
+            shutdown_reason = ShutdownReason::SignalRequested;
+            break;
+        }
+        if let Some(limit) = cfg.cli.max_turns
+            && turns_executed >= limit
+        {
+            shutdown_reason = ShutdownReason::MaxTurnsReached;
+            break;
+        }
+
+        let is_ptt_release = !raw.pressed && raw.key == binding.key;
+        let is_esc_press = raw.pressed && raw.key == KeyCode::Escape;
+        if is_esc_press {
+            escape_presses_in_batch = escape_presses_in_batch.saturating_add(1);
+        }
+
+        daemon.pipeline_mut().hotkey_driver_mut().push_raw(raw);
+        pending_events = pending_events.saturating_add(1);
+
+        let should_flush_turn = is_ptt_release || escape_presses_in_batch >= 2;
+        if !should_flush_turn {
+            continue;
+        }
+
+        if is_ptt_release {
+            let frames = match pcm_capture.read_frames_until(2, || shutdown.load(Ordering::Acquire))
+            {
+                Ok(frames) => frames,
+                Err(AudioCaptureError::Aborted) => {
+                    shutdown_reason = ShutdownReason::SignalRequested;
+                    break;
+                }
+                Err(err) => return Err(format!("native mic capture failed: {err}")),
+            };
+            for frame in frames {
+                daemon.pipeline_mut().mic_mut().push_frame(frame);
+            }
+        }
+
+        let outcome = tokio::select! {
+            biased;
+            () = shutdown_notify.notified() => {
+                shutdown_reason = ShutdownReason::SignalRequested;
+                break;
+            }
+            res = daemon.step_tick_live(&mut ctx_provider, current_epoch_ms()) => res?,
+        };
+        pending_events = 0;
+        escape_presses_in_batch = 0;
+        turns_executed = turns_executed.saturating_add(1);
+
+        let hud = daemon.pipeline().hud();
+        for frame in hud.frames_since(last_hud_total) {
+            hud_output.render(&frame.state, frame.telemetry.as_ref());
+        }
+        last_hud_total = hud.total_recorded();
+
+        if matches!(outcome, DaemonTurnOutcome::Aborted { .. }) {
+            shutdown_reason = ShutdownReason::Aborted;
+            break;
+        }
+    }
+
+    // Flush any trailing unsubmitted hotkey batch before exiting cleanly.
+    if pending_events > 0
+        && shutdown_reason == ShutdownReason::InputEof
+        && !shutdown.load(Ordering::Acquire)
+        && cfg.cli.max_turns.is_none_or(|limit| turns_executed < limit)
+    {
+        let outcome = daemon
+            .step_tick_live(&mut ctx_provider, current_epoch_ms())
+            .await?;
+        turns_executed = turns_executed.saturating_add(1);
+        let hud = daemon.pipeline().hud();
+        for frame in hud.frames_since(last_hud_total) {
+            hud_output.render(&frame.state, frame.telemetry.as_ref());
+        }
+        if matches!(outcome, DaemonTurnOutcome::Aborted { .. }) {
+            shutdown_reason = ShutdownReason::Aborted;
+        }
+    }
 
     Ok(DaemonRunSummary {
         turns_executed,

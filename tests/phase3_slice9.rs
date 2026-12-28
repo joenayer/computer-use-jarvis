@@ -259,6 +259,7 @@ fn cli_parser_and_runtime_config_validate_flags_and_never_leak_secrets() {
             no_l2: true,
             json_hud: true,
             stdin_voice: true,
+            ..DaemonCliOptions::default()
         })
     );
 
@@ -701,6 +702,7 @@ async fn live_daemon_runner_executes_end_to_end_over_rmcp_and_l2_sse_with_stdin_
             no_l2: false,
             json_hud: true,
             stdin_voice: true,
+            ..DaemonCliOptions::default()
         },
     };
 

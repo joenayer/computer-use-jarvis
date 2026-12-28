@@ -1,7 +1,10 @@
 use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
-use computer_use_jarvis::bench_live::{load_external_bench_file, run_external_bench_suite};
+use computer_use_jarvis::bench_live::{
+    BenchExecutionMode, load_external_bench_file, resolve_bench_execution_mode,
+    run_external_bench_suite, run_external_bench_suite_live_mcp,
+};
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, parse_cli_args, run_live_daemon_with_notify,
 };
@@ -50,12 +53,14 @@ fn main() -> ExitCode {
         println!("computer-use-jarvis v{}", env!("CARGO_PKG_VERSION"));
         println!("Usage: computer-use-jarvis --demo <utterance or RIL command>");
         println!(
-            "       computer-use-jarvis --daemon --stdin-voice [--max-turns N] [--confirmation-ttl-ms MS] [--max-l2-actions N] [--ptt-chord CHORD] [--json-hud] [--no-l2]"
+            "       computer-use-jarvis --daemon (--stdin-voice | --native-mic) [--native-hotkey] [--native-hud] [--max-turns N] [--confirmation-ttl-ms MS] [--max-l2-actions N] [--ptt-chord CHORD] [--json-hud] [--no-l2]"
         );
         println!("       computer-use-jarvis --doctor");
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
-        println!("       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json]");
+        println!(
+            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--live-mcp | --replay]"
+        );
         return ExitCode::SUCCESS;
     }
 
@@ -74,11 +79,34 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let report = rt.block_on(run_external_bench_suite(
-            &opts.suite_path,
-            &tasks,
-            opts.trials,
-        ));
+        let env_cfg = McpEndpointConfig::from_env();
+        let mode = resolve_bench_execution_mode(opts.execution_mode, env_cfg.mcp_url.as_deref());
+        let report = match mode {
+            BenchExecutionMode::Replay => rt.block_on(run_external_bench_suite(
+                &opts.suite_path,
+                &tasks,
+                opts.trials,
+            )),
+            BenchExecutionMode::LiveMcp => {
+                let Some(mcp_url) = env_cfg.mcp_url.as_deref() else {
+                    eprintln!("bench-live failed: --live-mcp requires JARVIS_MCP_URL");
+                    return ExitCode::FAILURE;
+                };
+                match rt.block_on(run_external_bench_suite_live_mcp(
+                    &opts.suite_path,
+                    &tasks,
+                    opts.trials,
+                    mcp_url,
+                    env_cfg.mcp_auth_token.as_deref(),
+                )) {
+                    Ok(report) => report,
+                    Err(err) => {
+                        eprintln!("bench-live failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        };
         if opts.json_output {
             match serde_json::to_string_pretty(&report) {
                 Ok(json) => println!("{json}"),
@@ -89,8 +117,9 @@ fn main() -> ExitCode {
             }
         } else {
             println!(
-                "{}: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={}",
+                "{} [{}]: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={}",
                 sanitize_hud_text(&report.suite_name),
+                report.execution_mode.as_str(),
                 report.pass_at_1_pct,
                 report.pass_at_1_count,
                 report.total_tasks,
