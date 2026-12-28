@@ -203,9 +203,7 @@ fn export_baseline_diff_writes_json_markdown_and_blocks_traversal_and_symlink() 
     let parsed: BenchBaselineDiff =
         serde_json::from_str(&fs::read_to_string(&json_path).expect("read json diff"))
             .expect("parse json diff");
-    assert!(!parsed.regressed);
-    assert_eq!(parsed.baseline_suite_name, diff.baseline_suite_name);
-    assert_eq!(parsed.category_diffs.len(), diff.category_diffs.len());
+    assert_eq!(parsed, diff);
 
     #[cfg(unix)]
     {
@@ -260,9 +258,23 @@ fn export_pack_baseline_diff_writes_json_markdown_and_blocks_traversal() {
     let parsed: BenchPackBaselineDiff =
         serde_json::from_str(&fs::read_to_string(&json_path).expect("read pack json diff"))
             .expect("parse pack json diff");
-    assert!(!parsed.regressed);
-    assert_eq!(parsed.suite_diffs.len(), diff.suite_diffs.len());
-    assert_eq!(parsed.category_diffs.len(), diff.category_diffs.len());
+    assert_eq!(parsed, diff);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&json_path).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "exported pack diff must be 0600 on unix");
+
+        let real_target = dir.join("real_pack.json");
+        fs::write(&real_target, b"{}").expect("write real pack target");
+        let link_path = dir.join("link_pack_diff.json");
+        std::os::unix::fs::symlink(&real_target, &link_path).expect("create pack symlink");
+        assert!(
+            export_pack_baseline_diff(&diff, &link_path, BenchReportFormat::Json).is_err(),
+            "pack symlink target must be rejected"
+        );
+    }
 
     let md_path = dir.join("pack_diff.md");
     export_pack_baseline_diff(&diff, &md_path, BenchReportFormat::Markdown)
@@ -308,6 +320,13 @@ fn ensure_distinct_export_path_catches_canonical_collisions() {
         ],
     )
     .expect("distinct file in same directory must succeed");
+
+    // Non-existent parent with CurDir (.) segment still catches collision
+    let missing_a = dir.join("nonexistent_sub").join(".").join("diff.json");
+    let missing_b = dir.join("nonexistent_sub").join("diff.json");
+    let err = ensure_distinct_export_path(&missing_a, &[("--out", missing_b.as_path())])
+        .expect_err("CurDir in non-existent parent must still catch collision");
+    assert!(err.contains("--out"), "err={err}");
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -402,6 +421,137 @@ fn binary_bench_live_exports_diff_out_even_on_regression_failure() {
     .expect("parse regressed diff json");
     assert!(regressed_diff.regressed);
     assert!(!regressed_diff.regression_reasons.is_empty());
+
+    // Regressed Markdown export must include REGRESSION DETECTED + Regression Reasons
+    let regressed_diff_md = dir.join("regressed_diff.md");
+    let fail_md = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            fast_base_path.to_str().unwrap(),
+            "--max-p95-ratio",
+            "1.0",
+            "--diff-out",
+            regressed_diff_md.to_str().unwrap(),
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run live regression with diff-out md");
+    assert!(!fail_md.status.success());
+    let reg_md_text = fs::read_to_string(&regressed_diff_md).expect("read regressed_diff.md");
+    assert!(reg_md_text.contains("REGRESSION DETECTED"));
+    assert!(reg_md_text.contains("### Regression Reasons"));
+
+    // Explicit extension on --diff-out takes precedence over --format:
+    // 1) --out report.json --diff-out explicit.md --format json -> report.json is JSON, explicit.md is Markdown
+    let fmt_report = dir.join("fmt_report.json");
+    let fmt_diff_md = dir.join("explicit.md");
+    let out_fmt = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().unwrap(),
+            "--out",
+            fmt_report.to_str().unwrap(),
+            "--diff-out",
+            fmt_diff_md.to_str().unwrap(),
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run live with --format json and .md diff-out");
+    assert!(out_fmt.status.success());
+    let _: LiveBenchReport =
+        serde_json::from_str(&fs::read_to_string(&fmt_report).expect("read fmt_report"))
+            .expect("fmt_report must be JSON");
+    assert!(
+        fs::read_to_string(&fmt_diff_md)
+            .expect("read explicit.md")
+            .starts_with("## Baseline Regression Diff"),
+        "explicit .md extension must win over --format json"
+    );
+
+    // 2) --diff-out explicit.json --format markdown -> explicit.json is JSON
+    let fmt_diff_json = dir.join("explicit.json");
+    let out_fmt_json = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().unwrap(),
+            "--diff-out",
+            fmt_diff_json.to_str().unwrap(),
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run live with --format markdown and .json diff-out");
+    assert!(out_fmt_json.status.success());
+    let _: BenchBaselineDiff =
+        serde_json::from_str(&fs::read_to_string(&fmt_diff_json).expect("read explicit.json"))
+            .expect("explicit .json extension must win over --format markdown");
+
+    // 3) Non-standard extension falls back to --format
+    let fmt_diff_txt = dir.join("diff_report.txt");
+    let out_fmt_txt = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().unwrap(),
+            "--diff-out",
+            fmt_diff_txt.to_str().unwrap(),
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run live with --format markdown and .txt diff-out");
+    assert!(out_fmt_txt.status.success());
+    assert!(
+        fs::read_to_string(&fmt_diff_txt)
+            .expect("read diff_report.txt")
+            .starts_with("## Baseline Regression Diff"),
+        "non-standard extension should fall back to --format markdown"
+    );
+
+    // Bad --diff-out target must fail BEFORE writing --out (no partial artifact left behind)
+    let partial_out = dir.join("should_not_exist.json");
+    let bad_diff_out = dir.join("..").join("escape_partial.json");
+    let bad_run = Command::new(bin)
+        .args([
+            "--bench-live",
+            "suites/skybench_core.jsonl",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().unwrap(),
+            "--out",
+            partial_out.to_str().unwrap(),
+            "--diff-out",
+            bad_diff_out.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run live with invalid diff-out");
+    assert!(!bad_run.status.success());
+    assert!(
+        !partial_out.exists(),
+        "invalid --diff-out must fail before creating --out"
+    );
 
     // Canonical collision via binary must fail without clobbering baseline
     let original_bytes = fs::read(&base_path).expect("read original base");
@@ -530,6 +680,33 @@ fn binary_bench_pack_exports_diff_out_json_markdown_and_on_regression() {
     .expect("parse regressed pack diff json");
     assert!(parsed_reg.regressed);
     assert!(!parsed_reg.regression_reasons.is_empty());
+
+    // Canonical collision via binary on --bench-pack must fail without clobbering baseline
+    let original_pack_bytes = fs::read(&fast_pack_path).expect("read fast pack base");
+    let dotted_pack_base = dir.join(".").join("fast_pack_base.json");
+    let pack_collide = Command::new(bin)
+        .args([
+            "--bench-pack",
+            "suites",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            fast_pack_path.to_str().unwrap(),
+            "--diff-out",
+            dotted_pack_base.to_str().unwrap(),
+        ])
+        .output()
+        .expect("run colliding pack diff-out");
+    assert!(
+        !pack_collide.status.success(),
+        "colliding pack diff-out must fail"
+    );
+    assert_eq!(
+        fs::read(&fast_pack_path).expect("re-read fast pack base"),
+        original_pack_bytes,
+        "pack baseline file must not be overwritten"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

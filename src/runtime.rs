@@ -268,7 +268,10 @@ fn parse_bench_common_flags(
                 }
                 let raw = next_flag_value(args, &mut idx, "--out")?;
                 if raw.trim().is_empty() || raw.starts_with('-') {
-                    return Err(CliError(format!("invalid --out path: {raw}")));
+                    return Err(CliError(format!(
+                        "invalid --out path: {}",
+                        sanitize_hud_text(raw)
+                    )));
                 }
                 opts.out_path = Some(raw.to_string());
             }
@@ -586,7 +589,10 @@ fn parse_bench_common_flags(
                 opts.filter.validate().map_err(CliError)?;
             }
             unknown => {
-                return Err(CliError(format!("unknown {cmd_name} flag: {unknown}")));
+                return Err(CliError(format!(
+                    "unknown {cmd_name} flag: {}",
+                    sanitize_hud_text(unknown)
+                )));
             }
         }
         idx = idx.saturating_add(1);

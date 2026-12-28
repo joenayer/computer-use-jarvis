@@ -9,6 +9,7 @@ use computer_use_jarvis::bench_live::{
     BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, export_bench_report_with_diff,
     filter_external_bench_tasks, load_external_bench_file, render_skydive_markdown,
     resolve_bench_execution_mode, run_external_bench_suite, run_external_bench_suite_live_3layer,
+    validate_export_target,
 };
 use computer_use_jarvis::bench_pack::{
     compare_bench_pack_reports, export_bench_pack_report_with_diff, export_pack_baseline_diff,
@@ -49,6 +50,17 @@ fn infer_export_format(path: &str, explicit: Option<BenchReportFormat>) -> Bench
             BenchReportFormat::Json
         }
     })
+}
+
+fn infer_diff_export_format(path: &str, explicit: Option<BenchReportFormat>) -> BenchReportFormat {
+    let lower = path.to_ascii_lowercase();
+    if lower.ends_with(".md") || lower.ends_with(".markdown") {
+        BenchReportFormat::Markdown
+    } else if lower.ends_with(".json") {
+        BenchReportFormat::Json
+    } else {
+        explicit.unwrap_or(BenchReportFormat::Json)
+    }
 }
 
 fn validate_diff_out_distinct(
@@ -299,6 +311,12 @@ fn main() -> ExitCode {
             },
             None => None,
         };
+        if let Some(diff_out_path) = opts.diff_out_path.as_deref()
+            && let Err(err) = validate_export_target(Path::new(diff_out_path))
+        {
+            eprintln!("bench-live diff export failed: {}", sanitize_hud_text(&err));
+            return ExitCode::FAILURE;
+        }
         if let Some(out_path) = opts.out_path.as_deref() {
             let export_fmt = infer_export_format(out_path, opts.report_format);
             if let Err(err) = export_bench_report_with_diff(
@@ -314,7 +332,7 @@ fn main() -> ExitCode {
         if let (Some(diff_out_path), Some(diff)) =
             (opts.diff_out_path.as_deref(), baseline_diff.as_ref())
         {
-            let diff_fmt = infer_export_format(diff_out_path, opts.report_format);
+            let diff_fmt = infer_diff_export_format(diff_out_path, opts.report_format);
             if let Err(err) = export_baseline_diff(diff, Path::new(diff_out_path), diff_fmt) {
                 eprintln!("bench-live diff export failed: {}", sanitize_hud_text(&err));
                 return ExitCode::FAILURE;
@@ -411,6 +429,15 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        if let Err(err) = validate_diff_out_distinct(
+            opts.diff_out_path.as_deref(),
+            opts.out_path.as_deref(),
+            opts.compare_baseline.as_deref(),
+            opts.thresholds_file.as_deref(),
+        ) {
+            eprintln!("bench-pack diff export failed: {}", sanitize_hud_text(&err));
+            return ExitCode::FAILURE;
+        }
         let baseline_pack = match opts.compare_baseline.as_deref() {
             Some(path) => match load_bench_pack_report_file(Path::new(path)) {
                 Ok(pack) => Some(pack),
@@ -424,15 +451,6 @@ fn main() -> ExitCode {
             },
             None => None,
         };
-        if let Err(err) = validate_diff_out_distinct(
-            opts.diff_out_path.as_deref(),
-            opts.out_path.as_deref(),
-            opts.compare_baseline.as_deref(),
-            opts.thresholds_file.as_deref(),
-        ) {
-            eprintln!("bench-pack diff export failed: {}", sanitize_hud_text(&err));
-            return ExitCode::FAILURE;
-        }
         let rt = match tokio::runtime::Runtime::new() {
             Ok(rt) => rt,
             Err(err) => {
@@ -501,6 +519,12 @@ fn main() -> ExitCode {
             }
             None => None,
         };
+        if let Some(diff_out_path) = opts.diff_out_path.as_deref()
+            && let Err(err) = validate_export_target(Path::new(diff_out_path))
+        {
+            eprintln!("bench-pack diff export failed: {}", sanitize_hud_text(&err));
+            return ExitCode::FAILURE;
+        }
         if let Some(out_path) = opts.out_path.as_deref() {
             let export_fmt = infer_export_format(out_path, opts.report_format);
             if let Err(err) = export_bench_pack_report_with_diff(
@@ -516,7 +540,7 @@ fn main() -> ExitCode {
         if let (Some(diff_out_path), Some(diff)) =
             (opts.diff_out_path.as_deref(), baseline_diff.as_ref())
         {
-            let diff_fmt = infer_export_format(diff_out_path, opts.report_format);
+            let diff_fmt = infer_diff_export_format(diff_out_path, opts.report_format);
             if let Err(err) = export_pack_baseline_diff(diff, Path::new(diff_out_path), diff_fmt) {
                 eprintln!("bench-pack diff export failed: {}", sanitize_hud_text(&err));
                 return ExitCode::FAILURE;

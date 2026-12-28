@@ -1249,31 +1249,61 @@ pub fn render_baseline_diff_markdown(diff: &BenchBaselineDiff) -> String {
     md
 }
 
+fn strip_cur_dir_components(path: &Path) -> PathBuf {
+    let mut cleaned = PathBuf::new();
+    for comp in path.components() {
+        if !matches!(comp, std::path::Component::CurDir) {
+            cleaned.push(comp.as_os_str());
+        }
+    }
+    if cleaned.as_os_str().is_empty() {
+        PathBuf::from(".")
+    } else {
+        cleaned
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str()
+            && let Some(stripped) = s.strip_prefix(r"\\?\")
+        {
+            return PathBuf::from(stripped);
+        }
+    }
+    path
+}
+
 fn normalize_path_for_collision(path: &Path) -> PathBuf {
     if let Ok(canonical) = std::fs::canonicalize(path) {
-        return canonical;
+        return strip_windows_verbatim_prefix(canonical);
     }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let norm_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
-    match path.file_name() {
+    let norm_parent = match std::fs::canonicalize(parent) {
+        Ok(canonical) => strip_windows_verbatim_prefix(canonical),
+        Err(_) => strip_cur_dir_components(parent),
+    };
+    let joined = match path.file_name() {
         Some(name) => norm_parent.join(name),
         None => norm_parent,
-    }
+    };
+    strip_cur_dir_components(&joined)
 }
 
 fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
     if a == b {
         return true;
     }
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "macos"))]
     {
         a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "macos")))]
     {
         false
     }
