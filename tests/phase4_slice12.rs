@@ -287,6 +287,7 @@ fn cli_parser_supports_native_daemon_and_live_mcp_bench_flags() {
             compare_baseline: None,
             fail_on_regression: false,
             thresholds: Default::default(),
+            filter: Default::default(),
         })
     );
 
@@ -308,6 +309,7 @@ fn cli_parser_supports_native_daemon_and_live_mcp_bench_flags() {
             compare_baseline: None,
             fail_on_regression: false,
             thresholds: Default::default(),
+            filter: Default::default(),
         })
     );
 

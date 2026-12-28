@@ -3,7 +3,9 @@
 //! Streamable HTTP and live L2 SSE streaming.
 
 use crate::bench_diff::RegressionThresholds;
-use crate::bench_live::{BenchExecutionMode, BenchReportFormat};
+use crate::bench_live::{
+    BenchExecutionMode, BenchReportFormat, BenchTaskFilter, parse_bench_category,
+};
 use crate::daemon::{
     DEFAULT_CONFIRMATION_TTL_MS, DEFAULT_MAX_L2_ACTIONS_PER_TURN, DaemonConfig, DaemonMetrics,
     DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, L3BatchPlanner, LiveL2RilPlanner,
@@ -115,6 +117,8 @@ pub struct BenchLiveCliOptions {
     pub fail_on_regression: bool,
     #[serde(default)]
     pub thresholds: RegressionThresholds,
+    #[serde(default)]
+    pub filter: BenchTaskFilter,
 }
 
 /// CLI options for `--bench-pack <suites_dir>`.
@@ -136,6 +140,8 @@ pub struct BenchPackCliOptions {
     pub fail_on_regression: bool,
     #[serde(default)]
     pub thresholds: RegressionThresholds,
+    #[serde(default)]
+    pub filter: BenchTaskFilter,
 }
 
 /// Top-level CLI command parsed from process arguments.
@@ -179,6 +185,7 @@ struct BenchCommonCliOptions {
     compare_baseline: Option<String>,
     fail_on_regression: bool,
     thresholds: RegressionThresholds,
+    filter: BenchTaskFilter,
 }
 
 fn parse_bench_common_flags(
@@ -196,6 +203,7 @@ fn parse_bench_common_flags(
         compare_baseline: None,
         fail_on_regression: false,
         thresholds: RegressionThresholds::default(),
+        filter: BenchTaskFilter::default(),
     };
     let mut idx = 0usize;
     let mut trials_set = false;
@@ -369,6 +377,22 @@ fn parse_bench_common_flags(
                 opts.thresholds.max_transport_error_increase = val;
                 transport_errors_set = true;
             }
+            "--category" => {
+                if opts.filter.category.is_some() {
+                    return Err(CliError("duplicate --category flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--category")?;
+                let category = parse_bench_category(raw).map_err(CliError)?;
+                opts.filter.category = Some(category);
+            }
+            "--task-id" => {
+                if opts.filter.task_id_prefix.is_some() {
+                    return Err(CliError("duplicate --task-id flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--task-id")?;
+                opts.filter.task_id_prefix = Some(raw.to_string());
+                opts.filter.validate().map_err(CliError)?;
+            }
             unknown => {
                 return Err(CliError(format!("unknown {cmd_name} flag: {unknown}")));
             }
@@ -394,6 +418,7 @@ fn parse_bench_common_flags(
     opts.thresholds
         .validate()
         .map_err(|err| CliError(err.to_string()))?;
+    opts.filter.validate().map_err(CliError)?;
     Ok(opts)
 }
 
@@ -421,6 +446,7 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         compare_baseline: common.compare_baseline,
         fail_on_regression: common.fail_on_regression,
         thresholds: common.thresholds,
+        filter: common.filter,
     })
 }
 
@@ -448,6 +474,7 @@ fn parse_bench_pack_flags(args: &[String]) -> Result<BenchPackCliOptions, CliErr
         compare_baseline: common.compare_baseline,
         fail_on_regression: common.fail_on_regression,
         thresholds: common.thresholds,
+        filter: common.filter,
     })
 }
 

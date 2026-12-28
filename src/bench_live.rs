@@ -65,6 +65,109 @@ pub const MAX_BENCH_TOTAL_LINES: usize = 5_000;
 /// Hard cap on trials per task.
 pub const MAX_BENCH_TRIALS: u8 = 10;
 
+/// Hard cap (bytes) on a `--task-id` prefix filter.
+pub const MAX_TASK_ID_FILTER_BYTES: usize = 128;
+
+/// Scoped task filter applied to `--bench-live` and `--bench-pack` runs.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchTaskFilter {
+    #[serde(default)]
+    pub category: Option<BenchCategory>,
+    #[serde(default)]
+    pub task_id_prefix: Option<String>,
+}
+
+impl BenchTaskFilter {
+    /// Returns `true` when neither category nor task-ID prefix filtering is active.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.category.is_none() && self.task_id_prefix.is_none()
+    }
+
+    /// Validate filter invariants fail-closed.
+    pub fn validate(&self) -> Result<(), String> {
+        if let Some(prefix) = self.task_id_prefix.as_deref() {
+            if prefix.trim().is_empty() {
+                return Err("--task-id prefix cannot be empty".to_string());
+            }
+            if prefix.len() > MAX_TASK_ID_FILTER_BYTES {
+                return Err(format!(
+                    "--task-id prefix exceeds maximum length of {MAX_TASK_ID_FILTER_BYTES} bytes"
+                ));
+            }
+            if prefix.starts_with('-') {
+                return Err(format!("invalid --task-id prefix: {prefix}"));
+            }
+            if prefix
+                .chars()
+                .any(|c| c.is_control() || is_invisible_or_bidi(c))
+            {
+                return Err(
+                    "--task-id prefix cannot contain control or invisible characters".to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns `true` when `task` satisfies every active filter criterion.
+    #[must_use]
+    pub fn matches(&self, task: &ExternalBenchTask) -> bool {
+        if let Some(cat) = self.category
+            && task.category != cat
+        {
+            return false;
+        }
+        if let Some(prefix) = self.task_id_prefix.as_deref()
+            && !task.id.starts_with(prefix)
+        {
+            return false;
+        }
+        true
+    }
+}
+
+/// Parse a benchmark category name (case-insensitive) into [`BenchCategory`].
+pub fn parse_bench_category(raw: &str) -> Result<BenchCategory, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "work" => Ok(BenchCategory::Work),
+        "life" => Ok(BenchCategory::Life),
+        "play" => Ok(BenchCategory::Play),
+        "form" => Ok(BenchCategory::Form),
+        "safety" => Ok(BenchCategory::Safety),
+        _ => Err(format!(
+            "invalid --category '{}'; expected one of work, life, play, form, safety",
+            sanitize_hud_text(raw)
+        )),
+    }
+}
+
+/// Filter `tasks` using `filter`, failing closed if the filter is invalid or
+/// matches zero tasks.
+pub fn filter_external_bench_tasks(
+    tasks: &[ExternalBenchTask],
+    filter: &BenchTaskFilter,
+) -> Result<Vec<ExternalBenchTask>, String> {
+    filter.validate()?;
+    let matched: Vec<ExternalBenchTask> = tasks
+        .iter()
+        .filter(|task| filter.matches(task))
+        .cloned()
+        .collect();
+    if matched.is_empty() {
+        return Err("benchmark task filter matched 0 tasks".to_string());
+    }
+    Ok(matched)
+}
+
+/// Raw per-trial latency pools returned alongside a [`LiveBenchReport`] so
+/// multi-suite pack aggregation computes exact pooled overall and per-category
+/// percentiles.
+pub(crate) struct SuiteRunLatencies {
+    pub(crate) all: Vec<u64>,
+    pub(crate) by_category: BTreeMap<String, Vec<u64>>,
+}
+
 /// Monotonic sequence counter preventing temp-file collisions during concurrent
 /// or same-nanosecond [`export_bench_report`] calls.
 static EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -913,7 +1016,7 @@ pub(crate) async fn run_external_bench_suite_with_latencies(
     suite_name: impl Into<String>,
     tasks: &[ExternalBenchTask],
     trials: u8,
-) -> (LiveBenchReport, Vec<u64>) {
+) -> (LiveBenchReport, SuiteRunLatencies) {
     run_external_bench_suite_with_planners_and_masks(
         suite_name,
         BenchExecutionMode::Replay,
@@ -1108,7 +1211,7 @@ impl Live3LayerBenchSession {
         suite_name: impl Into<String>,
         tasks: &[ExternalBenchTask],
         trials: u8,
-    ) -> (LiveBenchReport, Vec<u64>) {
+    ) -> (LiveBenchReport, SuiteRunLatencies) {
         run_external_bench_suite_with_planners_and_masks(
             suite_name,
             BenchExecutionMode::LiveMcp,
@@ -1132,7 +1235,7 @@ pub(crate) async fn run_external_bench_suite_live_3layer_with_latencies(
     tasks: &[ExternalBenchTask],
     trials: u8,
     planner_cfg: &BenchLivePlannerConfig,
-) -> Result<(LiveBenchReport, Vec<u64>), String> {
+) -> Result<(LiveBenchReport, SuiteRunLatencies), String> {
     let session = Live3LayerBenchSession::connect(planner_cfg).await?;
     Ok(session
         .run_suite_with_latencies(suite_name, tasks, trials)
@@ -1200,7 +1303,7 @@ async fn run_external_bench_suite_with_planners_and_masks<T, F>(
     mut make_transport: F,
     planners: BenchPlanners,
     custom_mask_patterns: &[String],
-) -> (LiveBenchReport, Vec<u64>)
+) -> (LiveBenchReport, SuiteRunLatencies)
 where
     T: McpTransport + Send + Sync + 'static,
     F: FnMut() -> T,
@@ -1330,10 +1433,16 @@ where
         },
         results,
     };
-    (report, all_latencies)
+    (
+        report,
+        SuiteRunLatencies {
+            all: all_latencies,
+            by_category: category_latencies,
+        },
+    )
 }
 
-fn build_breakdown_rows<F>(
+pub(crate) fn build_breakdown_rows<F>(
     results: &[LiveBenchTaskResult],
     latencies_by_label: &mut BTreeMap<String, Vec<u64>>,
     label_fn: F,
