@@ -952,6 +952,7 @@ fn spawn_native_hotkey_reader<H: BufRead + Send + 'static>(
             }
         }
         NativeHotkeyEventStream::LineProtocol(mut reader) => {
+            let mut consecutive_blanks: usize = 0;
             while !shutdown.load(Ordering::Acquire) {
                 let mut raw = Vec::new();
                 let mut limited = reader
@@ -986,8 +987,13 @@ fn spawn_native_hotkey_reader<H: BufRead + Send + 'static>(
                 };
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
+                    consecutive_blanks = consecutive_blanks.saturating_add(1);
+                    if consecutive_blanks >= 16 {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
                     continue;
                 }
+                consecutive_blanks = 0;
                 match parse_key_event_token_line(trimmed) {
                     Ok(Some(mut parsed)) => {
                         parsed.at = Instant::now();

@@ -32,18 +32,30 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
+}
+
+fn validate_evdev_device_path(path: &Path) -> Result<(), String> {
+    if !path.is_absolute()
+        || !path.starts_with("/dev/input")
+        || path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!(
+            "JARVIS_EVDEV_DEVICE '{}' must be a normalized path under /dev/input",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 fn resolve_sherpa_cli_binary() -> Result<PathBuf, String> {
@@ -247,10 +259,12 @@ fn main() -> ExitCode {
                     && let Some(evdev_path) =
                         std::env::var_os("JARVIS_EVDEV_DEVICE").filter(|p| !p.is_empty())
                 {
-                    let dev_file = std::fs::File::open(&evdev_path).map_err(|err| {
+                    let dev_path = Path::new(&evdev_path);
+                    validate_evdev_device_path(dev_path)?;
+                    let dev_file = std::fs::File::open(dev_path).map_err(|err| {
                         format!(
                             "failed to open JARVIS_EVDEV_DEVICE '{}': {err}",
-                            Path::new(&evdev_path).display()
+                            dev_path.display()
                         )
                     })?;
                     run_native_daemon_with_drivers(
