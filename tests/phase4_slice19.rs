@@ -68,8 +68,10 @@ fn cli_parses_bench_pack_baseline_and_thresholds_and_rejects_duplicate_booleans(
             max_vision_token_increase: 8,
             max_p95_latency_ratio: Some(1.75),
             max_category_pass_at_1_drop_pp: None,
+            max_category_pass_all_drop_pp: None,
             fail_on_removed_category: false,
             fail_on_removed_suite: false,
+            fail_on_removed_task: false,
         }
     );
 
@@ -227,7 +229,12 @@ async fn compare_bench_pack_reports_tracks_regressions_suite_changes_and_sanitiz
     regressed_base.p50_latency_us = 0;
     regressed_base.p95_latency_us = 0;
     let mut current = base.clone();
-    // Mutate underlying suite[0] cleanly and recompute pack aggregates to preserve invariants.
+    // Mutate underlying suite[0] results cleanly and recompute pack aggregates to preserve invariants.
+    for task in current.suites[0].results.iter_mut().take(2) {
+        task.pass_at_1 = false;
+        task.pass_all = false;
+        task.passed_trials = 0;
+    }
     current.suites[0].pass_at_1_count = current.suites[0].pass_at_1_count.saturating_sub(2);
     current.suites[0].pass_all_count = current.suites[0]
         .pass_all_count
@@ -438,6 +445,9 @@ async fn pack_invariants_reject_inconsistent_counts_disjoint_packs_and_catch_mas
     // Masked regression: Suite A drops pass@1 by 1 while Suite B improves by 1 -> net pack delta is 0,
     // yet per-suite regression propagation must still flag regressed = true.
     let mut masked_base = base.clone();
+    masked_base.suites[1].results[0].pass_at_1 = false;
+    masked_base.suites[1].results[0].pass_all = false;
+    masked_base.suites[1].results[0].passed_trials = 0;
     masked_base.suites[1].pass_at_1_count = masked_base.suites[1].pass_at_1_count.saturating_sub(1);
     masked_base.suites[1].pass_all_count = masked_base.suites[1]
         .pass_all_count
@@ -459,6 +469,9 @@ async fn pack_invariants_reject_inconsistent_counts_disjoint_packs_and_catch_mas
     masked_base.category_breakdown.clear();
 
     let mut masked_curr = base.clone();
+    masked_curr.suites[0].results[0].pass_at_1 = false;
+    masked_curr.suites[0].results[0].pass_all = false;
+    masked_curr.suites[0].results[0].passed_trials = 0;
     masked_curr.suites[0].pass_at_1_count = masked_curr.suites[0].pass_at_1_count.saturating_sub(1);
     masked_curr.suites[0].pass_all_count = masked_curr.suites[0]
         .pass_all_count

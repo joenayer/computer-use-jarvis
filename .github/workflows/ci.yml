@@ -45,4 +45,4 @@ jobs:
       - name: Test
         run: cargo test --workspace
       - name: Benchmark Pack Replay Gate
-        run: cargo run -- --bench-pack suites --trials 2 --replay --compare-baseline baselines/replay_pack_t2.json --max-pass-at-1-drop 0.0 --max-pass-all-drop 0.0 --max-category-pass-at-1-drop 0.0 --max-vision-increase 0 --max-transport-errors 0 --fail-on-removed-category --fail-on-removed-suite --fail-on-regression
+        run: cargo run -- --bench-pack suites --trials 2 --replay --compare-baseline baselines/replay_pack_t2.json --max-pass-at-1-drop 0.0 --max-pass-all-drop 0.0 --max-category-pass-at-1-drop 0.0 --max-category-pass-all-drop 0.0 --max-vision-increase 0 --max-transport-errors 0 --fail-on-removed-category --fail-on-removed-suite --fail-on-removed-task --fail-on-regression

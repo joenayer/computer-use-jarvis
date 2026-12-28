@@ -210,8 +210,10 @@ fn parse_bench_common_flags(
     let mut pass_at_1_drop_set = false;
     let mut pass_all_drop_set = false;
     let mut category_pass_at_1_drop_set = false;
+    let mut category_pass_all_drop_set = false;
     let mut fail_on_removed_category_set = false;
     let mut fail_on_removed_suite_set = false;
+    let mut fail_on_removed_task_set = false;
     let mut p95_ratio_set = false;
     let mut vision_increase_set = false;
     let mut transport_errors_set = false;
@@ -313,9 +315,12 @@ fn parse_bench_common_flags(
                     return Err(CliError("duplicate --max-pass-at-1-drop flag".to_string()));
                 }
                 let raw = next_flag_value(args, &mut idx, "--max-pass-at-1-drop")?;
-                let val: f64 = raw
-                    .parse()
-                    .map_err(|_| CliError(format!("invalid --max-pass-at-1-drop value: {raw}")))?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-pass-at-1-drop value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
                 if !val.is_finite() || !(0.0..=100.0).contains(&val) {
                     return Err(CliError(
                         "--max-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
@@ -329,9 +334,12 @@ fn parse_bench_common_flags(
                     return Err(CliError("duplicate --max-pass-all-drop flag".to_string()));
                 }
                 let raw = next_flag_value(args, &mut idx, "--max-pass-all-drop")?;
-                let val: f64 = raw
-                    .parse()
-                    .map_err(|_| CliError(format!("invalid --max-pass-all-drop value: {raw}")))?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-pass-all-drop value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
                 if !val.is_finite() || !(0.0..=100.0).contains(&val) {
                     return Err(CliError(
                         "--max-pass-all-drop must be finite in 0.0..=100.0".to_string(),
@@ -361,6 +369,27 @@ fn parse_bench_common_flags(
                 opts.thresholds.max_category_pass_at_1_drop_pp = Some(val);
                 category_pass_at_1_drop_set = true;
             }
+            "--max-category-pass-all-drop" => {
+                if category_pass_all_drop_set {
+                    return Err(CliError(
+                        "duplicate --max-category-pass-all-drop flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-category-pass-all-drop")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-category-pass-all-drop value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                    return Err(CliError(
+                        "--max-category-pass-all-drop must be finite in 0.0..=100.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_category_pass_all_drop_pp = Some(val);
+                category_pass_all_drop_set = true;
+            }
             "--fail-on-removed-category" => {
                 if fail_on_removed_category_set {
                     return Err(CliError(
@@ -384,14 +413,26 @@ fn parse_bench_common_flags(
                 opts.thresholds.fail_on_removed_suite = true;
                 fail_on_removed_suite_set = true;
             }
+            "--fail-on-removed-task" => {
+                if fail_on_removed_task_set {
+                    return Err(CliError(
+                        "duplicate --fail-on-removed-task flag".to_string(),
+                    ));
+                }
+                opts.thresholds.fail_on_removed_task = true;
+                fail_on_removed_task_set = true;
+            }
             "--max-p95-ratio" => {
                 if p95_ratio_set {
                     return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
                 }
                 let raw = next_flag_value(args, &mut idx, "--max-p95-ratio")?;
-                let val: f64 = raw
-                    .parse()
-                    .map_err(|_| CliError(format!("invalid --max-p95-ratio value: {raw}")))?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-p95-ratio value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
                 if !val.is_finite() || val < 1.0 {
                     return Err(CliError(
                         "--max-p95-ratio must be finite and >= 1.0".to_string(),
@@ -405,9 +446,12 @@ fn parse_bench_common_flags(
                     return Err(CliError("duplicate --max-vision-increase flag".to_string()));
                 }
                 let raw = next_flag_value(args, &mut idx, "--max-vision-increase")?;
-                let val: u64 = raw
-                    .parse()
-                    .map_err(|_| CliError(format!("invalid --max-vision-increase value: {raw}")))?;
+                let val: u64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-vision-increase value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
                 opts.thresholds.max_vision_token_increase = val;
                 vision_increase_set = true;
             }
@@ -419,7 +463,10 @@ fn parse_bench_common_flags(
                 }
                 let raw = next_flag_value(args, &mut idx, "--max-transport-errors")?;
                 let val: u64 = raw.parse().map_err(|_| {
-                    CliError(format!("invalid --max-transport-errors value: {raw}"))
+                    CliError(format!(
+                        "invalid --max-transport-errors value: {}",
+                        sanitize_hud_text(raw)
+                    ))
                 })?;
                 opts.thresholds.max_transport_error_increase = val;
                 transport_errors_set = true;
@@ -454,8 +501,10 @@ fn parse_bench_common_flags(
     let any_threshold_set = pass_at_1_drop_set
         || pass_all_drop_set
         || category_pass_at_1_drop_set
+        || category_pass_all_drop_set
         || fail_on_removed_category_set
         || fail_on_removed_suite_set
+        || fail_on_removed_task_set
         || p95_ratio_set
         || vision_increase_set
         || transport_errors_set;

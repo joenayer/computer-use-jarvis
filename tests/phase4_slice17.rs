@@ -194,8 +194,10 @@ fn compare_bench_reports_flags_regressions_across_all_thresholds() {
         max_vision_token_increase: 0,
         max_p95_latency_ratio: Some(2.0),
         max_category_pass_at_1_drop_pp: None,
+        max_category_pass_all_drop_pp: None,
         fail_on_removed_category: false,
         fail_on_removed_suite: false,
+        fail_on_removed_task: false,
     };
     let diff = compare_bench_reports(&baseline, &current, &thresholds).expect("compare reports");
     assert!(diff.regressed);
@@ -414,25 +416,20 @@ fn compare_bench_reports_rejects_mismatched_trials_duplicate_ids_and_bad_counts(
 
 #[test]
 fn compare_bench_reports_handles_float_epsilon_zero_baseline_p95_and_task_set_changes() {
-    // IEEE-754 boundary: 10.0 - 10.3 = -0.3000000000000007 vs max_drop = 0.3 must NOT false-fail.
-    let base_eps = sample_report(
-        "rb15",
-        10.3,
-        10.3,
-        100,
-        0,
-        0,
-        &[("t-stay", true, false), ("t-removed", true, true)],
-    );
-    let curr_eps = sample_report(
-        "rb15",
-        10.0,
-        10.0,
-        100,
-        0,
-        0,
-        &[("t-stay", false, false), ("t-added", true, true)],
-    );
+    // IEEE-754 boundary: 100/1000 (10.0%) - 103/1000 (10.3%) = -0.3000000000000007 vs max_drop = 0.3 must NOT false-fail.
+    let base_ids: Vec<String> = (0..1000).map(|i| format!("t-{i:04}")).collect();
+    let base_tasks: Vec<(&str, bool, bool)> = base_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i < 103, i < 103))
+        .collect();
+    let curr_tasks: Vec<(&str, bool, bool)> = base_ids
+        .iter()
+        .enumerate()
+        .map(|(i, id)| (id.as_str(), i < 100, i < 100))
+        .collect();
+    let base_eps = sample_report("rb15", 10.3, 10.3, 100, 0, 0, &base_tasks);
+    let curr_eps = sample_report("rb15", 10.0, 10.0, 100, 0, 0, &curr_tasks);
     let eps_thresholds = RegressionThresholds {
         max_pass_at_1_drop_pp: 0.3,
         max_pass_all_drop_pp: 0.3,
@@ -444,12 +441,41 @@ fn compare_bench_reports_handles_float_epsilon_zero_baseline_p95_and_task_set_ch
         !diff.regressed,
         "expected no false regression on IEEE-754 boundary"
     );
+
+    // Task-set diff tracking: newly_failing_pass_at_1_tasks, added_tasks, removed_tasks.
+    let base_set = sample_report(
+        "rb15",
+        100.0,
+        50.0,
+        100,
+        0,
+        0,
+        &[("t-stay", true, false), ("t-removed", true, true)],
+    );
+    let curr_set = sample_report(
+        "rb15",
+        50.0,
+        50.0,
+        100,
+        0,
+        0,
+        &[("t-stay", false, false), ("t-added", true, true)],
+    );
+    let set_diff = compare_bench_reports(
+        &base_set,
+        &curr_set,
+        &RegressionThresholds {
+            max_pass_at_1_drop_pp: 50.0,
+            ..RegressionThresholds::default()
+        },
+    )
+    .expect("task set diff");
     assert_eq!(
-        diff.newly_failing_pass_at_1_tasks,
+        set_diff.newly_failing_pass_at_1_tasks,
         vec!["t-stay".to_string()]
     );
-    assert_eq!(diff.added_tasks, vec!["t-added".to_string()]);
-    assert_eq!(diff.removed_tasks, vec!["t-removed".to_string()]);
+    assert_eq!(set_diff.added_tasks, vec!["t-added".to_string()]);
+    assert_eq!(set_diff.removed_tasks, vec!["t-removed".to_string()]);
 
     // Zero baseline p95 with nonzero current p95 must flag regression when ratio gate is active.
     let zero_base = sample_report("rb15", 100.0, 100.0, 0, 0, 0, &[("t-1", true, true)]);
