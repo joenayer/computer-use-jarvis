@@ -13,7 +13,7 @@ use jarvis_context_router_mcp::l2_live::L2LiveClient;
 use jarvis_context_router_mcp::l2_stream::L2StreamEvent;
 use jarvis_context_router_mcp::l3_batch::{L3BatchPlan, L3BatchPreScan, compile_verified_l3_batch};
 use jarvis_context_router_mcp::mcp_client::{McpToolOutput, McpTransport};
-use jarvis_context_router_mcp::privacy::FirstFramePreview;
+use jarvis_context_router_mcp::privacy::{FirstFramePreview, redact_sensitive_snapshot};
 use jarvis_context_router_mcp::safety::{
     ConfirmationChallenge, SafetyVerdict, TargetUiContext, evaluate_tool_call,
 };
@@ -185,7 +185,9 @@ pub struct DaemonMetrics {
     pub ticks: u64,
     pub l1_executed: u64,
     pub l2_executed: u64,
+    /// Unhandled L3 escalations returning `DaemonTurnOutcome::EscalatedL3` (e.g. `NoopL3BatchPlanner`).
     pub l3_escalated: u64,
+    /// L3 escalations compiled and executed via a single compound `batch` MCP call.
     pub l3_batch_executed: u64,
     pub aborts: u64,
     pub confirmations_requested: u64,
@@ -757,6 +759,40 @@ pub enum DaemonTurnOutcome {
         steer_utterance: String,
         outcome: Box<DaemonTurnOutcome>,
     },
+}
+
+/// Build a secret-redacted [`DeltaContext`] from the active [`LiveContextSnapshot`]
+/// and already-redacted semantic snapshot so L3 planners receive live window, tab,
+/// and DOM delta context with zero vision tokens.
+fn build_live_delta_context(ctx: &LiveContextSnapshot, redacted_snapshot: &str) -> DeltaContext {
+    let tabs_summary = match (ctx.active_tab_id.as_deref(), ctx.url.as_deref()) {
+        (Some(tab), Some(url)) => {
+            let (redacted_url, _) = redact_sensitive_snapshot(url, &[]);
+            Some(format!("tab={tab} url={redacted_url}"))
+        }
+        (Some(tab), None) => Some(format!("tab={tab}")),
+        (None, Some(url)) => {
+            let (redacted_url, _) = redact_sensitive_snapshot(url, &[]);
+            Some(format!("url={redacted_url}"))
+        }
+        (None, None) => None,
+    };
+    let desktop_summary = if ctx.window_title.trim().is_empty() {
+        None
+    } else {
+        let (redacted_title, _) = redact_sensitive_snapshot(ctx.window_title.trim(), &[]);
+        Some(format!("window={redacted_title}"))
+    };
+    let snapshot_diff = if redacted_snapshot.trim().is_empty() {
+        None
+    } else {
+        Some(redacted_snapshot.to_string())
+    };
+    DeltaContext {
+        tabs_summary,
+        desktop_summary,
+        snapshot_diff,
+    }
 }
 
 /// Resolve and validate `TargetUiContext` for an L2-planned tool call.
@@ -1583,14 +1619,10 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     break self.record_outcome_and_map(aborted, None, &active_ctx);
                 }
 
+                let live_delta = build_live_delta_context(&active_ctx, &redacted_snapshot);
                 let l3_plan = match self
                     .l3_planner
-                    .plan_batch(
-                        &prompt,
-                        &redacted_snapshot,
-                        &DeltaContext::default(),
-                        &abort_signal,
-                    )
+                    .plan_batch(&prompt, &redacted_snapshot, &live_delta, &abort_signal)
                     .await
                 {
                     Ok(Some(l3_plan)) => l3_plan,

@@ -570,3 +570,355 @@ async fn daemon_l3_compound_batch_aborts_on_double_esc_and_falls_back_on_noop_pl
     assert!(matches!(out_abort, DaemonTurnOutcome::Aborted { .. }));
     assert!(abort_calls.lock().expect("calls lock").is_empty());
 }
+
+struct RecordingDeltaL3Planner {
+    captured_delta: Arc<Mutex<Option<DeltaContext>>>,
+    result: Result<Option<L3BatchPlan>, String>,
+}
+
+impl L3BatchPlanner for RecordingDeltaL3Planner {
+    fn plan_batch<'a>(
+        &'a self,
+        _utterance: &'a str,
+        _redacted_snapshot: &'a str,
+        delta: &'a DeltaContext,
+        _abort_signal: &'a AbortSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<L3BatchPlan>, String>> + Send + 'a>> {
+        *self.captured_delta.lock().expect("delta lock") = Some(delta.clone());
+        let res = self.result.clone();
+        Box::pin(async move { res })
+    }
+}
+
+#[test]
+fn l3_parser_handles_markdown_fences_and_rejects_malformed_fences() {
+    let fenced_lower = "```json\n{\"summary\": \"ok\", \"steps\": [{\"tool\": \"browser_act\", \"arguments\": {\"action\": \"scroll\", \"delta_y\": 50}}]}\n```";
+    let parsed = parse_l3_batch_json(fenced_lower).expect("valid lowercase json fence");
+    assert_eq!(parsed.steps.len(), 1);
+    assert_eq!(parsed.summary.as_deref(), Some("ok"));
+
+    let fenced_upper = "```JSON\n{\"steps\": [{\"tool\": \"browser_act\", \"arguments\": {\"action\": \"scroll\"}}]}\n```";
+    assert!(parse_l3_batch_json(fenced_upper).is_ok());
+
+    let unclosed = "```json\n{\"steps\": []}";
+    assert!(parse_l3_batch_json(unclosed).is_err());
+
+    let missing_ws = "```json{\"steps\": []}\n```";
+    assert!(parse_l3_batch_json(missing_ws).is_err());
+}
+
+#[tokio::test]
+async fn l3_prescan_handles_mixed_browser_and_desktop_act_multi_category_submit_drag_and_confirm_destructive()
+ {
+    let controls = parse_snapshot_controls("[1] Search\n[2] Delete Draft\n[3] Pay Now");
+
+    // 1. Mixed benign browser_act + unverified desktop_act must preserve ui_ctx=None
+    //    and gate cleanly via AwaitingVoiceConfirmation (never downstream mismatch).
+    let mixed_plan = L3BatchPlan {
+        steps: vec![
+            McpToolCall::new("browser_act", json!({"action": "click", "index": 1})),
+            McpToolCall::new(
+                "desktop_act",
+                json!({"action": "click", "x": 500, "y": 400}),
+            ),
+        ],
+        summary: Some("search then click desktop sk-proj-secret1234567890abcdef".to_string()),
+    };
+    match compile_verified_l3_batch(&mixed_plan, &controls) {
+        L3BatchPreScan::RequireConfirmation {
+            ui_ctx,
+            category,
+            summary,
+            ..
+        } => {
+            assert!(ui_ctx.is_none(), "must not inherit unrelated Allow label");
+            assert_eq!(category, IrreversibleCategory::UnverifiedTarget);
+            assert!(!summary.contains("sk-proj-secret1234567890abcdef"));
+        }
+        other => panic!("expected RequireConfirmation, got {other:?}"),
+    }
+
+    let planner = Arc::new(StaticL3Planner {
+        plan: Some(mixed_plan),
+    });
+    let (mut daemon, calls) = build_daemon(&["search and click desktop button"], Some(planner));
+    push_turn_input(&mut daemon, Instant::now());
+    let ctx = LiveContextSnapshot {
+        window_title: "Workspace".to_string(),
+        raw_snapshot: "[1] Search\n[2] Delete Draft\n[3] Pay Now".to_string(),
+        url: Some("https://example.test/app".to_string()),
+        active_tab_id: Some("tab-9".to_string()),
+        captured_at_ms: 1_000,
+        vision_tokens_used: 0,
+    };
+    let out = daemon
+        .step_tick_with_context(&ctx, || UiFrameSnapshot {
+            frame_seq: 1,
+            captured_at_ms: 1_010,
+            active_window: "Workspace".to_string(),
+            active_tab_id: Some("tab-9".to_string()),
+            url: Some("https://example.test/app".to_string()),
+            dom_hash: "unchanged".to_string(),
+        })
+        .await
+        .expect("mixed batch tick succeeds");
+    assert!(
+        matches!(
+            out,
+            DaemonTurnOutcome::AwaitingVoiceConfirmation { ref challenge }
+                if challenge.category == IrreversibleCategory::UnverifiedTarget
+        ),
+        "expected AwaitingVoiceConfirmation(UnverifiedTarget), got {out:?}"
+    );
+    assert!(calls.lock().expect("calls lock").is_empty());
+
+    // 2. Multi-category irreversible compound batch (Delete + Pay) rejected fail-closed.
+    let multi_cat = L3BatchPlan {
+        steps: vec![
+            McpToolCall::new("browser_act", json!({"action": "click", "index": 2})),
+            McpToolCall::new("browser_act", json!({"action": "click", "index": 3})),
+        ],
+        summary: None,
+    };
+    assert!(matches!(
+        compile_verified_l3_batch(&multi_cat, &controls),
+        L3BatchPreScan::Blocked { .. }
+    ));
+
+    // 3. Unindexed browser_act submit and drag rejected fail-closed.
+    for action in ["submit", "drag"] {
+        let plan = L3BatchPlan {
+            steps: vec![McpToolCall::new("browser_act", json!({"action": action}))],
+            summary: None,
+        };
+        assert!(matches!(
+            compile_verified_l3_batch(&plan, &controls),
+            L3BatchPreScan::Blocked { .. }
+        ));
+    }
+
+    // 4. confirm_destructive: true rejected fail-closed.
+    let destructive_flag = L3BatchPlan {
+        steps: vec![McpToolCall::new(
+            "fs_write",
+            json!({"action": "write", "path": "a.txt", "confirm_destructive": true}),
+        )],
+        summary: None,
+    };
+    assert!(matches!(
+        compile_verified_l3_batch(&destructive_flag, &controls),
+        L3BatchPreScan::Blocked { .. }
+    ));
+
+    // 5. Whitespace-padded nested batch and oversized in-memory plan rejected.
+    let padded_batch = L3BatchPlan {
+        steps: vec![McpToolCall::new(" batch ", json!({"steps": []}))],
+        summary: None,
+    };
+    assert!(matches!(
+        compile_verified_l3_batch(&padded_batch, &controls),
+        L3BatchPreScan::Blocked { .. }
+    ));
+
+    let oversized_plan = L3BatchPlan {
+        steps: vec![McpToolCall::new(
+            "browser_act",
+            json!({"action": "scroll", "note": "x".repeat(MAX_L3_RESPONSE_BYTES + 128)}),
+        )],
+        summary: None,
+    };
+    assert!(matches!(
+        compile_verified_l3_batch(&oversized_plan, &controls),
+        L3BatchPreScan::Blocked { .. }
+    ));
+}
+
+#[tokio::test]
+async fn daemon_l3_confirmation_denial_expiry_toctou_and_unrelated_utterance() {
+    let pay_plan = || {
+        Arc::new(StaticL3Planner {
+            plan: Some(L3BatchPlan {
+                steps: vec![
+                    McpToolCall::new(
+                        "browser_act",
+                        json!({"action": "fill", "index": 1, "text": "SAVE10"}),
+                    ),
+                    McpToolCall::new("browser_act", json!({"action": "click", "index": 2})),
+                ],
+                summary: Some("pay invoice".to_string()),
+            }),
+        }) as Arc<dyn L3BatchPlanner>
+    };
+    let base_ctx = LiveContextSnapshot {
+        window_title: "Checkout".to_string(),
+        raw_snapshot: "[1] Promo Code\n[2] Pay Now".to_string(),
+        url: Some("https://example.test/checkout".to_string()),
+        active_tab_id: Some("tab-2".to_string()),
+        captured_at_ms: 10_000,
+        vision_tokens_used: 0,
+    };
+    let dummy_post = || UiFrameSnapshot {
+        frame_seq: 5,
+        captured_at_ms: 10_050,
+        active_window: "Checkout".to_string(),
+        active_tab_id: Some("tab-2".to_string()),
+        url: Some("https://example.test/checkout".to_string()),
+        dom_hash: "same".to_string(),
+    };
+
+    // 1. Denial ("cancel").
+    let (mut d_deny, calls_deny) = build_daemon(&["pay invoice", "cancel"], Some(pay_plan()));
+    let now = Instant::now();
+    push_turn_input(&mut d_deny, now);
+    assert!(matches!(
+        d_deny
+            .step_tick_with_context(&base_ctx, dummy_post)
+            .await
+            .expect("t1"),
+        DaemonTurnOutcome::AwaitingVoiceConfirmation { .. }
+    ));
+    push_turn_input(&mut d_deny, now + Duration::from_millis(200));
+    let ctx_t2 = LiveContextSnapshot {
+        captured_at_ms: 10_500,
+        ..base_ctx.clone()
+    };
+    assert!(matches!(
+        d_deny
+            .step_tick_with_context(&ctx_t2, dummy_post)
+            .await
+            .expect("t2"),
+        DaemonTurnOutcome::ConfirmationDenied
+    ));
+    assert!(calls_deny.lock().expect("calls").is_empty());
+
+    // 2. TTL expiry.
+    let (mut d_exp, calls_exp) = build_daemon(&["pay invoice", "confirm pay"], Some(pay_plan()));
+    push_turn_input(&mut d_exp, now);
+    assert!(matches!(
+        d_exp
+            .step_tick_with_context(&base_ctx, dummy_post)
+            .await
+            .expect("t1"),
+        DaemonTurnOutcome::AwaitingVoiceConfirmation { .. }
+    ));
+    push_turn_input(&mut d_exp, now + Duration::from_millis(200));
+    let ctx_expired = LiveContextSnapshot {
+        captured_at_ms: 10_000 + DaemonConfig::default().confirmation_ttl_ms + 500,
+        ..base_ctx.clone()
+    };
+    assert!(matches!(
+        d_exp
+            .step_tick_with_context(&ctx_expired, dummy_post)
+            .await
+            .expect("t2"),
+        DaemonTurnOutcome::ConfirmationExpired { .. }
+    ));
+    assert!(calls_exp.lock().expect("calls").is_empty());
+
+    // 3. TOCTOU drift (DOM snapshot changed before approval).
+    let (mut d_toctou, calls_toctou) =
+        build_daemon(&["pay invoice", "confirm pay"], Some(pay_plan()));
+    push_turn_input(&mut d_toctou, now);
+    assert!(matches!(
+        d_toctou
+            .step_tick_with_context(&base_ctx, dummy_post)
+            .await
+            .expect("t1"),
+        DaemonTurnOutcome::AwaitingVoiceConfirmation { .. }
+    ));
+    push_turn_input(&mut d_toctou, now + Duration::from_millis(200));
+    let ctx_drifted = LiveContextSnapshot {
+        raw_snapshot: "[1] Promo Code\n[2] Pay $9999 Now".to_string(),
+        captured_at_ms: 10_500,
+        ..base_ctx.clone()
+    };
+    assert!(matches!(
+        d_toctou
+            .step_tick_with_context(&ctx_drifted, dummy_post)
+            .await
+            .expect("t2"),
+        DaemonTurnOutcome::ConfirmationExpired { .. }
+    ));
+    assert!(calls_toctou.lock().expect("calls").is_empty());
+
+    // 4. Unrelated utterance clears pending confirmation.
+    let (mut d_unrel, calls_unrel) =
+        build_daemon(&["pay invoice", "what is the weather"], Some(pay_plan()));
+    push_turn_input(&mut d_unrel, now);
+    assert!(matches!(
+        d_unrel
+            .step_tick_with_context(&base_ctx, dummy_post)
+            .await
+            .expect("t1"),
+        DaemonTurnOutcome::AwaitingVoiceConfirmation { .. }
+    ));
+    push_turn_input(&mut d_unrel, now + Duration::from_millis(200));
+    assert!(matches!(
+        d_unrel
+            .step_tick_with_context(&ctx_t2, dummy_post)
+            .await
+            .expect("t2"),
+        DaemonTurnOutcome::ConfirmationExpired { .. }
+    ));
+    assert!(calls_unrel.lock().expect("calls").is_empty());
+}
+
+#[tokio::test]
+async fn daemon_l3_plumbs_live_delta_context_and_handles_planner_errors() {
+    let captured_delta = Arc::new(Mutex::new(None));
+    let planner = Arc::new(RecordingDeltaL3Planner {
+        captured_delta: Arc::clone(&captured_delta),
+        result: Err("upstream L3 timeout".to_string()),
+    });
+    let (mut daemon, calls) = build_daemon(
+        &["compile quarterly report across all open tabs"],
+        Some(planner),
+    );
+    push_turn_input(&mut daemon, Instant::now());
+    let ctx = LiveContextSnapshot {
+        window_title: "Finance Dashboard".to_string(),
+        raw_snapshot: "[1] Export CSV".to_string(),
+        url: Some("https://example.test/finance?token=secret123".to_string()),
+        active_tab_id: Some("tab-42".to_string()),
+        captured_at_ms: 5_000,
+        vision_tokens_used: 0,
+    };
+    let out = daemon
+        .step_tick_with_context(&ctx, || UiFrameSnapshot {
+            frame_seq: 1,
+            captured_at_ms: 5_020,
+            active_window: "Finance Dashboard".to_string(),
+            active_tab_id: Some("tab-42".to_string()),
+            url: Some("https://example.test/finance".to_string()),
+            dom_hash: "h".to_string(),
+        })
+        .await
+        .expect("tick succeeds");
+    assert!(matches!(
+        out,
+        DaemonTurnOutcome::Blocked { ref reason } if reason.contains("L3 planner error")
+    ));
+    assert!(calls.lock().expect("calls").is_empty());
+
+    let delta = captured_delta
+        .lock()
+        .expect("delta lock")
+        .clone()
+        .expect("L3 planner must receive live DeltaContext");
+    let tabs = delta.tabs_summary.expect("tabs_summary populated");
+    assert!(tabs.contains("tab=tab-42"));
+    assert!(
+        !tabs.contains("secret123"),
+        "URL query secret must be redacted"
+    );
+    assert_eq!(
+        delta.desktop_summary.as_deref(),
+        Some("window=Finance Dashboard")
+    );
+    assert!(
+        delta
+            .snapshot_diff
+            .as_deref()
+            .is_some_and(|s| s.contains("Export CSV"))
+    );
+}

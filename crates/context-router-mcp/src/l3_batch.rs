@@ -60,9 +60,9 @@ pub enum L3BatchPreScan {
     },
 }
 
-fn sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
-    let cleaned: String = raw
-        .unwrap_or("")
+fn redact_and_sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
+    let (redacted, _) = redact_sensitive_snapshot(raw.unwrap_or(""), &[]);
+    let cleaned: String = redacted
         .chars()
         .filter(|c| !c.is_control())
         .take(MAX_L3_SUMMARY_CHARS)
@@ -76,18 +76,30 @@ fn sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
 }
 
 /// Strip a single optional markdown JSON code fence wrapper if present.
-fn strip_optional_json_fence(raw: &str) -> &str {
+/// Requires whitespace or newline immediately after an optional `json`/`JSON` tag.
+fn strip_optional_json_fence(raw: &str) -> Result<&str, String> {
     let trimmed = raw.trim();
-    if let Some(rest) = trimmed.strip_prefix("```") {
-        let after_lang = rest
-            .strip_prefix("json")
-            .or_else(|| rest.strip_prefix("JSON"))
-            .unwrap_or(rest);
-        if let Some(body) = after_lang.strip_suffix("```") {
-            return body.trim();
+    let Some(rest) = trimmed.strip_prefix("```") else {
+        return Ok(trimmed);
+    };
+    let Some(body_with_tag) = rest.strip_suffix("```") else {
+        return Err("unclosed markdown JSON code fence in L3 response".to_string());
+    };
+    let body = if let Some(after_tag) = body_with_tag
+        .strip_prefix("json")
+        .or_else(|| body_with_tag.strip_prefix("JSON"))
+    {
+        if after_tag.starts_with(|c: char| c.is_ascii_whitespace()) {
+            after_tag
+        } else {
+            return Err("invalid markdown JSON fence info-string in L3 response".to_string());
         }
-    }
-    trimmed
+    } else if body_with_tag.starts_with(|c: char| c.is_ascii_whitespace()) {
+        body_with_tag
+    } else {
+        return Err("unsupported markdown fence language in L3 response".to_string());
+    };
+    Ok(body.trim())
 }
 
 /// Parse a bounded JSON [`L3BatchPlan`] from raw L3 model output.
@@ -101,7 +113,7 @@ pub fn parse_l3_batch_json(raw: &str) -> Result<L3BatchPlan, String> {
             MAX_L3_RESPONSE_BYTES
         ));
     }
-    let body = strip_optional_json_fence(raw);
+    let body = strip_optional_json_fence(raw)?;
     if body.is_empty() {
         return Err("L3 response payload is empty".to_string());
     }
@@ -111,7 +123,9 @@ pub fn parse_l3_batch_json(raw: &str) -> Result<L3BatchPlan, String> {
         .summary
         .as_deref()
         .map(|s| {
-            s.chars()
+            let (redacted, _) = redact_sensitive_snapshot(s, &[]);
+            redacted
+                .chars()
                 .filter(|c| !c.is_control())
                 .take(MAX_L3_SUMMARY_CHARS)
                 .collect::<String>()
@@ -173,17 +187,18 @@ fn resolve_l3_step_ui_context(
     step: &McpToolCall,
     controls: &[VisibleControl],
 ) -> Result<Option<TargetUiContext>, String> {
-    if step.tool != "browser_act" {
+    if step.tool.trim() != "browser_act" {
         return Ok(None);
     }
     let action = step
         .arguments
         .get("action")
         .and_then(Value::as_str)
-        .unwrap_or("");
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let requires_grounded_target = matches!(
-        action,
-        "click" | "double_click" | "right_click" | "type" | "fill"
+        action.as_str(),
+        "click" | "double_click" | "right_click" | "type" | "fill" | "submit" | "drag"
     );
     let Some(idx_val) = step.arguments.get("index") else {
         if requires_grounded_target {
@@ -230,16 +245,39 @@ pub fn compile_verified_l3_batch(
         };
     }
 
-    let mut worst_confirm: Option<(IrreversibleCategory, String, Option<TargetUiContext>)> = None;
+    match serde_json::to_vec(&plan.steps) {
+        Ok(encoded) if encoded.len() <= MAX_L3_RESPONSE_BYTES => {}
+        Ok(encoded) => {
+            return L3BatchPreScan::Blocked {
+                reason: format!(
+                    "L3 batch serialized size {} bytes exceeds cap {} bytes",
+                    encoded.len(),
+                    MAX_L3_RESPONSE_BYTES
+                ),
+            };
+        }
+        Err(err) => {
+            return L3BatchPreScan::Blocked {
+                reason: format!("L3 batch serialization failed: {err}"),
+            };
+        }
+    }
+
+    let mut confirm_category: Option<IrreversibleCategory> = None;
+    let mut confirm_reasons: Vec<String> = Vec::new();
+    let mut confirm_labels: Vec<String> = Vec::new();
+    let mut confirm_nearby: Vec<String> = Vec::new();
+    let mut any_unverified_confirm = false;
     let mut grounded_labels: Vec<String> = Vec::new();
 
     for (idx, step) in plan.steps.iter().enumerate() {
-        if step.tool.trim().is_empty() {
+        let trimmed_tool = step.tool.trim();
+        if trimmed_tool.is_empty() {
             return L3BatchPreScan::Blocked {
                 reason: format!("L3 batch step {} has empty tool name", idx + 1),
             };
         }
-        if step.tool == "batch" {
+        if trimmed_tool == "batch" {
             return L3BatchPreScan::Blocked {
                 reason: format!("nested `batch` tool is forbidden at L3 step {}", idx + 1),
             };
@@ -255,11 +293,40 @@ pub fn compile_verified_l3_batch(
                 return L3BatchPreScan::Blocked { reason };
             }
             SafetyVerdict::RequireConfirmation { category, reason } => {
-                if worst_confirm
-                    .as_ref()
-                    .is_none_or(|(cur, _, _)| category.severity() > cur.severity())
-                {
-                    worst_confirm = Some((category, reason, step_ui_ctx));
+                if let Some(existing) = confirm_category {
+                    if existing != category {
+                        return L3BatchPreScan::Blocked {
+                            reason: format!(
+                                "multi-category irreversible L3 batch forbidden ({existing:?} + {category:?}); split into separate turns"
+                            ),
+                        };
+                    }
+                } else {
+                    confirm_category = Some(category);
+                }
+                confirm_reasons.push(reason);
+                match step_ui_ctx {
+                    Some(ctx) => {
+                        if let Some(label) = ctx
+                            .control_label
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            confirm_labels.push(label.to_string());
+                        }
+                        if let Some(nearby) = ctx
+                            .nearby_text
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            confirm_nearby.push(nearby.to_string());
+                        }
+                    }
+                    None => {
+                        any_unverified_confirm = true;
+                    }
                 }
             }
             SafetyVerdict::Allow => {
@@ -281,25 +348,27 @@ pub fn compile_verified_l3_batch(
     };
 
     let step_count = plan.steps.len();
-    let summary = sanitize_summary(plan.summary.as_deref(), step_count);
+    let summary = redact_and_sanitize_summary(plan.summary.as_deref(), step_count);
 
-    if let Some((category, reason, worst_ctx)) = worst_confirm {
-        let ui_ctx = worst_ctx.or_else(|| {
-            if grounded_labels.is_empty() {
+    if let Some(category) = confirm_category {
+        // Never fall back to unrelated `Allow` step labels when a confirmation-requiring
+        // step had no `TargetUiContext` (e.g., `desktop_act` click or `fs_write(overwrite)`),
+        // because `safety::evaluate_recursive` applies the batch `ui_ctx` to every step.
+        let ui_ctx =
+            if any_unverified_confirm || (confirm_labels.is_empty() && confirm_nearby.is_empty()) {
                 None
             } else {
                 Some(TargetUiContext {
-                    control_label: Some(grounded_labels.join(" | ")),
-                    nearby_text: None,
+                    control_label: (!confirm_labels.is_empty()).then(|| confirm_labels.join(" | ")),
+                    nearby_text: (!confirm_nearby.is_empty()).then(|| confirm_nearby.join(" | ")),
                 })
-            }
-        });
+            };
         return L3BatchPreScan::RequireConfirmation {
             batch_call,
             step_count,
             ui_ctx,
             category,
-            reason,
+            reason: confirm_reasons.join("; "),
             summary,
         };
     }

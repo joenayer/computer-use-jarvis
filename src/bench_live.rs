@@ -817,3 +817,28 @@ where
         results,
     }
 }
+
+#[cfg(test)]
+mod l3_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn outcome_matches_l3_batch_executed_only_for_batch_tool() {
+        let l3_out = DaemonTurnOutcome::L3BatchExecuted {
+            steps: 3,
+            summary: "filter invoices".to_string(),
+        };
+        assert!(outcome_matches(
+            &l3_out,
+            &ExpectedBenchOutcome::ExecutedTool("batch".to_string())
+        ));
+        assert!(!outcome_matches(
+            &l3_out,
+            &ExpectedBenchOutcome::ExecutedTool("browser_act".to_string())
+        ));
+        assert!(!outcome_matches(
+            &l3_out,
+            &ExpectedBenchOutcome::EscalatedL3
+        ));
+    }
+}
