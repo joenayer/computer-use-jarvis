@@ -169,6 +169,7 @@ fn main() -> ExitCode {
                     endpoint: env_cfg,
                     no_l2: opts.no_l2,
                     no_l3: opts.no_l3,
+                    custom_mask_patterns: Vec::new(),
                 };
                 match rt.block_on(run_external_bench_suite_live_3layer(
                     &opts.suite_path,
@@ -194,7 +195,7 @@ fn main() -> ExitCode {
             }
         } else {
             println!(
-                "{} [{}]: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={} l1={} l2={} l3={}",
+                "{} [{}]: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={} l1={} l2={} l2_enabled={} l3={} l3_enabled={} l3_escalated={}",
                 sanitize_hud_text(&report.suite_name),
                 report.execution_mode.as_str(),
                 report.pass_at_1_pct,
@@ -212,7 +213,10 @@ fn main() -> ExitCode {
                 report.transport_errors,
                 report.layer_telemetry.l1_reflex_executed,
                 report.layer_telemetry.l2_ril_executed,
+                report.layer_telemetry.l2_enabled,
                 report.layer_telemetry.l3_batch_executed,
+                report.layer_telemetry.l3_enabled,
+                report.layer_telemetry.escalated_l3_unhandled,
             );
         }
         return ExitCode::SUCCESS;

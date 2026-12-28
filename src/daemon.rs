@@ -197,6 +197,9 @@ pub struct DaemonMetrics {
     pub confirmations_expired: u64,
     pub confirmations_unrelated: u64,
     pub blocked: u64,
+    /// L2/L3 planner runtime or transport errors (kept distinct from policy `blocked` counts).
+    #[serde(default)]
+    pub planner_errors: u64,
     pub captcha_paused: u64,
     pub mid_task_steers: u64,
 }
@@ -1203,16 +1206,29 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         C: ContextSnapshotProvider,
     {
         let before_ctx = ctx_provider.capture_before(now_ms).await?;
+        self.step_tick_with_live_post(&before_ctx, ctx_provider)
+            .await
+    }
+
+    /// Execute a single daemon tick using a caller-supplied pre-action context
+    /// while capturing real post-action frames (including live DOM/CAPTCHA
+    /// changes) via `ctx_provider.capture_after_with_dom`.
+    pub async fn step_tick_with_live_post<C>(
+        &mut self,
+        ctx: &LiveContextSnapshot,
+        ctx_provider: &mut C,
+    ) -> Result<DaemonTurnOutcome, String>
+    where
+        C: ContextSnapshotProvider,
+    {
         let mut live_post = LiveContextPostCapture {
             provider: ctx_provider,
-            now_ms,
+            now_ms: ctx.captured_at_ms,
             highest_seq: self.pipeline.current_frame_seq(),
             post_count: 0,
             latest: None,
         };
-        let outcome = self
-            .step_tick_with_async_post(&before_ctx, &mut live_post)
-            .await?;
+        let outcome = self.step_tick_with_async_post(ctx, &mut live_post).await?;
         self.pipeline.advance_frame_seq_to(live_post.highest_seq);
         Ok(outcome)
     }
@@ -1669,7 +1685,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                             .await;
                         break self.record_outcome_and_map(aborted, None, &active_ctx);
                     }
-                    self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                    self.metrics.planner_errors = self.metrics.planner_errors.saturating_add(1);
                     break DaemonTurnOutcome::Blocked {
                         reason: format!("L2 planner error: {err}"),
                     };
@@ -1707,7 +1723,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                                 .await;
                             break self.record_outcome_and_map(aborted, None, &active_ctx);
                         }
-                        self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                        self.metrics.planner_errors = self.metrics.planner_errors.saturating_add(1);
                         break DaemonTurnOutcome::Blocked {
                             reason: format!("L3 planner error: {err}"),
                         };
@@ -1952,12 +1968,6 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             focus,
             approved_step,
         } = exec;
-        let window_title = ctx.window_title.as_str();
-        let raw_snapshot = ctx.raw_snapshot.as_str();
-        let url = ctx.url.as_deref();
-        let active_tab_id = ctx.active_tab_id.as_deref();
-        let now_ms = ctx.captured_at_ms;
-
         let mut executed_steps = 0usize;
         let mut last_tool = String::new();
 
@@ -1980,12 +1990,29 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 };
             }
 
+            let refreshed_ctx = if idx > 0 {
+                Some(refresh_context_from_post(ctx, post_capture))
+            } else {
+                None
+            };
+            let step_ctx = refreshed_ctx.as_ref().unwrap_or(ctx);
+            let step_window_title = step_ctx.window_title.as_str();
+            let step_raw_snapshot = step_ctx.raw_snapshot.as_str();
+            let step_url = step_ctx.url.as_deref();
+            let step_active_tab_id = step_ctx.active_tab_id.as_deref();
+            let step_now_ms = step_ctx.captured_at_ms;
+
             let remaining_tools: Vec<&str> = plan[idx.saturating_add(1)..]
                 .iter()
                 .map(|s| s.call.tool.as_str())
                 .collect();
-            let step_before =
-                self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
+            let step_before = self.build_before_frame(
+                step_window_title,
+                step_raw_snapshot,
+                step_url,
+                step_active_tab_id,
+                step_now_ms,
+            );
             let step_token = approved_step
                 .filter(|(approved_idx, _)| *approved_idx == idx)
                 .map(|(_, tok)| tok);
@@ -1995,12 +2022,12 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     is_final: true,
                     stability_ms: u32::MAX,
                 },
-                raw_snapshot,
+                raw_snapshot: step_raw_snapshot,
                 controls,
                 target_rect: None,
                 expected_focus: focus,
                 before_frame: &step_before,
-                now_ms,
+                now_ms: step_now_ms,
                 approval_token: step_token,
             };
             let step_out = self
