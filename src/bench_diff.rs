@@ -1294,19 +1294,16 @@ fn normalize_path_for_collision(path: &Path) -> PathBuf {
     strip_cur_dir_components(&joined)
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
-    if a == b {
-        return true;
-    }
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        a.to_string_lossy()
+    a == b
+        || a.to_string_lossy()
             .eq_ignore_ascii_case(&b.to_string_lossy())
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        false
-    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn normalized_paths_equal(a: &Path, b: &Path) -> bool {
+    a == b
 }
 
 /// Ensure an export destination `target` (such as `--diff-out`) does not
