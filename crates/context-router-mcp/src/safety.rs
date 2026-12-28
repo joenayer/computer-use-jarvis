@@ -62,7 +62,7 @@ pub enum IrreversibleCategory {
 impl IrreversibleCategory {
     /// Severity rank (higher = more severe when multiple keywords appear).
     #[must_use]
-    const fn severity(self) -> u8 {
+    pub(crate) const fn severity(self) -> u8 {
         match self {
             Self::Pay => 6,
             Self::Transfer => 5,

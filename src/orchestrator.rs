@@ -962,6 +962,76 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
         .await
     }
 
+    /// Execute a pre-scanned L3 compound `batch` [`McpToolCall`] through the exact
+    /// same abort, CAPTCHA, safety/confirmation, HUD auto-dodge, and post-action
+    /// verification pipeline used for L1 and L2 actions.
+    pub async fn dispatch_planned_l3_batch_async_post<P>(
+        &mut self,
+        batch_call: &McpToolCall,
+        ui_ctx: Option<&TargetUiContext>,
+        input: &TurnInput<'_>,
+        force_confirmation: bool,
+        post_capture: &mut P,
+    ) -> OrchestratorOutcome
+    where
+        P: AsyncPostCapture + ?Sized,
+    {
+        let turn_start = Instant::now();
+        if self.abort_latch.signal().is_aborted() {
+            self.record_redacted_queued(&batch_call.tool);
+            let receipt = self.build_stop_receipt("aborted before L3 batch dispatch");
+            self.hud_sink.render(
+                &HudState::Stopped {
+                    receipt: receipt.clone(),
+                },
+                None,
+            );
+            return OrchestratorOutcome::Aborted { receipt };
+        }
+
+        if let Some(challenge) = self
+            .captcha
+            .inspect(input.before_frame.url.as_deref(), input.raw_snapshot)
+        {
+            self.hud_sink.render(
+                &HudState::CaptchaHandoff {
+                    challenge: challenge.indicator.clone(),
+                },
+                None,
+            );
+            return OrchestratorOutcome::CaptchaPaused {
+                challenge: challenge.indicator,
+            };
+        }
+
+        let strict_confirmation = match evaluate_tool_call(batch_call, ui_ctx) {
+            SafetyVerdict::Block { reason } => {
+                self.hud_sink.render(
+                    &HudState::Blocked {
+                        reason: reason.clone(),
+                    },
+                    None,
+                );
+                return OrchestratorOutcome::Blocked { reason };
+            }
+            SafetyVerdict::RequireConfirmation { .. } => true,
+            SafetyVerdict::Allow => force_confirmation,
+        };
+
+        self.dispatch_and_verify_async(
+            DispatchRequest {
+                layer: "L3",
+                tool_call: batch_call,
+                ui_ctx,
+                input,
+                turn_start,
+                strict_confirmation,
+            },
+            post_capture,
+        )
+        .await
+    }
+
     /// Transcribe raw PCM audio via `audio-stt` and immediately run [`Self::step_turn`].
     pub async fn step_audio_pcm<B, F>(
         &mut self,

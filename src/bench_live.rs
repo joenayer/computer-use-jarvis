@@ -445,6 +445,9 @@ fn outcome_matches(outcome: &DaemonTurnOutcome, expected: &ExpectedBenchOutcome)
             DaemonTurnOutcome::L2Executed { last_tool, .. },
             ExpectedBenchOutcome::ExecutedTool(exp),
         ) => last_tool == exp,
+        (DaemonTurnOutcome::L3BatchExecuted { .. }, ExpectedBenchOutcome::ExecutedTool(exp)) => {
+            exp == "batch"
+        }
         (DaemonTurnOutcome::Steered { outcome, .. }, exp) => outcome_matches(outcome, exp),
         (
             DaemonTurnOutcome::AwaitingVoiceConfirmation { .. },
