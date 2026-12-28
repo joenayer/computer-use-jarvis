@@ -12,9 +12,10 @@ use computer_use_jarvis::bench_live::{
     validate_export_target,
 };
 use computer_use_jarvis::bench_pack::{
-    compare_bench_pack_reports, export_bench_pack_report_with_diff, export_pack_baseline_diff,
-    load_bench_pack_report_file, render_pack_baseline_diff_markdown, render_pack_markdown,
-    run_bench_pack_live_3layer_filtered, run_bench_pack_replay_filtered,
+    OfflineBenchDiff, compare_bench_artifact_files, compare_bench_pack_reports,
+    export_bench_pack_report_with_diff, export_pack_baseline_diff, load_bench_pack_report_file,
+    render_pack_baseline_diff_markdown, render_pack_markdown, run_bench_pack_live_3layer_filtered,
+    run_bench_pack_replay_filtered,
 };
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
@@ -187,6 +188,9 @@ fn main() -> ExitCode {
         );
         println!(
             "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--diff-out PATH] [--format json|markdown] [--compare-baseline PATH] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-suite] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+        );
+        println!(
+            "       computer-use-jarvis --bench-diff <baseline.json> <current.json> [--json] [--diff-out PATH] [--format json|markdown] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-suite] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N]"
         );
         return ExitCode::SUCCESS;
     }
@@ -621,6 +625,154 @@ fn main() -> ExitCode {
                 }
                 return ExitCode::FAILURE;
             }
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let CliCommand::BenchDiff(opts) = command {
+        let effective_thresholds = match resolve_effective_thresholds(
+            opts.thresholds_file.as_deref().map(Path::new),
+            &opts.thresholds,
+            &opts.threshold_overrides,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!(
+                    "bench-diff thresholds policy failed: {}",
+                    sanitize_hud_text(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(diff_out) = opts.diff_out_path.as_deref() {
+            let mut others: Vec<(&str, &Path)> = vec![
+                ("baseline", Path::new(&opts.baseline_path)),
+                ("current", Path::new(&opts.current_path)),
+            ];
+            if let Some(tf) = opts.thresholds_file.as_deref() {
+                others.push(("--thresholds-file", Path::new(tf)));
+            }
+            if let Err(err) = ensure_distinct_export_path(Path::new(diff_out), &others) {
+                eprintln!("bench-diff diff export failed: {}", sanitize_hud_text(&err));
+                return ExitCode::FAILURE;
+            }
+            if let Err(err) = validate_export_target(Path::new(diff_out)) {
+                eprintln!(
+                    "bench-diff diff export failed: {}",
+                    sanitize_hud_text(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+        let offline_diff = match compare_bench_artifact_files(
+            Path::new(&opts.baseline_path),
+            Path::new(&opts.current_path),
+            &effective_thresholds,
+        ) {
+            Ok(diff) => diff,
+            Err(err) => {
+                eprintln!("bench-diff failed: {}", sanitize_hud_text(&err.to_string()));
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(diff_out) = opts.diff_out_path.as_deref() {
+            let diff_fmt = infer_diff_export_format(diff_out, opts.report_format);
+            let export_res = match &offline_diff {
+                OfflineBenchDiff::Suite(diff) => {
+                    export_baseline_diff(diff, Path::new(diff_out), diff_fmt)
+                }
+                OfflineBenchDiff::Pack(diff) => {
+                    export_pack_baseline_diff(diff, Path::new(diff_out), diff_fmt)
+                }
+            };
+            if let Err(err) = export_res {
+                eprintln!(
+                    "bench-diff diff export failed: {}",
+                    sanitize_hud_text(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+        match &offline_diff {
+            OfflineBenchDiff::Suite(diff) => {
+                let status = if diff.regressed { "REGRESSION" } else { "PASS" };
+                let summary_line = format!(
+                    "baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} added_cats={} removed_cats={} removed_tasks={}",
+                    diff.pass_at_1_delta_pp,
+                    diff.current_trials,
+                    diff.pass_all_delta_pp,
+                    diff.p50_latency_delta_us,
+                    diff.p95_latency_delta_us,
+                    diff.vision_tokens_delta,
+                    diff.transport_errors_delta,
+                    diff.added_categories.len(),
+                    diff.removed_categories.len(),
+                    diff.removed_tasks.len(),
+                );
+                if opts.json_output || opts.report_format == Some(BenchReportFormat::Json) {
+                    match serde_json::to_string_pretty(diff) {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => {
+                            eprintln!(
+                                "failed to serialize bench-diff report: {}",
+                                sanitize_hud_text(&err.to_string())
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    eprintln!("{summary_line}");
+                } else if opts.report_format == Some(BenchReportFormat::Markdown) {
+                    print!(
+                        "{}",
+                        render_baseline_diff_markdown(diff).trim_start_matches('\n')
+                    );
+                } else {
+                    println!("{summary_line}");
+                }
+            }
+            OfflineBenchDiff::Pack(diff) => {
+                let status = if diff.regressed { "REGRESSION" } else { "PASS" };
+                let removed_tasks = diff.total_removed_tasks();
+                let summary_line = format!(
+                    "pack-baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} suites_compared={} added_suites={} removed_suites={} added_cats={} removed_cats={} removed_tasks={}",
+                    diff.pass_at_1_delta_pp,
+                    diff.current_trials,
+                    diff.pass_all_delta_pp,
+                    diff.p50_latency_delta_us,
+                    diff.p95_latency_delta_us,
+                    diff.vision_tokens_delta,
+                    diff.transport_errors_delta,
+                    diff.suite_diffs.len(),
+                    diff.added_suites.len(),
+                    diff.removed_suites.len(),
+                    diff.added_categories.len(),
+                    diff.removed_categories.len(),
+                    removed_tasks,
+                );
+                if opts.json_output || opts.report_format == Some(BenchReportFormat::Json) {
+                    match serde_json::to_string_pretty(diff) {
+                        Ok(json) => println!("{json}"),
+                        Err(err) => {
+                            eprintln!(
+                                "failed to serialize bench-diff report: {}",
+                                sanitize_hud_text(&err.to_string())
+                            );
+                            return ExitCode::FAILURE;
+                        }
+                    }
+                    eprintln!("{summary_line}");
+                } else if opts.report_format == Some(BenchReportFormat::Markdown) {
+                    print!("{}", render_pack_baseline_diff_markdown(diff));
+                } else {
+                    println!("{summary_line}");
+                }
+            }
+        }
+        if opts.fail_on_regression && offline_diff.is_regressed() {
+            for reason in offline_diff.regression_reasons() {
+                eprintln!("regression: {}", sanitize_hud_text(reason));
+            }
+            return ExitCode::FAILURE;
         }
         return ExitCode::SUCCESS;
     }

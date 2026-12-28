@@ -927,8 +927,15 @@ fn read_bounded_json_file(
     Ok(buf)
 }
 
+pub(crate) fn read_bounded_report_bytes(
+    path: &Path,
+    label: &str,
+) -> Result<Vec<u8>, BenchDiffError> {
+    read_bounded_json_file(path, MAX_BASELINE_REPORT_BYTES, label)
+}
+
 pub(crate) fn read_bounded_baseline_bytes(path: &Path) -> Result<Vec<u8>, BenchDiffError> {
-    read_bounded_json_file(path, MAX_BASELINE_REPORT_BYTES, "baseline")
+    read_bounded_report_bytes(path, "baseline")
 }
 
 /// Load and validate a regression thresholds policy JSON file (`--thresholds-file`).
