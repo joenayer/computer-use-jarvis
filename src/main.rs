@@ -17,6 +17,9 @@ use computer_use_jarvis::bench_pack::{
     render_pack_baseline_diff_markdown, render_pack_markdown, run_bench_pack_live_3layer_filtered,
     run_bench_pack_replay_filtered,
 };
+use computer_use_jarvis::bench_trend::{
+    analyze_bench_trend_files, export_bench_trend_report, render_bench_trend_markdown,
+};
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
     run_live_daemon_with_notify, run_native_daemon_with_drivers,
@@ -191,6 +194,9 @@ fn main() -> ExitCode {
         );
         println!(
             "       computer-use-jarvis --bench-diff <baseline.json> <current.json> [--json] [--diff-out PATH] [--format json|markdown] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-suite] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N]"
+        );
+        println!(
+            "       computer-use-jarvis --bench-trend <run1.json> <run2.json> [<run3.json> ...] [--json] [--out PATH] [--format json|markdown] [--fail-on-flaky]"
         );
         return ExitCode::SUCCESS;
     }
@@ -771,6 +777,99 @@ fn main() -> ExitCode {
         if opts.fail_on_regression && offline_diff.is_regressed() {
             for reason in offline_diff.regression_reasons() {
                 eprintln!("regression: {}", sanitize_hud_text(reason));
+            }
+            return ExitCode::FAILURE;
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let CliCommand::BenchTrend(opts) = command {
+        if let Some(out_path) = opts.out_path.as_deref() {
+            let labels: Vec<String> = (0..opts.report_paths.len())
+                .map(|idx| format!("report[{idx}]"))
+                .collect();
+            let others: Vec<(&str, &Path)> = labels
+                .iter()
+                .zip(opts.report_paths.iter())
+                .map(|(label, path)| (label.as_str(), Path::new(path)))
+                .collect();
+            if let Err(err) = ensure_distinct_export_path(Path::new(out_path), &others) {
+                eprintln!("bench-trend export failed: {}", sanitize_hud_text(&err));
+                return ExitCode::FAILURE;
+            }
+            if let Err(err) = validate_export_target(Path::new(out_path)) {
+                eprintln!("bench-trend export failed: {}", sanitize_hud_text(&err));
+                return ExitCode::FAILURE;
+            }
+        }
+        let report_paths: Vec<&Path> = opts.report_paths.iter().map(Path::new).collect();
+        let trend = match analyze_bench_trend_files(&report_paths) {
+            Ok(report) => report,
+            Err(err) => {
+                eprintln!(
+                    "bench-trend failed: {}",
+                    sanitize_hud_text(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        if let Some(out_path) = opts.out_path.as_deref() {
+            let out_fmt = infer_diff_export_format(out_path, opts.report_format);
+            if let Err(err) = export_bench_trend_report(&trend, Path::new(out_path), out_fmt) {
+                eprintln!(
+                    "bench-trend export failed: {}",
+                    sanitize_hud_text(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+        let status = if trend.flaky_tasks.is_empty() {
+            "STABLE"
+        } else {
+            "FLAKY"
+        };
+        let summary_line = format!(
+            "bench-trend [{status}]: kind={} runs={} trials={} pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} flaky={}",
+            trend.artifact_kind.as_str(),
+            trend.run_count,
+            trend.trials,
+            trend.pass_at_1_delta_pp,
+            trend.trials,
+            trend.pass_all_delta_pp,
+            trend.p50_latency_delta_us,
+            trend.p95_latency_delta_us,
+            trend.vision_tokens_delta,
+            trend.transport_errors_delta,
+            trend.flaky_tasks.len(),
+        );
+        if opts.json_output || opts.report_format == Some(BenchReportFormat::Json) {
+            match serde_json::to_string_pretty(&trend) {
+                Ok(json) => println!("{json}"),
+                Err(err) => {
+                    eprintln!(
+                        "failed to serialize bench-trend report: {}",
+                        sanitize_hud_text(&err.to_string())
+                    );
+                    return ExitCode::FAILURE;
+                }
+            }
+            eprintln!("{summary_line}");
+        } else if opts.report_format == Some(BenchReportFormat::Markdown) {
+            print!("{}", render_bench_trend_markdown(&trend));
+        } else {
+            println!("{summary_line}");
+        }
+        if opts.fail_on_flaky && !trend.flaky_tasks.is_empty() {
+            for ft in &trend.flaky_tasks {
+                eprintln!(
+                    "flaky: {} (runs={}, pass@1={}, pass^{}={}, flips={})",
+                    sanitize_hud_text(&ft.task_id),
+                    ft.runs_observed,
+                    ft.pass_at_1_runs,
+                    trend.trials,
+                    ft.pass_all_runs,
+                    ft.flips
+                );
             }
             return ExitCode::FAILURE;
         }

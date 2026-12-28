@@ -472,7 +472,10 @@ impl BenchPackBaselineDiff {
     }
 }
 
-fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), BenchDiffError> {
+pub(crate) fn validate_pack_invariants(
+    pack: &BenchPackReport,
+    label: &str,
+) -> Result<(), BenchDiffError> {
     if pack.pack_name.trim().is_empty() {
         return Err(BenchDiffError::InvalidReport(format!(
             "{label} pack report has empty pack_name"
@@ -1259,13 +1262,13 @@ impl OfflineBenchDiff {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BenchArtifactKind {
+pub(crate) enum BenchArtifactKind {
     Suite,
     Pack,
 }
 
 impl BenchArtifactKind {
-    const fn as_str(self) -> &'static str {
+    pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::Suite => "single-suite",
             Self::Pack => "benchmark pack",
@@ -1273,7 +1276,7 @@ impl BenchArtifactKind {
     }
 }
 
-fn parse_and_classify_bench_artifact(
+pub(crate) fn parse_and_classify_bench_artifact(
     bytes: &[u8],
     label: &str,
 ) -> Result<(BenchArtifactKind, serde_json::Value), BenchDiffError> {

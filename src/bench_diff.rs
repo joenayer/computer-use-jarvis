@@ -1323,7 +1323,7 @@ pub fn ensure_distinct_export_path(target: &Path, others: &[(&str, &Path)]) -> R
             || normalized_paths_equal(&norm_target, &normalize_path_for_collision(other))
         {
             return Err(format!(
-                "--diff-out target collides with {label} path; use a distinct output file"
+                "export target collides with {label} path; use a distinct output file"
             ));
         }
     }
