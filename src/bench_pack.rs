@@ -63,21 +63,23 @@ pub struct BenchPackReport {
     pub suites: Vec<LiveBenchReport>,
 }
 
-fn validate_pack_dir(dir: &Path) -> Result<(), String> {
+pub(crate) fn validate_dir_path(dir: &Path, label: &str) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
-        return Err("pack directory path cannot be empty".to_string());
+        return Err(format!("{label} directory path cannot be empty"));
     }
     let raw = dir.as_os_str().to_string_lossy();
     if raw.contains('\0') {
-        return Err("pack directory path cannot contain NUL bytes".to_string());
+        return Err(format!("{label} directory path cannot contain NUL bytes"));
     }
     if raw.ends_with('/') || raw.ends_with('\\') {
-        return Err("pack directory path cannot end with a directory separator".to_string());
+        return Err(format!(
+            "{label} directory path cannot end with a directory separator"
+        ));
     }
     if dir.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(
-            "pack directory path cannot contain parent directory traversal ('..')".to_string(),
-        );
+        return Err(format!(
+            "{label} directory path cannot contain parent directory traversal ('..')"
+        ));
     }
 
     let mut prefix = PathBuf::new();
@@ -98,48 +100,54 @@ fn validate_pack_dir(dir: &Path) -> Result<(), String> {
                 prefix.push(seg);
                 let meta = std::fs::symlink_metadata(&prefix).map_err(|err| {
                     format!(
-                        "pack directory '{}' is not accessible: {err}",
+                        "{label} directory '{}' is not accessible: {err}",
                         prefix.display()
                     )
                 })?;
                 if meta.file_type().is_symlink() {
                     return Err(format!(
-                        "pack directory or ancestor '{}' cannot be a symlink",
+                        "{label} directory or ancestor '{}' cannot be a symlink",
                         prefix.display()
                     ));
                 }
                 if !meta.file_type().is_dir() {
                     return Err(format!(
-                        "pack directory path '{}' is not a directory",
+                        "{label} directory path '{}' is not a directory",
                         prefix.display()
                     ));
                 }
             }
             Component::ParentDir => {
-                return Err(
-                    "pack directory path cannot contain parent directory traversal ('..')"
-                        .to_string(),
-                );
+                return Err(format!(
+                    "{label} directory path cannot contain parent directory traversal ('..')"
+                ));
             }
         }
     }
 
     let meta = std::fs::symlink_metadata(dir).map_err(|err| {
         format!(
-            "failed to inspect pack directory '{}': {err}",
+            "failed to inspect {label} directory '{}': {err}",
             dir.display()
         )
     })?;
     if meta.file_type().is_symlink() {
         return Err(format!(
-            "pack directory '{}' cannot be a symlink",
+            "{label} directory '{}' cannot be a symlink",
             dir.display()
         ));
     }
     if !meta.file_type().is_dir() {
-        return Err(format!("pack path '{}' must be a directory", dir.display()));
+        return Err(format!(
+            "{label} path '{}' must be a directory",
+            dir.display()
+        ));
     }
     Ok(())
+}
+
+fn validate_pack_dir(dir: &Path) -> Result<(), String> {
+    validate_dir_path(dir, "pack")
 }
 
 /// Deterministically discover `.jsonl` benchmark suites inside `dir`.

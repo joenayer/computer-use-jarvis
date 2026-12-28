@@ -13,18 +13,205 @@ use crate::bench_live::{
     write_atomic_export_file,
 };
 use crate::bench_pack::{
-    BenchArtifactKind, BenchPackReport, parse_and_classify_bench_artifact, validate_pack_invariants,
+    BenchArtifactKind, BenchPackReport, parse_and_classify_bench_artifact, validate_dir_path,
+    validate_pack_invariants,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Maximum number of benchmark report artifacts accepted in a single trend run.
 pub const MAX_TREND_REPORTS: usize = 64;
 
 /// Maximum number of unique tasks tracked across all reports in a trend analysis.
 pub const MAX_TREND_UNIQUE_TASKS: usize = 10_000;
+
+/// Maximum number of directory entries scanned when discovering trend reports.
+pub const MAX_TREND_DIR_SCAN: usize = 1_024;
+
+/// Floating-point tolerance for trend drift threshold comparisons.
+pub const TREND_FLOAT_EPS: f64 = 1e-6;
+
+/// Optional trend-level drift and flake quality gates evaluated over a [`BenchTrendReport`].
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TrendGateThresholds {
+    #[serde(default)]
+    pub max_flaky_tasks: Option<usize>,
+    #[serde(default)]
+    pub max_pass_at_1_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_pass_all_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_p95_ratio: Option<f64>,
+}
+
+impl TrendGateThresholds {
+    /// Validate that all configured trend gate thresholds are finite and within valid bounds.
+    pub fn validate(&self) -> Result<(), BenchDiffError> {
+        if let Some(pp) = self.max_pass_at_1_drop_pp
+            && (!pp.is_finite() || !(0.0..=100.0).contains(&pp))
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "max_pass_at_1_drop_pp must be finite within 0.0..=100.0 (got {pp})"
+            )));
+        }
+        if let Some(pp) = self.max_pass_all_drop_pp
+            && (!pp.is_finite() || !(0.0..=100.0).contains(&pp))
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "max_pass_all_drop_pp must be finite within 0.0..=100.0 (got {pp})"
+            )));
+        }
+        if let Some(ratio) = self.max_p95_ratio
+            && (!ratio.is_finite() || ratio < 1.0)
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "max_p95_ratio must be finite and >= 1.0 (got {ratio})"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Discover `.json` benchmark report files inside `dir` in deterministic ascending
+/// filename order, optionally keeping only the trailing `last` (`2..=MAX_TREND_REPORTS`)
+/// entries. Fails closed on symlinks, non-directories, scan-cap overflow, or `< 2` / `> 64`
+/// selected files.
+pub fn discover_trend_report_files(
+    dir: &Path,
+    last: Option<usize>,
+) -> Result<Vec<PathBuf>, BenchDiffError> {
+    if let Some(n) = last
+        && !(2..=MAX_TREND_REPORTS).contains(&n)
+    {
+        return Err(BenchDiffError::InvalidThreshold(format!(
+            "--last must be between 2 and {MAX_TREND_REPORTS} (got {n})"
+        )));
+    }
+    validate_dir_path(dir, "trend").map_err(BenchDiffError::InvalidPath)?;
+
+    let entries = std::fs::read_dir(dir)
+        .map_err(|err| BenchDiffError::Io(format!("cannot read trend dir: {err}")))?;
+    let mut json_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut scanned = 0usize;
+    for entry_res in entries {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_TREND_DIR_SCAN {
+            return Err(BenchDiffError::IncompatibleReports(format!(
+                "trend directory exceeds maximum entry scan cap ({MAX_TREND_DIR_SCAN})"
+            )));
+        }
+        let entry = entry_res
+            .map_err(|err| BenchDiffError::Io(format!("cannot read trend dir entry: {err}")))?;
+        let path = entry.path();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        let is_json = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("json"));
+        if !is_json {
+            continue;
+        }
+        let entry_meta = std::fs::symlink_metadata(&path)
+            .map_err(|err| BenchDiffError::Io(format!("cannot stat trend file: {err}")))?;
+        if entry_meta.file_type().is_symlink() {
+            return Err(BenchDiffError::InvalidPath(
+                "trend report directory contains a symlinked .json file".to_string(),
+            ));
+        }
+        if !entry_meta.is_file() {
+            return Err(BenchDiffError::InvalidPath(format!(
+                "trend report entry '{file_name}' is not a regular file"
+            )));
+        }
+        json_files.push((file_name, path));
+    }
+
+    json_files.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
+    let mut paths: Vec<PathBuf> = json_files.into_iter().map(|(_, p)| p).collect();
+    if let Some(n) = last
+        && paths.len() > n
+    {
+        paths = paths.split_off(paths.len() - n);
+    }
+    if paths.len() < 2 {
+        return Err(BenchDiffError::IncompatibleReports(format!(
+            "trend directory requires at least 2 .json report files (found {})",
+            paths.len()
+        )));
+    }
+    if paths.len() > MAX_TREND_REPORTS {
+        return Err(BenchDiffError::IncompatibleReports(format!(
+            "trend directory has {} .json files, exceeding max {MAX_TREND_REPORTS} (use --last N)",
+            paths.len()
+        )));
+    }
+    Ok(paths)
+}
+
+/// Evaluate configured [`TrendGateThresholds`] against a [`BenchTrendReport`],
+/// returning a list of violation descriptions (empty when all gates pass).
+pub fn evaluate_bench_trend_gates(
+    report: &BenchTrendReport,
+    gates: &TrendGateThresholds,
+) -> Result<Vec<String>, BenchDiffError> {
+    gates.validate()?;
+    if report.points.len() < 2 {
+        return Err(BenchDiffError::IncompatibleReports(
+            "trend report must contain at least 2 points".to_string(),
+        ));
+    }
+    let mut violations = Vec::new();
+    if let Some(limit) = gates.max_flaky_tasks
+        && report.flaky_tasks.len() > limit
+    {
+        violations.push(format!(
+            "flaky task count {} exceeds max_flaky_tasks ({limit})",
+            report.flaky_tasks.len()
+        ));
+    }
+    if let Some(limit) = gates.max_pass_at_1_drop_pp
+        && report.pass_at_1_delta_pp < -(limit + TREND_FLOAT_EPS)
+    {
+        violations.push(format!(
+            "Pass@1 dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
+            report.pass_at_1_delta_pp, report.run_count
+        ));
+    }
+    if let Some(limit) = gates.max_pass_all_drop_pp
+        && report.pass_all_delta_pp < -(limit + TREND_FLOAT_EPS)
+    {
+        violations.push(format!(
+            "Pass^{} dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
+            report.trials, report.pass_all_delta_pp, report.run_count
+        ));
+    }
+    if let Some(limit) = gates.max_p95_ratio {
+        let first_p95 = report.points[0].p95_latency_us;
+        let last_p95 = report.points[report.points.len() - 1].p95_latency_us;
+        if first_p95 == 0 {
+            if last_p95 > 0 {
+                violations.push(format!(
+                    "p95 latency rose from 0us to {last_p95}us (exceeds max_p95_ratio {limit:.2}x)"
+                ));
+            }
+        } else {
+            let ratio = last_p95 as f64 / first_p95 as f64;
+            if ratio > limit + TREND_FLOAT_EPS {
+                violations.push(format!(
+                    "p95 latency ratio {ratio:.2}x ({first_p95}us -> {last_p95}us) exceeds max_p95_ratio ({limit:.2}x)"
+                ));
+            }
+        }
+    }
+    Ok(violations)
+}
 
 /// Homogeneous artifact kind of a benchmark trend series.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
