@@ -7,7 +7,10 @@
 //! (first -> latest delta + min/max bounds), detects per-task flakiness (pass^k
 //! flips across runs), and renders sanitized JSON or Markdown reports.
 
-use crate::bench_diff::{BenchDiffError, read_bounded_report_bytes, validate_report_invariants};
+use crate::bench_diff::{
+    BenchDiffError, read_bounded_report_bytes, read_bounded_thresholds_bytes,
+    validate_report_invariants,
+};
 use crate::bench_live::{
     BenchLiveError, BenchReportFormat, LiveBenchReport, sanitize_markdown_cell,
     write_atomic_export_file,
@@ -102,7 +105,7 @@ impl TrendGateThresholds {
 /// Rejects unknown JSON fields (`#[serde(deny_unknown_fields)]`), symlinks,
 /// traversal paths, oversized files, and out-of-range threshold values.
 pub fn load_trend_gate_thresholds_file(path: &Path) -> Result<TrendGateThresholds, BenchDiffError> {
-    let bytes = read_bounded_report_bytes(path, "trend policy")?;
+    let bytes = read_bounded_thresholds_bytes(path, "trend policy")?;
     let gates: TrendGateThresholds = serde_json::from_slice(&bytes)
         .map_err(|err| BenchDiffError::InvalidJson(format!("trend policy JSON: {err}")))?;
     gates.validate()?;
