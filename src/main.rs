@@ -3,6 +3,7 @@ use computer_use_jarvis::bench::{
 };
 use computer_use_jarvis::bench_diff::{
     compare_bench_reports, load_bench_report_file, render_baseline_diff_markdown,
+    resolve_effective_thresholds,
 };
 use computer_use_jarvis::bench_live::{
     BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, export_bench_report_with_diff,
@@ -137,15 +138,35 @@ fn main() -> ExitCode {
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         println!(
-            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         println!(
-            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-suite] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--thresholds-file PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--max-category-pass-all-drop PP] [--max-category-p95-ratio RATIO] [--max-category-vision-increase N] [--fail-on-removed-category] [--fail-on-removed-suite] [--fail-on-removed-task] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
 
     if let CliCommand::BenchLive(opts) = command {
+        let effective_thresholds = match resolve_effective_thresholds(
+            opts.thresholds_file.as_deref().map(Path::new),
+            &opts.thresholds,
+            &opts.threshold_overrides,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!(
+                    "bench-live thresholds policy failed: {}",
+                    sanitize_hud_text(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        if effective_thresholds.fail_on_removed_suite {
+            eprintln!(
+                "bench-live thresholds policy failed: fail_on_removed_suite is only valid with --bench-pack"
+            );
+            return ExitCode::FAILURE;
+        }
         let baseline_report = match opts.compare_baseline.as_deref() {
             Some(path) => match load_bench_report_file(Path::new(path)) {
                 Ok(report) => Some(report),
@@ -223,7 +244,8 @@ fn main() -> ExitCode {
             }
         };
         let baseline_diff = match baseline_report.as_ref() {
-            Some(baseline) => match compare_bench_reports(baseline, &report, &opts.thresholds) {
+            Some(baseline) => match compare_bench_reports(baseline, &report, &effective_thresholds)
+            {
                 Ok(diff) => Some(diff),
                 Err(err) => {
                     eprintln!(
@@ -331,6 +353,20 @@ fn main() -> ExitCode {
     }
 
     if let CliCommand::BenchPack(opts) = command {
+        let effective_thresholds = match resolve_effective_thresholds(
+            opts.thresholds_file.as_deref().map(Path::new),
+            &opts.thresholds,
+            &opts.threshold_overrides,
+        ) {
+            Ok(t) => t,
+            Err(err) => {
+                eprintln!(
+                    "bench-pack thresholds policy failed: {}",
+                    sanitize_hud_text(&err.to_string())
+                );
+                return ExitCode::FAILURE;
+            }
+        };
         let baseline_pack = match opts.compare_baseline.as_deref() {
             Some(path) => match load_bench_pack_report_file(Path::new(path)) {
                 Ok(pack) => Some(pack),
@@ -398,16 +434,18 @@ fn main() -> ExitCode {
             }
         };
         let baseline_diff = match baseline_pack.as_ref() {
-            Some(baseline) => match compare_bench_pack_reports(baseline, &pack, &opts.thresholds) {
-                Ok(diff) => Some(diff),
-                Err(err) => {
-                    eprintln!(
-                        "bench-pack baseline diff failed: {}",
-                        sanitize_hud_text(&err.to_string())
-                    );
-                    return ExitCode::FAILURE;
+            Some(baseline) => {
+                match compare_bench_pack_reports(baseline, &pack, &effective_thresholds) {
+                    Ok(diff) => Some(diff),
+                    Err(err) => {
+                        eprintln!(
+                            "bench-pack baseline diff failed: {}",
+                            sanitize_hud_text(&err.to_string())
+                        );
+                        return ExitCode::FAILURE;
+                    }
                 }
-            },
+            }
             None => None,
         };
         if let Some(out_path) = opts.out_path.as_deref() {

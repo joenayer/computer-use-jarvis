@@ -297,12 +297,17 @@ fn checked_in_baseline_passes_active_cli_gate_fails_on_removed_category_and_matc
     // on both ubuntu-latest and windows-latest (no ubuntu-only if: guard on the replay gate).
     let ci_yml = std::fs::read_to_string(manifest_dir.join(".github/workflows/ci.yml"))
         .expect("read ci.yml");
+    let policy = computer_use_jarvis::bench_diff::load_regression_thresholds_file(
+        &manifest_dir.join("baselines/replay_pack_policy.json"),
+    )
+    .expect("load checked-in CI replay pack policy");
     assert!(
         ci_yml.contains("--compare-baseline baselines/replay_pack_t2.json")
-            && ci_yml.contains("--fail-on-removed-category")
-            && ci_yml.contains("--fail-on-removed-suite")
-            && ci_yml.contains("--fail-on-regression"),
-        "ci.yml must enforce active baseline diff gate against baselines/replay_pack_t2.json"
+            && ci_yml.contains("--thresholds-file baselines/replay_pack_policy.json")
+            && ci_yml.contains("--fail-on-regression")
+            && policy.fail_on_removed_category
+            && policy.fail_on_removed_suite,
+        "ci.yml and baselines/replay_pack_policy.json must enforce active baseline diff gate"
     );
     let gate_section = ci_yml
         .split("Benchmark Pack Replay Gate")

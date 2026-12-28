@@ -22,6 +22,9 @@ use std::path::Path;
 /// Hard cap on baseline JSON report size (4 MiB).
 pub const MAX_BASELINE_REPORT_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Hard cap on regression thresholds policy JSON file size (64 KiB).
+pub const MAX_THRESHOLDS_FILE_BYTES: u64 = 64 * 1024;
+
 /// Hard cap on category breakdown rows accepted in a report.
 pub const MAX_CATEGORY_BREAKDOWN_ROWS: usize = 32;
 
@@ -43,17 +46,17 @@ pub enum BenchDiffError {
 impl fmt::Display for BenchDiffError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidPath(msg) => write!(f, "invalid baseline path: {msg}"),
-            Self::Io(msg) => write!(f, "baseline I/O error: {msg}"),
+            Self::InvalidPath(msg) => write!(f, "invalid path: {msg}"),
+            Self::Io(msg) => write!(f, "I/O error: {msg}"),
             Self::FileTooLarge {
                 size_bytes,
                 limit_bytes,
             } => write!(
                 f,
-                "baseline report size {size_bytes} bytes exceeds cap of {limit_bytes} bytes"
+                "file size {size_bytes} bytes exceeds cap of {limit_bytes} bytes"
             ),
-            Self::InvalidJson(msg) => write!(f, "invalid baseline report JSON: {msg}"),
-            Self::InvalidReport(msg) => write!(f, "invalid baseline report: {msg}"),
+            Self::InvalidJson(msg) => write!(f, "invalid JSON: {msg}"),
+            Self::InvalidReport(msg) => write!(f, "invalid benchmark report: {msg}"),
             Self::IncompatibleReports(msg) => write!(f, "incompatible benchmark reports: {msg}"),
             Self::InvalidThreshold(msg) => write!(f, "invalid regression threshold: {msg}"),
         }
@@ -179,6 +182,146 @@ impl RegressionThresholds {
     }
 }
 
+/// Optional CLI overrides layered on top of a loaded [`RegressionThresholds`]
+/// policy file (`--thresholds-file <path.json>`).
+///
+/// Only fields explicitly supplied on the command line are `Some(...)`; omitted
+/// fields preserve the value loaded from the policy file. On the CLI, boolean
+/// removal gates (`--fail-on-removed-category`, `--fail-on-removed-suite`,
+/// `--fail-on-removed-task`) are tighten-only (`Some(true)`) so ad-hoc CLI flags
+/// cannot accidentally disable a checked-in CI coverage gate.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ThresholdOverrides {
+    #[serde(default)]
+    pub max_pass_at_1_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_pass_all_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_transport_error_increase: Option<u64>,
+    #[serde(default)]
+    pub max_vision_token_increase: Option<u64>,
+    #[serde(default)]
+    pub max_p95_latency_ratio: Option<f64>,
+    #[serde(default)]
+    pub max_category_pass_at_1_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_category_pass_all_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_category_p95_latency_ratio: Option<f64>,
+    #[serde(default)]
+    pub max_category_vision_token_increase: Option<u64>,
+    #[serde(default)]
+    pub fail_on_removed_category: Option<bool>,
+    #[serde(default)]
+    pub fail_on_removed_suite: Option<bool>,
+    #[serde(default)]
+    pub fail_on_removed_task: Option<bool>,
+}
+
+impl ThresholdOverrides {
+    /// Returns `true` when no individual threshold flag was explicitly supplied.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Return a new [`RegressionThresholds`] starting from `base` and applying
+    /// every `Some(...)` override present on `self`.
+    #[must_use]
+    pub fn apply_to(&self, base: &RegressionThresholds) -> RegressionThresholds {
+        let mut out = base.clone();
+        if let Some(v) = self.max_pass_at_1_drop_pp {
+            out.max_pass_at_1_drop_pp = v;
+        }
+        if let Some(v) = self.max_pass_all_drop_pp {
+            out.max_pass_all_drop_pp = v;
+        }
+        if let Some(v) = self.max_transport_error_increase {
+            out.max_transport_error_increase = v;
+        }
+        if let Some(v) = self.max_vision_token_increase {
+            out.max_vision_token_increase = v;
+        }
+        if let Some(v) = self.max_p95_latency_ratio {
+            out.max_p95_latency_ratio = Some(v);
+        }
+        if let Some(v) = self.max_category_pass_at_1_drop_pp {
+            out.max_category_pass_at_1_drop_pp = Some(v);
+        }
+        if let Some(v) = self.max_category_pass_all_drop_pp {
+            out.max_category_pass_all_drop_pp = Some(v);
+        }
+        if let Some(v) = self.max_category_p95_latency_ratio {
+            out.max_category_p95_latency_ratio = Some(v);
+        }
+        if let Some(v) = self.max_category_vision_token_increase {
+            out.max_category_vision_token_increase = Some(v);
+        }
+        if let Some(v) = self.fail_on_removed_category {
+            out.fail_on_removed_category = v;
+        }
+        if let Some(v) = self.fail_on_removed_suite {
+            out.fail_on_removed_suite = v;
+        }
+        if let Some(v) = self.fail_on_removed_task {
+            out.fail_on_removed_task = v;
+        }
+        out
+    }
+}
+
+/// Strict on-disk schema for `--thresholds-file <path.json>` policy files.
+///
+/// Rejects unknown or misspelled fields (`deny_unknown_fields`) so a typo in a
+/// CI policy file fails closed instead of silently falling back to defaults.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RegressionThresholdsFile {
+    #[serde(default)]
+    max_pass_at_1_drop_pp: f64,
+    #[serde(default)]
+    max_pass_all_drop_pp: f64,
+    #[serde(default)]
+    max_transport_error_increase: u64,
+    #[serde(default)]
+    max_vision_token_increase: u64,
+    #[serde(default)]
+    max_p95_latency_ratio: Option<f64>,
+    #[serde(default)]
+    max_category_pass_at_1_drop_pp: Option<f64>,
+    #[serde(default)]
+    max_category_pass_all_drop_pp: Option<f64>,
+    #[serde(default)]
+    max_category_p95_latency_ratio: Option<f64>,
+    #[serde(default)]
+    max_category_vision_token_increase: Option<u64>,
+    #[serde(default)]
+    fail_on_removed_category: bool,
+    #[serde(default)]
+    fail_on_removed_suite: bool,
+    #[serde(default)]
+    fail_on_removed_task: bool,
+}
+
+impl From<RegressionThresholdsFile> for RegressionThresholds {
+    fn from(file: RegressionThresholdsFile) -> Self {
+        Self {
+            max_pass_at_1_drop_pp: file.max_pass_at_1_drop_pp,
+            max_pass_all_drop_pp: file.max_pass_all_drop_pp,
+            max_transport_error_increase: file.max_transport_error_increase,
+            max_vision_token_increase: file.max_vision_token_increase,
+            max_p95_latency_ratio: file.max_p95_latency_ratio,
+            max_category_pass_at_1_drop_pp: file.max_category_pass_at_1_drop_pp,
+            max_category_pass_all_drop_pp: file.max_category_pass_all_drop_pp,
+            max_category_p95_latency_ratio: file.max_category_p95_latency_ratio,
+            max_category_vision_token_increase: file.max_category_vision_token_increase,
+            fail_on_removed_category: file.fail_on_removed_category,
+            fail_on_removed_suite: file.fail_on_removed_suite,
+            fail_on_removed_task: file.fail_on_removed_task,
+        }
+    }
+}
+
 /// Per-category delta between a baseline and current benchmark report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CategoryBaselineDiff {
@@ -198,6 +341,25 @@ pub struct CategoryBaselineDiff {
     #[serde(default)]
     pub current_p95_latency_us: u64,
     pub vision_tokens_delta: i128,
+}
+
+impl CategoryBaselineDiff {
+    /// Compute `current_p95_latency_us / baseline_p95_latency_us`.
+    ///
+    /// Returns `Some(1.0)` when both baseline and current are `0us`, and `None`
+    /// when baseline is `0us` and current is `> 0us` (undefined spike).
+    #[must_use]
+    pub fn p95_latency_ratio(&self) -> Option<f64> {
+        if self.baseline_p95_latency_us == 0 {
+            if self.current_p95_latency_us == 0 {
+                Some(1.0)
+            } else {
+                None
+            }
+        } else {
+            Some(self.current_p95_latency_us as f64 / self.baseline_p95_latency_us as f64)
+        }
+    }
 }
 
 /// Structured diff between a baseline [`LiveBenchReport`] and a current run.
@@ -234,24 +396,28 @@ pub struct BenchBaselineDiff {
     pub regression_reasons: Vec<String>,
 }
 
-fn validate_baseline_path(path: &Path) -> Result<Metadata, BenchDiffError> {
-    validate_safe_file_path(path, "baseline").map_err(BenchDiffError::InvalidPath)?;
+fn validate_bounded_json_path(
+    path: &Path,
+    limit_bytes: u64,
+    label: &str,
+) -> Result<Metadata, BenchDiffError> {
+    validate_safe_file_path(path, label).map_err(BenchDiffError::InvalidPath)?;
     let meta = std::fs::symlink_metadata(path)
-        .map_err(|err| BenchDiffError::Io(format!("failed to inspect baseline file: {err}")))?;
+        .map_err(|err| BenchDiffError::Io(format!("failed to inspect {label} file: {err}")))?;
     if meta.file_type().is_symlink() {
-        return Err(BenchDiffError::InvalidPath(
-            "baseline path cannot be a symlink".to_string(),
-        ));
+        return Err(BenchDiffError::InvalidPath(format!(
+            "{label} path cannot be a symlink"
+        )));
     }
     if !meta.file_type().is_file() {
-        return Err(BenchDiffError::InvalidPath(
-            "baseline path must be a regular file".to_string(),
-        ));
+        return Err(BenchDiffError::InvalidPath(format!(
+            "{label} path must be a regular file"
+        )));
     }
-    if meta.len() > MAX_BASELINE_REPORT_BYTES {
+    if meta.len() > limit_bytes {
         return Err(BenchDiffError::FileTooLarge {
             size_bytes: meta.len(),
-            limit_bytes: MAX_BASELINE_REPORT_BYTES,
+            limit_bytes,
         });
     }
     Ok(meta)
@@ -629,17 +795,16 @@ pub(crate) fn evaluate_category_regressions(
     }
     if let Some(max_ratio) = thresholds.max_category_p95_latency_ratio {
         for cdiff in category_diffs {
-            if cdiff.baseline_p95_latency_us == 0 && cdiff.current_p95_latency_us > 0 {
-                reasons.push(format!(
-                    "{scope_prefix}category {} p95 latency regressed from 0us to {}us (max ratio {:.3}x)",
-                    sanitize_markdown_cell(&cdiff.category),
-                    cdiff.current_p95_latency_us,
-                    max_ratio
-                ));
-            } else if cdiff.baseline_p95_latency_us > 0 {
-                let ratio =
-                    cdiff.current_p95_latency_us as f64 / cdiff.baseline_p95_latency_us as f64;
-                if ratio.is_nan() || ratio > max_ratio + FLOAT_EPS {
+            match cdiff.p95_latency_ratio() {
+                None => {
+                    reasons.push(format!(
+                        "{scope_prefix}category {} p95 latency regressed from 0us to {}us (max ratio {:.3}x)",
+                        sanitize_markdown_cell(&cdiff.category),
+                        cdiff.current_p95_latency_us,
+                        max_ratio
+                    ));
+                }
+                Some(ratio) if ratio.is_nan() || ratio > max_ratio + FLOAT_EPS => {
                     reasons.push(format!(
                         "{scope_prefix}category {} p95 latency ratio {:.3}x ({}us vs {}us) exceeds {:.3}x",
                         sanitize_markdown_cell(&cdiff.category),
@@ -649,6 +814,7 @@ pub(crate) fn evaluate_category_regressions(
                         max_ratio
                     ));
                 }
+                Some(_) => {}
             }
         }
     }
@@ -705,8 +871,12 @@ pub(crate) fn append_category_diffs_markdown(
     append_sanitized_task_list(md, "Removed Categories", removed_categories);
 }
 
-pub(crate) fn read_bounded_baseline_bytes(path: &Path) -> Result<Vec<u8>, BenchDiffError> {
-    let _pre_meta = validate_baseline_path(path)?;
+fn read_bounded_json_file(
+    path: &Path,
+    limit_bytes: u64,
+    label: &str,
+) -> Result<Vec<u8>, BenchDiffError> {
+    let _pre_meta = validate_bounded_json_path(path, limit_bytes, label)?;
 
     let mut open_opts = OpenOptions::new();
     open_opts.read(true);
@@ -717,43 +887,81 @@ pub(crate) fn read_bounded_baseline_bytes(path: &Path) -> Result<Vec<u8>, BenchD
     }
     let file = open_opts
         .open(path)
-        .map_err(|err| BenchDiffError::Io(format!("failed to open baseline file: {err}")))?;
+        .map_err(|err| BenchDiffError::Io(format!("failed to open {label} file: {err}")))?;
 
     let open_meta = file
         .metadata()
-        .map_err(|err| BenchDiffError::Io(format!("failed to stat opened baseline file: {err}")))?;
+        .map_err(|err| BenchDiffError::Io(format!("failed to stat opened {label} file: {err}")))?;
     if !open_meta.is_file() {
-        return Err(BenchDiffError::InvalidPath(
-            "opened baseline descriptor is not a regular file".to_string(),
-        ));
+        return Err(BenchDiffError::InvalidPath(format!(
+            "opened {label} descriptor is not a regular file"
+        )));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
         if open_meta.dev() != _pre_meta.dev() || open_meta.ino() != _pre_meta.ino() {
-            return Err(BenchDiffError::InvalidPath(
-                "baseline file changed during open (TOCTOU mismatch)".to_string(),
-            ));
+            return Err(BenchDiffError::InvalidPath(format!(
+                "{label} file changed during open (TOCTOU mismatch)"
+            )));
         }
     }
-    if open_meta.len() > MAX_BASELINE_REPORT_BYTES {
+    if open_meta.len() > limit_bytes {
         return Err(BenchDiffError::FileTooLarge {
             size_bytes: open_meta.len(),
-            limit_bytes: MAX_BASELINE_REPORT_BYTES,
+            limit_bytes,
         });
     }
 
     let mut buf = Vec::with_capacity((open_meta.len() as usize).min(64 * 1024));
-    file.take(MAX_BASELINE_REPORT_BYTES.saturating_add(1))
+    file.take(limit_bytes.saturating_add(1))
         .read_to_end(&mut buf)
-        .map_err(|err| BenchDiffError::Io(format!("failed to read baseline file: {err}")))?;
-    if (buf.len() as u64) > MAX_BASELINE_REPORT_BYTES {
+        .map_err(|err| BenchDiffError::Io(format!("failed to read {label} file: {err}")))?;
+    if (buf.len() as u64) > limit_bytes {
         return Err(BenchDiffError::FileTooLarge {
             size_bytes: buf.len() as u64,
-            limit_bytes: MAX_BASELINE_REPORT_BYTES,
+            limit_bytes,
         });
     }
     Ok(buf)
+}
+
+pub(crate) fn read_bounded_baseline_bytes(path: &Path) -> Result<Vec<u8>, BenchDiffError> {
+    read_bounded_json_file(path, MAX_BASELINE_REPORT_BYTES, "baseline")
+}
+
+/// Load and validate a regression thresholds policy JSON file (`--thresholds-file`).
+///
+/// Fails closed on unsafe paths, symlinks, TOCTOU swaps, files exceeding
+/// [`MAX_THRESHOLDS_FILE_BYTES`], malformed JSON, unknown fields, or out-of-range
+/// threshold values.
+pub fn load_regression_thresholds_file(
+    path: &Path,
+) -> Result<RegressionThresholds, BenchDiffError> {
+    let buf = read_bounded_json_file(path, MAX_THRESHOLDS_FILE_BYTES, "thresholds policy")?;
+    let parsed: RegressionThresholdsFile = serde_json::from_slice(&buf)
+        .map_err(|err| BenchDiffError::InvalidJson(format!("thresholds policy JSON: {err}")))?;
+    let thresholds = RegressionThresholds::from(parsed);
+    thresholds.validate()?;
+    Ok(thresholds)
+}
+
+/// Resolve the effective [`RegressionThresholds`] by optionally loading a policy
+/// file and layering explicit CLI [`ThresholdOverrides`] on top.
+pub fn resolve_effective_thresholds(
+    thresholds_file: Option<&Path>,
+    cli_thresholds: &RegressionThresholds,
+    overrides: &ThresholdOverrides,
+) -> Result<RegressionThresholds, BenchDiffError> {
+    let effective = match thresholds_file {
+        Some(path) => {
+            let base = load_regression_thresholds_file(path)?;
+            overrides.apply_to(&base)
+        }
+        None => cli_thresholds.clone(),
+    };
+    effective.validate()?;
+    Ok(effective)
 }
 
 /// Load and validate a previously exported [`LiveBenchReport`] JSON file.

@@ -1,0 +1,12 @@
+{
+  "max_pass_at_1_drop_pp": 0.0,
+  "max_pass_all_drop_pp": 0.0,
+  "max_transport_error_increase": 0,
+  "max_vision_token_increase": 0,
+  "max_category_pass_at_1_drop_pp": 0.0,
+  "max_category_pass_all_drop_pp": 0.0,
+  "max_category_vision_token_increase": 0,
+  "fail_on_removed_category": true,
+  "fail_on_removed_suite": true,
+  "fail_on_removed_task": true
+}
