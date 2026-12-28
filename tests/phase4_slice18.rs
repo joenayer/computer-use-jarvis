@@ -57,6 +57,7 @@ fn cli_parses_configurable_regression_thresholds_and_rejects_invalid() {
             max_p95_latency_ratio: Some(1.5),
             max_category_pass_at_1_drop_pp: None,
             fail_on_removed_category: false,
+            fail_on_removed_suite: false,
         }
     );
 

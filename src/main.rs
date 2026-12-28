@@ -140,7 +140,7 @@ fn main() -> ExitCode {
             "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--fail-on-removed-category] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         println!(
-            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--fail-on-removed-category] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-pack <suites_dir> [--trials N] [--category CAT] [--task-id PREFIX] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--max-pass-at-1-drop PP] [--max-pass-all-drop PP] [--max-category-pass-at-1-drop PP] [--fail-on-removed-category] [--fail-on-removed-suite] [--max-p95-ratio RATIO] [--max-vision-increase N] [--max-transport-errors N] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
@@ -296,7 +296,7 @@ fn main() -> ExitCode {
         if let Some(diff) = baseline_diff.as_ref() {
             let status = if diff.regressed { "REGRESSION" } else { "PASS" };
             let summary_line = format!(
-                "baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} newly_failing={} newly_passing={} added={} removed={}",
+                "baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} newly_failing={} newly_passing={} added={} removed={} added_cats={} removed_cats={}",
                 diff.pass_at_1_delta_pp,
                 diff.current_trials,
                 diff.pass_all_delta_pp,
@@ -308,6 +308,8 @@ fn main() -> ExitCode {
                 diff.newly_passing_tasks.len(),
                 diff.added_tasks.len(),
                 diff.removed_tasks.len(),
+                diff.added_categories.len(),
+                diff.removed_categories.len(),
             );
             if opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Markdown) {
                 print!("{}", render_baseline_diff_markdown(diff));
@@ -471,7 +473,7 @@ fn main() -> ExitCode {
         if let Some(diff) = baseline_diff.as_ref() {
             let status = if diff.regressed { "REGRESSION" } else { "PASS" };
             let summary_line = format!(
-                "pack-baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} suites_compared={} added_suites={} removed_suites={}",
+                "pack-baseline-diff [{status}]: pass@1={:+.1}pp pass^{}={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} suites_compared={} added_suites={} removed_suites={} added_cats={} removed_cats={}",
                 diff.pass_at_1_delta_pp,
                 diff.current_trials,
                 diff.pass_all_delta_pp,
@@ -482,6 +484,8 @@ fn main() -> ExitCode {
                 diff.suite_diffs.len(),
                 diff.added_suites.len(),
                 diff.removed_suites.len(),
+                diff.added_categories.len(),
+                diff.removed_categories.len(),
             );
             if opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Markdown) {
                 print!("{}", render_pack_baseline_diff_markdown(diff));

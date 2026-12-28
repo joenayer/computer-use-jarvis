@@ -211,6 +211,7 @@ fn parse_bench_common_flags(
     let mut pass_all_drop_set = false;
     let mut category_pass_at_1_drop_set = false;
     let mut fail_on_removed_category_set = false;
+    let mut fail_on_removed_suite_set = false;
     let mut p95_ratio_set = false;
     let mut vision_increase_set = false;
     let mut transport_errors_set = false;
@@ -369,6 +370,20 @@ fn parse_bench_common_flags(
                 opts.thresholds.fail_on_removed_category = true;
                 fail_on_removed_category_set = true;
             }
+            "--fail-on-removed-suite" => {
+                if cmd_name != "--bench-pack" {
+                    return Err(CliError(
+                        "--fail-on-removed-suite is only valid with --bench-pack".to_string(),
+                    ));
+                }
+                if fail_on_removed_suite_set {
+                    return Err(CliError(
+                        "duplicate --fail-on-removed-suite flag".to_string(),
+                    ));
+                }
+                opts.thresholds.fail_on_removed_suite = true;
+                fail_on_removed_suite_set = true;
+            }
             "--max-p95-ratio" => {
                 if p95_ratio_set {
                     return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
@@ -440,6 +455,7 @@ fn parse_bench_common_flags(
         || pass_all_drop_set
         || category_pass_at_1_drop_set
         || fail_on_removed_category_set
+        || fail_on_removed_suite_set
         || p95_ratio_set
         || vision_increase_set
         || transport_errors_set;

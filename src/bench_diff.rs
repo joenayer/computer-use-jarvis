@@ -86,6 +86,10 @@ pub struct RegressionThresholds {
     /// the current run as a regression (prevents silent coverage drops).
     #[serde(default)]
     pub fail_on_removed_category: bool,
+    /// When `true`, treat any suite present in the baseline pack but absent from
+    /// the current pack as a regression (prevents dropping overlapping-category suites).
+    #[serde(default)]
+    pub fail_on_removed_suite: bool,
 }
 
 impl Default for RegressionThresholds {
@@ -98,6 +102,7 @@ impl Default for RegressionThresholds {
             max_p95_latency_ratio: None,
             max_category_pass_at_1_drop_pp: None,
             fail_on_removed_category: false,
+            fail_on_removed_suite: false,
         }
     }
 }

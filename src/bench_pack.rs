@@ -750,9 +750,18 @@ pub fn compare_bench_pack_reports(
             added_suites.push((*name).to_string());
         }
     }
+    let suite_thresholds = RegressionThresholds {
+        fail_on_removed_category: false,
+        fail_on_removed_suite: false,
+        ..thresholds.clone()
+    };
     for (name, base_suite) in &base_map {
         if let Some(curr_suite) = curr_map.get(name) {
-            suite_diffs.push(compare_bench_reports(base_suite, curr_suite, thresholds)?);
+            suite_diffs.push(compare_bench_reports(
+                base_suite,
+                curr_suite,
+                &suite_thresholds,
+            )?);
         } else {
             removed_suites.push((*name).to_string());
         }
@@ -828,6 +837,14 @@ pub fn compare_bench_pack_reports(
         "pack ",
         &mut regression_reasons,
     );
+    if thresholds.fail_on_removed_suite {
+        for suite in &removed_suites {
+            regression_reasons.push(format!(
+                "pack suite {} was removed from benchmark pack",
+                sanitize_markdown_cell(suite)
+            ));
+        }
+    }
 
     for sdiff in &suite_diffs {
         if sdiff.regressed {
