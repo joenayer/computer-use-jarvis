@@ -576,8 +576,8 @@ async fn daemon_l2_fallback_halts_fail_closed_on_blocked_ungrounded_confirmation
     assert!(matches!(out_a, DaemonTurnOutcome::Blocked { .. }));
     assert_eq!(
         calls_a.lock().expect("calls_a").len(),
-        1,
-        "step 1 ran, step 2 blocked, step 3 must not execute"
+        0,
+        "pre-scan blocks entire L2 plan before executing step 1"
     );
 
     // B: Action cap rejects runaway L2 plan without executing anything.

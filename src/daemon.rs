@@ -14,7 +14,9 @@ use jarvis_context_router_mcp::l2_live::L2LiveClient;
 use jarvis_context_router_mcp::l2_stream::L2StreamEvent;
 use jarvis_context_router_mcp::mcp_client::{McpToolOutput, McpTransport};
 use jarvis_context_router_mcp::privacy::FirstFramePreview;
-use jarvis_context_router_mcp::safety::{ConfirmationChallenge, TargetUiContext};
+use jarvis_context_router_mcp::safety::{
+    ConfirmationChallenge, SafetyVerdict, TargetUiContext, evaluate_tool_call,
+};
 use jarvis_context_router_mcp::streaming::TranscriptChunk;
 use jarvis_context_router_mcp::verifier::{FocusExpectation, UiFrameSnapshot};
 use jarvis_hotkey_abort::AbortSignal;
@@ -103,6 +105,7 @@ pub struct DaemonMetrics {
     pub confirmations_approved: u64,
     pub confirmations_denied: u64,
     pub confirmations_expired: u64,
+    pub confirmations_unrelated: u64,
     pub blocked: u64,
     pub captcha_paused: u64,
 }
@@ -582,6 +585,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 confirmations_approved: 0,
                 confirmations_denied: 0,
                 confirmations_expired: 0,
+                confirmations_unrelated: 0,
                 blocked: 0,
                 captcha_paused: 0,
             },
@@ -613,6 +617,8 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         &mut self,
         window_title: &str,
         raw_snapshot: &str,
+        url: Option<&str>,
+        active_tab_id: Option<&str>,
         now_ms: u64,
     ) -> UiFrameSnapshot {
         let frame_seq = self.pipeline.next_frame_seq();
@@ -620,8 +626,8 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             frame_seq,
             captured_at_ms: now_ms,
             active_window: window_title.to_string(),
-            active_tab_id: None,
-            url: None,
+            active_tab_id: active_tab_id.map(str::to_string),
+            url: url.map(str::to_string),
             dom_hash: snapshot_content_hash(raw_snapshot),
         }
     }
@@ -741,16 +747,47 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
     ///    content hash invariants and handle final spoken confirmation/denial.
     /// 4. Otherwise dispatch through [`JarvisOrchestrator::step_turn`], falling
     ///    back to [`L2RilPlanner`] when L1 escalates.
+    ///
+    /// Convenience wrapper around [`Self::step_tick_with_context`] when URL and
+    /// active tab ID are not available.
     pub async fn step_tick<F>(
         &mut self,
         window_title: &str,
         raw_snapshot: &str,
         now_ms: u64,
+        post_capture: F,
+    ) -> Result<DaemonTurnOutcome, String>
+    where
+        F: FnMut() -> UiFrameSnapshot,
+    {
+        let ctx = LiveContextSnapshot {
+            window_title: window_title.to_string(),
+            raw_snapshot: raw_snapshot.to_string(),
+            url: None,
+            active_tab_id: None,
+            captured_at_ms: now_ms,
+            vision_tokens_used: 0,
+        };
+        self.step_tick_with_context(&ctx, post_capture).await
+    }
+
+    /// Execute a single daemon tick using a full [`LiveContextSnapshot`],
+    /// threading `url` and `active_tab_id` into pre-action frames for URL-aware
+    /// CAPTCHA detection and tab-aware focus verification.
+    pub async fn step_tick_with_context<F>(
+        &mut self,
+        ctx: &LiveContextSnapshot,
         mut post_capture: F,
     ) -> Result<DaemonTurnOutcome, String>
     where
         F: FnMut() -> UiFrameSnapshot,
     {
+        let window_title = ctx.window_title.as_str();
+        let raw_snapshot = ctx.raw_snapshot.as_str();
+        let url = ctx.url.as_deref();
+        let active_tab_id = ctx.active_tab_id.as_deref();
+        let now_ms = ctx.captured_at_ms;
+
         self.metrics.ticks = self.metrics.ticks.saturating_add(1);
 
         let chunk = match self.pipeline.poll_voice_chunk()? {
@@ -810,8 +847,8 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 }
                 VoiceConfirmationIntent::Unrelated => {
                     self.pending_confirmation = None;
-                    self.metrics.confirmations_expired =
-                        self.metrics.confirmations_expired.saturating_add(1);
+                    self.metrics.confirmations_unrelated =
+                        self.metrics.confirmations_unrelated.saturating_add(1);
                     self.pipeline.orchestrator_mut().render_idle_hud();
                     return Ok(DaemonTurnOutcome::ConfirmationExpired {
                         reason: "unrelated utterance cleared pending confirmation".to_string(),
@@ -838,9 +875,15 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     let controls = parse_snapshot_controls(raw_snapshot);
                     let focus = FocusExpectation {
                         window_title: Some(window_title.to_string()),
-                        tab_id: None,
+                        tab_id: active_tab_id.map(str::to_string),
                     };
-                    let before = self.build_before_frame(window_title, raw_snapshot, now_ms);
+                    let before = self.build_before_frame(
+                        window_title,
+                        raw_snapshot,
+                        url,
+                        active_tab_id,
+                        now_ms,
+                    );
                     let outcome = match pending.kind {
                         PendingActionKind::VoiceUtterance(orig_utterance) => {
                             let input = TurnInput {
@@ -932,9 +975,10 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         let controls = parse_snapshot_controls(raw_snapshot);
         let focus = FocusExpectation {
             window_title: Some(window_title.to_string()),
-            tab_id: None,
+            tab_id: active_tab_id.map(str::to_string),
         };
-        let before = self.build_before_frame(window_title, raw_snapshot, now_ms);
+        let before =
+            self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
         let input = TurnInput {
             chunk,
             raw_snapshot,
@@ -1027,9 +1071,11 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             });
         }
 
-        let mut executed_steps = 0usize;
-        let mut last_tool = String::new();
-        for (idx, step) in plan.iter().enumerate() {
+        // Pre-dispatch safety & grounding scan across the entire L2 plan so a
+        // blocked or ungrounded later step never leaves partial side effects
+        // from earlier steps.
+        let mut resolved_ui_ctxs: Vec<Option<TargetUiContext>> = Vec::with_capacity(plan.len());
+        for step in &plan {
             let ui_ctx = match resolve_l2_ui_context(&step.call, &controls) {
                 Ok(ctx) => ctx,
                 Err(reason) => {
@@ -1037,11 +1083,23 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     return Ok(DaemonTurnOutcome::Blocked { reason });
                 }
             };
+            if let SafetyVerdict::Block { reason } = evaluate_tool_call(&step.call, ui_ctx.as_ref())
+            {
+                self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                return Ok(DaemonTurnOutcome::Blocked { reason });
+            }
+            resolved_ui_ctxs.push(ui_ctx);
+        }
+
+        let mut executed_steps = 0usize;
+        let mut last_tool = String::new();
+        for (idx, (step, ui_ctx)) in plan.iter().zip(resolved_ui_ctxs).enumerate() {
             let remaining_tools: Vec<&str> = plan[idx.saturating_add(1)..]
                 .iter()
                 .map(|s| s.call.tool.as_str())
                 .collect();
-            let step_before = self.build_before_frame(window_title, raw_snapshot, now_ms);
+            let step_before =
+                self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
             let step_input = TurnInput {
                 chunk: TranscriptChunk {
                     text: prompt.clone(),
