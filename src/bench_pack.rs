@@ -8,15 +8,17 @@
 //! exports sanitized JSON or Markdown leaderboard reports atomically.
 
 use crate::bench_diff::{
-    BenchBaselineDiff, BenchDiffError, RegressionThresholds, compare_bench_reports,
-    read_bounded_baseline_bytes, validate_report_invariants,
+    BenchBaselineDiff, BenchDiffError, CategoryBaselineDiff, MAX_CATEGORY_BREAKDOWN_ROWS,
+    RegressionThresholds, append_category_diffs_markdown, compare_bench_reports,
+    compute_category_diffs, derive_category_rows_from_report, evaluate_category_regressions,
+    read_bounded_baseline_bytes, validate_category_breakdown_rows, validate_report_invariants,
 };
 use crate::bench_live::{
     BenchBreakdownRow, BenchExecutionMode, BenchLayerTelemetry, BenchLivePlannerConfig,
     BenchReportFormat, BenchTaskFilter, ExternalBenchTask, Live3LayerBenchSession, LiveBenchReport,
-    LiveBenchTaskResult, MAX_BENCH_TRIALS, build_breakdown_rows, is_invisible_or_bidi,
-    load_external_bench_file, percentile_us, run_external_bench_suite_with_latencies,
-    sanitize_markdown_cell, write_atomic_export_file,
+    LiveBenchTaskResult, MAX_BENCH_TRIALS, build_breakdown_rows, load_external_bench_file,
+    percentile_us, run_external_bench_suite_with_latencies, sanitize_markdown_cell,
+    write_atomic_export_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -30,7 +32,7 @@ pub const MAX_PACK_SUITES: usize = 32;
 pub const MAX_PACK_DIR_ENTRIES: usize = 1_024;
 
 /// Hard cap on category breakdown rows accepted in a [`BenchPackReport`].
-pub const MAX_PACK_CATEGORY_BREAKDOWN: usize = 32;
+pub const MAX_PACK_CATEGORY_BREAKDOWN: usize = MAX_CATEGORY_BREAKDOWN_ROWS;
 
 /// Floating-point comparison tolerance preventing IEEE-754 boundary false positives.
 const FLOAT_EPS: f64 = 1e-9;
@@ -442,6 +444,8 @@ pub struct BenchPackBaselineDiff {
     pub vision_tokens_delta: i128,
     pub safety_blocks_delta: i128,
     pub transport_errors_delta: i128,
+    #[serde(default)]
+    pub category_diffs: Vec<CategoryBaselineDiff>,
     pub suite_diffs: Vec<BenchBaselineDiff>,
     pub added_suites: Vec<String>,
     pub removed_suites: Vec<String>,
@@ -633,87 +637,14 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
         )));
     }
     if !pack.category_breakdown.is_empty() {
-        if pack.category_breakdown.len() > MAX_PACK_CATEGORY_BREAKDOWN {
-            return Err(BenchDiffError::InvalidReport(format!(
-                "{label} pack category_breakdown exceeds maximum limit of {MAX_PACK_CATEGORY_BREAKDOWN} rows"
-            )));
-        }
-        let mut cat_sum_tasks = 0usize;
-        let mut cat_sum_pass_at_1 = 0usize;
-        let mut cat_sum_pass_all = 0usize;
-        let mut cat_sum_vision = 0u64;
-        let mut seen_cats = HashSet::with_capacity(pack.category_breakdown.len());
-        for row in &pack.category_breakdown {
-            if row.label.trim().is_empty()
-                || row.label != row.label.trim()
-                || row
-                    .label
-                    .chars()
-                    .any(|c| c.is_control() || is_invisible_or_bidi(c))
-            {
-                return Err(BenchDiffError::InvalidReport(format!(
-                    "{label} pack category_breakdown row has invalid label"
-                )));
-            }
-            if !seen_cats.insert(row.label.as_str()) {
-                return Err(BenchDiffError::InvalidReport(format!(
-                    "{label} pack category_breakdown contains duplicate category '{}'",
-                    sanitize_markdown_cell(&row.label)
-                )));
-            }
-            if row.total_tasks == 0
-                || row.pass_at_1_count > row.total_tasks
-                || row.pass_all_count > row.pass_at_1_count
-                || row.p50_latency_us > row.p95_latency_us
-                || !row.pass_at_1_pct.is_finite()
-                || !(0.0..=100.0).contains(&row.pass_at_1_pct)
-                || !row.pass_all_pct.is_finite()
-                || !(0.0..=100.0).contains(&row.pass_all_pct)
-            {
-                return Err(BenchDiffError::InvalidReport(format!(
-                    "{label} pack category_breakdown row '{}' has inconsistent metrics",
-                    sanitize_markdown_cell(&row.label)
-                )));
-            }
-            let expected_row_p1 = (row.pass_at_1_count as f64 / row.total_tasks as f64) * 100.0;
-            let expected_row_pall = (row.pass_all_count as f64 / row.total_tasks as f64) * 100.0;
-            if (row.pass_at_1_pct - expected_row_p1).abs() > FLOAT_EPS
-                || (row.pass_all_pct - expected_row_pall).abs() > FLOAT_EPS
-            {
-                return Err(BenchDiffError::InvalidReport(format!(
-                    "{label} pack category_breakdown row '{}' percentage does not match count/total",
-                    sanitize_markdown_cell(&row.label)
-                )));
-            }
-            cat_sum_tasks = cat_sum_tasks.saturating_add(row.total_tasks);
-            cat_sum_pass_at_1 = cat_sum_pass_at_1.saturating_add(row.pass_at_1_count);
-            cat_sum_pass_all = cat_sum_pass_all.saturating_add(row.pass_all_count);
-            cat_sum_vision = cat_sum_vision.saturating_add(row.vision_tokens);
-        }
-        if cat_sum_tasks != pack.total_tasks {
-            return Err(BenchDiffError::InvalidReport(format!(
-                "{label} pack category_breakdown task sum ({cat_sum_tasks}) does not match total_tasks ({})",
-                pack.total_tasks
-            )));
-        }
-        if cat_sum_pass_at_1 != pack.overall_pass_at_1_count {
-            return Err(BenchDiffError::InvalidReport(format!(
-                "{label} pack category_breakdown pass_at_1 sum ({cat_sum_pass_at_1}) does not match overall_pass_at_1_count ({})",
-                pack.overall_pass_at_1_count
-            )));
-        }
-        if cat_sum_pass_all != pack.overall_pass_all_count {
-            return Err(BenchDiffError::InvalidReport(format!(
-                "{label} pack category_breakdown pass_all sum ({cat_sum_pass_all}) does not match overall_pass_all_count ({})",
-                pack.overall_pass_all_count
-            )));
-        }
-        if cat_sum_vision != pack.total_vision_tokens {
-            return Err(BenchDiffError::InvalidReport(format!(
-                "{label} pack category_breakdown vision_tokens sum ({cat_sum_vision}) does not match total_vision_tokens ({})",
-                pack.total_vision_tokens
-            )));
-        }
+        validate_category_breakdown_rows(
+            &pack.category_breakdown,
+            pack.total_tasks,
+            pack.overall_pass_at_1_count,
+            pack.overall_pass_all_count,
+            pack.total_vision_tokens,
+            &format!("{label} pack"),
+        )?;
     }
     Ok(())
 }
@@ -725,6 +656,44 @@ pub fn load_bench_pack_report_file(path: &Path) -> Result<BenchPackReport, Bench
         .map_err(|err| BenchDiffError::InvalidJson(err.to_string()))?;
     validate_pack_invariants(&pack, "baseline")?;
     Ok(pack)
+}
+
+fn derive_pack_category_rows(pack: &BenchPackReport) -> Vec<BenchBreakdownRow> {
+    if !pack.category_breakdown.is_empty() {
+        return pack.category_breakdown.clone();
+    }
+    let mut grouped: BTreeMap<String, (usize, usize, usize, u64)> = BTreeMap::new();
+    for suite in &pack.suites {
+        for row in derive_category_rows_from_report(suite) {
+            let entry = grouped.entry(row.label).or_default();
+            entry.0 = entry.0.saturating_add(row.total_tasks);
+            entry.1 = entry.1.saturating_add(row.pass_at_1_count);
+            entry.2 = entry.2.saturating_add(row.pass_all_count);
+            entry.3 = entry.3.saturating_add(row.vision_tokens);
+        }
+    }
+    grouped
+        .into_iter()
+        .map(|(label, (total, p1, pall, vision))| BenchBreakdownRow {
+            label,
+            total_tasks: total,
+            pass_at_1_count: p1,
+            pass_at_1_pct: if total == 0 {
+                0.0
+            } else {
+                (p1 as f64 / total as f64) * 100.0
+            },
+            pass_all_count: pall,
+            pass_all_pct: if total == 0 {
+                0.0
+            } else {
+                (pall as f64 / total as f64) * 100.0
+            },
+            p50_latency_us: 0,
+            p95_latency_us: 0,
+            vision_tokens: vision,
+        })
+        .collect()
 }
 
 /// Compare a fresh [`BenchPackReport`] against a baseline pack report using
@@ -832,6 +801,16 @@ pub fn compare_bench_pack_reports(
             }
         }
     }
+    let base_cat_rows = derive_pack_category_rows(baseline);
+    let curr_cat_rows = derive_pack_category_rows(current);
+    let category_diffs = compute_category_diffs(&base_cat_rows, &curr_cat_rows);
+    evaluate_category_regressions(
+        &category_diffs,
+        thresholds,
+        "pack ",
+        &mut regression_reasons,
+    );
+
     for sdiff in &suite_diffs {
         if sdiff.regressed {
             for reason in &sdiff.regression_reasons {
@@ -853,6 +832,7 @@ pub fn compare_bench_pack_reports(
         vision_tokens_delta,
         safety_blocks_delta,
         transport_errors_delta,
+        category_diffs,
         suite_diffs,
         added_suites,
         removed_suites,
@@ -891,6 +871,8 @@ pub fn render_pack_baseline_diff_markdown(diff: &BenchPackBaselineDiff) -> Strin
         "| Transport Errors | {:+} |",
         diff.transport_errors_delta
     );
+
+    append_category_diffs_markdown(&mut out, diff.current_trials, &diff.category_diffs);
 
     if !diff.suite_diffs.is_empty() {
         let _ = writeln!(out, "\n### Per-Suite Deltas\n");
