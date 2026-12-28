@@ -269,7 +269,7 @@ fn validate_report_invariants(report: &LiveBenchReport, label: &str) -> Result<(
 /// `fstat` identity verification on Unix), non-regular files, files exceeding
 /// [`MAX_BASELINE_REPORT_BYTES`], malformed JSON, or invalid report invariants.
 pub fn load_bench_report_file(path: &Path) -> Result<LiveBenchReport, BenchDiffError> {
-    let pre_meta = validate_baseline_path(path)?;
+    let _pre_meta = validate_baseline_path(path)?;
 
     let mut open_opts = OpenOptions::new();
     open_opts.read(true);
@@ -293,7 +293,7 @@ pub fn load_bench_report_file(path: &Path) -> Result<LiveBenchReport, BenchDiffE
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if open_meta.dev() != pre_meta.dev() || open_meta.ino() != pre_meta.ino() {
+        if open_meta.dev() != _pre_meta.dev() || open_meta.ino() != _pre_meta.ino() {
             return Err(BenchDiffError::InvalidPath(
                 "baseline file changed during open (TOCTOU mismatch)".to_string(),
             ));
