@@ -1,20 +1,64 @@
 //! Baseline comparison and fail-closed regression gate for `--bench-live`.
 //!
 //! Loads a previously exported [`LiveBenchReport`] JSON artifact with strict
-//! path/symlink/size/invariant checks, computes metric and per-task deltas
-//! against a fresh run, evaluates configurable [`RegressionThresholds`], and
-//! renders sanitized Markdown diff tables for CI and Skydive Index tracking.
+//! path/symlink/TOCTOU/size/invariant checks, computes metric and per-task
+//! deltas against a fresh run, evaluates configurable [`RegressionThresholds`],
+//! and renders sanitized Markdown diff tables for CI and Skydive Index tracking.
 
-use crate::bench_live::{LiveBenchReport, MAX_BENCH_TRIALS, sanitize_markdown_cell};
+use crate::bench_live::{
+    LiveBenchReport, MAX_BENCH_TRIALS, sanitize_markdown_cell, validate_safe_file_path,
+};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs::File;
+use std::fs::{Metadata, OpenOptions};
 use std::io::Read;
-use std::path::{Component, Path};
+use std::path::Path;
 
 /// Hard cap on baseline JSON report size (4 MiB).
 pub const MAX_BASELINE_REPORT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Floating-point comparison tolerance preventing IEEE-754 boundary false positives.
+const FLOAT_EPS: f64 = 1e-9;
+
+#[cfg(unix)]
+const fn unix_no_follow_nonblock_flags() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        // O_NOFOLLOW (0o100000) | O_NONBLOCK (0o004000)
+        0x10000 | 0x800
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        // O_NOFOLLOW (0o400000) | O_NONBLOCK (0o004000)
+        0x20000 | 0x800
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
+        0x0100 | 0x0004
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        0
+    }
+}
 
 /// Errors returned when loading a baseline report or evaluating regression gates.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +68,7 @@ pub enum BenchDiffError {
     FileTooLarge { size_bytes: u64, limit_bytes: u64 },
     InvalidJson(String),
     InvalidReport(String),
+    IncompatibleReports(String),
     InvalidThreshold(String),
 }
 
@@ -41,6 +86,7 @@ impl fmt::Display for BenchDiffError {
             ),
             Self::InvalidJson(msg) => write!(f, "invalid baseline report JSON: {msg}"),
             Self::InvalidReport(msg) => write!(f, "invalid baseline report: {msg}"),
+            Self::IncompatibleReports(msg) => write!(f, "incompatible benchmark reports: {msg}"),
             Self::InvalidThreshold(msg) => write!(f, "invalid regression threshold: {msg}"),
         }
     }
@@ -60,7 +106,7 @@ pub struct RegressionThresholds {
     /// Maximum allowed increase in total vision tokens (default `0`).
     pub max_vision_token_increase: u64,
     /// Optional upper bound on `current.p95_latency_us / baseline.p95_latency_us`
-    /// when `baseline.p95_latency_us > 0` (must be `>= 1.0` when set).
+    /// (must be `>= 1.0` when set; also flags `0us -> >0us` regressions).
     #[serde(default)]
     pub max_p95_latency_ratio: Option<f64>,
 }
@@ -117,59 +163,20 @@ pub struct BenchBaselineDiff {
     pub transport_errors_delta: i128,
     pub newly_failing_tasks: Vec<String>,
     pub newly_passing_tasks: Vec<String>,
+    #[serde(default)]
+    pub newly_failing_pass_at_1_tasks: Vec<String>,
+    #[serde(default)]
+    pub newly_passing_pass_at_1_tasks: Vec<String>,
+    #[serde(default)]
+    pub added_tasks: Vec<String>,
+    #[serde(default)]
+    pub removed_tasks: Vec<String>,
     pub regressed: bool,
     pub regression_reasons: Vec<String>,
 }
 
-fn validate_baseline_path(path: &Path) -> Result<u64, BenchDiffError> {
-    if path.as_os_str().is_empty() {
-        return Err(BenchDiffError::InvalidPath(
-            "baseline path cannot be empty".to_string(),
-        ));
-    }
-    let raw = path.as_os_str().to_string_lossy();
-    if raw.ends_with('/') || raw.ends_with('\\') {
-        return Err(BenchDiffError::InvalidPath(
-            "baseline path cannot end with a directory separator".to_string(),
-        ));
-    }
-    if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err(BenchDiffError::InvalidPath(
-            "baseline path cannot contain parent directory traversal ('..')".to_string(),
-        ));
-    }
-    if path.file_name().is_none() {
-        return Err(BenchDiffError::InvalidPath(
-            "baseline path must include a file name".to_string(),
-        ));
-    }
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        for ancestor in parent.ancestors() {
-            if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
-                continue;
-            }
-            let anc_meta = std::fs::symlink_metadata(ancestor).map_err(|err| {
-                BenchDiffError::Io(format!(
-                    "baseline parent directory '{}' is not accessible: {err}",
-                    ancestor.display()
-                ))
-            })?;
-            if anc_meta.file_type().is_symlink() {
-                return Err(BenchDiffError::InvalidPath(format!(
-                    "baseline path ancestor '{}' cannot be a symlink",
-                    ancestor.display()
-                )));
-            }
-            if !anc_meta.file_type().is_dir() {
-                return Err(BenchDiffError::InvalidPath(format!(
-                    "baseline parent '{}' is not a directory",
-                    ancestor.display()
-                )));
-            }
-        }
-    }
+fn validate_baseline_path(path: &Path) -> Result<Metadata, BenchDiffError> {
+    validate_safe_file_path(path, "baseline").map_err(BenchDiffError::InvalidPath)?;
     let meta = std::fs::symlink_metadata(path)
         .map_err(|err| BenchDiffError::Io(format!("failed to inspect baseline file: {err}")))?;
     if meta.file_type().is_symlink() {
@@ -188,7 +195,7 @@ fn validate_baseline_path(path: &Path) -> Result<u64, BenchDiffError> {
             limit_bytes: MAX_BASELINE_REPORT_BYTES,
         });
     }
-    Ok(meta.len())
+    Ok(meta)
 }
 
 fn validate_report_invariants(report: &LiveBenchReport, label: &str) -> Result<(), BenchDiffError> {
@@ -213,19 +220,93 @@ fn validate_report_invariants(report: &LiveBenchReport, label: &str) -> Result<(
             "{label} report pass_all_pct must be finite in 0.0..=100.0"
         )));
     }
+    if report.total_tasks != report.results.len() {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report total_tasks ({}) does not match results.len() ({})",
+            report.total_tasks,
+            report.results.len()
+        )));
+    }
+    if report.pass_at_1_count > report.total_tasks {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report pass_at_1_count ({}) exceeds total_tasks ({})",
+            report.pass_at_1_count, report.total_tasks
+        )));
+    }
+    if report.pass_all_count > report.total_tasks {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report pass_all_count ({}) exceeds total_tasks ({})",
+            report.pass_all_count, report.total_tasks
+        )));
+    }
+    if report.pass_all_count > report.pass_at_1_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report pass_all_count ({}) exceeds pass_at_1_count ({})",
+            report.pass_all_count, report.pass_at_1_count
+        )));
+    }
+    let mut seen_ids = HashSet::with_capacity(report.results.len());
+    for res in &report.results {
+        if res.id.trim().is_empty() {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} report contains a task with empty id"
+            )));
+        }
+        if !seen_ids.insert(res.id.as_str()) {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} report contains duplicate task id '{}'",
+                sanitize_markdown_cell(&res.id)
+            )));
+        }
+    }
     Ok(())
 }
 
 /// Load and validate a previously exported [`LiveBenchReport`] JSON file.
 ///
 /// Fails closed on empty paths, trailing slashes, `..` traversal, symlinks
-/// (target or any ancestor), non-regular files, files exceeding
+/// (target or any ancestor, enforced via `O_NOFOLLOW | O_NONBLOCK` + post-open
+/// `fstat` identity verification on Unix), non-regular files, files exceeding
 /// [`MAX_BASELINE_REPORT_BYTES`], malformed JSON, or invalid report invariants.
 pub fn load_bench_report_file(path: &Path) -> Result<LiveBenchReport, BenchDiffError> {
-    let expected_len = validate_baseline_path(path)?;
-    let file = File::open(path)
+    let pre_meta = validate_baseline_path(path)?;
+
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(unix_no_follow_nonblock_flags());
+    }
+    let file = open_opts
+        .open(path)
         .map_err(|err| BenchDiffError::Io(format!("failed to open baseline file: {err}")))?;
-    let mut buf = Vec::with_capacity((expected_len as usize).min(64 * 1024));
+
+    let open_meta = file
+        .metadata()
+        .map_err(|err| BenchDiffError::Io(format!("failed to stat opened baseline file: {err}")))?;
+    if !open_meta.is_file() {
+        return Err(BenchDiffError::InvalidPath(
+            "opened baseline descriptor is not a regular file".to_string(),
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if open_meta.dev() != pre_meta.dev() || open_meta.ino() != pre_meta.ino() {
+            return Err(BenchDiffError::InvalidPath(
+                "baseline file changed during open (TOCTOU mismatch)".to_string(),
+            ));
+        }
+    }
+    if open_meta.len() > MAX_BASELINE_REPORT_BYTES {
+        return Err(BenchDiffError::FileTooLarge {
+            size_bytes: open_meta.len(),
+            limit_bytes: MAX_BASELINE_REPORT_BYTES,
+        });
+    }
+
+    let mut buf = Vec::with_capacity((open_meta.len() as usize).min(64 * 1024));
     file.take(MAX_BASELINE_REPORT_BYTES.saturating_add(1))
         .read_to_end(&mut buf)
         .map_err(|err| BenchDiffError::Io(format!("failed to read baseline file: {err}")))?;
@@ -243,6 +324,9 @@ pub fn load_bench_report_file(path: &Path) -> Result<LiveBenchReport, BenchDiffE
 
 /// Compare a `current` [`LiveBenchReport`] against a `baseline` report using
 /// `thresholds`.
+///
+/// Fails closed if `thresholds` are invalid, either report violates structural
+/// invariants, or `baseline.trials != current.trials`.
 pub fn compare_bench_reports(
     baseline: &LiveBenchReport,
     current: &LiveBenchReport,
@@ -251,6 +335,13 @@ pub fn compare_bench_reports(
     thresholds.validate()?;
     validate_report_invariants(baseline, "baseline")?;
     validate_report_invariants(current, "current")?;
+
+    if baseline.trials != current.trials {
+        return Err(BenchDiffError::IncompatibleReports(format!(
+            "baseline trials ({}) != current trials ({}); re-run with matching --trials",
+            baseline.trials, current.trials
+        )));
+    }
 
     let pass_at_1_delta_pp = current.pass_at_1_pct - baseline.pass_at_1_pct;
     let pass_all_delta_pp = current.pass_all_pct - baseline.pass_all_pct;
@@ -265,38 +356,61 @@ pub fn compare_bench_reports(
     let transport_errors_delta =
         i128::from(current.transport_errors) - i128::from(baseline.transport_errors);
 
-    let baseline_tasks: BTreeMap<&str, bool> = baseline
+    let baseline_tasks: BTreeMap<&str, (bool, bool)> = baseline
         .results
         .iter()
-        .map(|r| (r.id.as_str(), r.pass_all))
+        .map(|r| (r.id.as_str(), (r.pass_at_1, r.pass_all)))
         .collect();
+    let current_ids: HashSet<&str> = current.results.iter().map(|r| r.id.as_str()).collect();
+
     let mut newly_failing_tasks = Vec::new();
     let mut newly_passing_tasks = Vec::new();
+    let mut newly_failing_pass_at_1_tasks = Vec::new();
+    let mut newly_passing_pass_at_1_tasks = Vec::new();
+    let mut added_tasks = Vec::new();
+    let mut removed_tasks = Vec::new();
+
     for res in &current.results {
-        if let Some(&was_pass_all) = baseline_tasks.get(res.id.as_str()) {
-            if was_pass_all && !res.pass_all {
-                newly_failing_tasks.push(res.id.clone());
-            } else if !was_pass_all && res.pass_all {
-                newly_passing_tasks.push(res.id.clone());
+        match baseline_tasks.get(res.id.as_str()) {
+            Some(&(was_pass_at_1, was_pass_all)) => {
+                if was_pass_all && !res.pass_all {
+                    newly_failing_tasks.push(res.id.clone());
+                } else if !was_pass_all && res.pass_all {
+                    newly_passing_tasks.push(res.id.clone());
+                }
+                if was_pass_at_1 && !res.pass_at_1 {
+                    newly_failing_pass_at_1_tasks.push(res.id.clone());
+                } else if !was_pass_at_1 && res.pass_at_1 {
+                    newly_passing_pass_at_1_tasks.push(res.id.clone());
+                }
             }
+            None => added_tasks.push(res.id.clone()),
         }
     }
+    for &base_id in baseline_tasks.keys() {
+        if !current_ids.contains(base_id) {
+            removed_tasks.push(base_id.to_string());
+        }
+    }
+
     newly_failing_tasks.sort();
-    newly_failing_tasks.dedup();
     newly_passing_tasks.sort();
-    newly_passing_tasks.dedup();
+    newly_failing_pass_at_1_tasks.sort();
+    newly_passing_pass_at_1_tasks.sort();
+    added_tasks.sort();
+    removed_tasks.sort();
 
     let mut regression_reasons = Vec::new();
-    if pass_at_1_delta_pp < -thresholds.max_pass_at_1_drop_pp {
+    if pass_at_1_delta_pp < -(thresholds.max_pass_at_1_drop_pp + FLOAT_EPS) {
         regression_reasons.push(format!(
             "pass@1 dropped by {:.1}pp (allowed drop <= {:.1}pp)",
             -pass_at_1_delta_pp, thresholds.max_pass_at_1_drop_pp
         ));
     }
-    if pass_all_delta_pp < -thresholds.max_pass_all_drop_pp {
+    if pass_all_delta_pp < -(thresholds.max_pass_all_drop_pp + FLOAT_EPS) {
         regression_reasons.push(format!(
-            "pass^K dropped by {:.1}pp (allowed drop <= {:.1}pp)",
-            -pass_all_delta_pp, thresholds.max_pass_all_drop_pp
+            "pass^{} dropped by {:.1}pp (allowed drop <= {:.1}pp)",
+            current.trials, -pass_all_delta_pp, thresholds.max_pass_all_drop_pp
         ));
     }
     let max_allowed_errors = baseline
@@ -321,15 +435,20 @@ pub fn compare_bench_reports(
             thresholds.max_vision_token_increase
         ));
     }
-    if let Some(max_ratio) = thresholds.max_p95_latency_ratio
-        && baseline.p95_latency_us > 0
-    {
-        let ratio = (current.p95_latency_us as f64) / (baseline.p95_latency_us as f64);
-        if ratio > max_ratio {
+    if let Some(max_ratio) = thresholds.max_p95_latency_ratio {
+        if baseline.p95_latency_us == 0 && current.p95_latency_us > 0 {
             regression_reasons.push(format!(
-                "p95_latency ratio {:.2}x ({}us -> {}us) exceeded max {:.2}x",
-                ratio, baseline.p95_latency_us, current.p95_latency_us, max_ratio
+                "p95_latency increased from 0us to {}us (ratio undefined; exceeded max {:.2}x)",
+                current.p95_latency_us, max_ratio
             ));
+        } else if baseline.p95_latency_us > 0 {
+            let ratio = (current.p95_latency_us as f64) / (baseline.p95_latency_us as f64);
+            if ratio > max_ratio + FLOAT_EPS {
+                regression_reasons.push(format!(
+                    "p95_latency ratio {:.2}x ({}us -> {}us) exceeded max {:.2}x",
+                    ratio, baseline.p95_latency_us, current.p95_latency_us, max_ratio
+                ));
+            }
         }
     }
 
@@ -348,9 +467,23 @@ pub fn compare_bench_reports(
         transport_errors_delta,
         newly_failing_tasks,
         newly_passing_tasks,
+        newly_failing_pass_at_1_tasks,
+        newly_passing_pass_at_1_tasks,
+        added_tasks,
+        removed_tasks,
         regressed,
         regression_reasons,
     })
+}
+
+fn append_sanitized_task_list(md: &mut String, heading: &str, items: &[String]) {
+    if items.is_empty() {
+        return;
+    }
+    md.push_str(&format!("\n### {heading}\n\n"));
+    for item in items {
+        md.push_str(&format!("- `{}`\n", sanitize_markdown_cell(item)));
+    }
 }
 
 /// Render a [`BenchBaselineDiff`] as a sanitized Markdown section.
@@ -371,7 +504,10 @@ pub fn render_baseline_diff_markdown(diff: &BenchBaselineDiff) -> String {
     ));
     md.push_str("| Metric | Delta |\n| --- | ---: |\n");
     md.push_str(&format!("| Pass@1 | {:+.1}pp |\n", diff.pass_at_1_delta_pp));
-    md.push_str(&format!("| Pass^K | {:+.1}pp |\n", diff.pass_all_delta_pp));
+    md.push_str(&format!(
+        "| Pass^{} | {:+.1}pp |\n",
+        diff.current_trials, diff.pass_all_delta_pp
+    ));
     md.push_str(&format!(
         "| p50 Latency | {:+}us |\n",
         diff.p50_latency_delta_us
@@ -399,17 +535,27 @@ pub fn render_baseline_diff_markdown(diff: &BenchBaselineDiff) -> String {
             md.push_str(&format!("- {}\n", sanitize_markdown_cell(reason)));
         }
     }
-    if !diff.newly_failing_tasks.is_empty() {
-        md.push_str("\n### Newly Failing Tasks\n\n");
-        for id in &diff.newly_failing_tasks {
-            md.push_str(&format!("- `{}`\n", sanitize_markdown_cell(id)));
-        }
-    }
-    if !diff.newly_passing_tasks.is_empty() {
-        md.push_str("\n### Newly Passing Tasks\n\n");
-        for id in &diff.newly_passing_tasks {
-            md.push_str(&format!("- `{}`\n", sanitize_markdown_cell(id)));
-        }
-    }
+    append_sanitized_task_list(
+        &mut md,
+        "Newly Failing Tasks (Pass^K)",
+        &diff.newly_failing_tasks,
+    );
+    append_sanitized_task_list(
+        &mut md,
+        "Newly Passing Tasks (Pass^K)",
+        &diff.newly_passing_tasks,
+    );
+    append_sanitized_task_list(
+        &mut md,
+        "Newly Failing Tasks (Pass@1)",
+        &diff.newly_failing_pass_at_1_tasks,
+    );
+    append_sanitized_task_list(
+        &mut md,
+        "Newly Passing Tasks (Pass@1)",
+        &diff.newly_passing_pass_at_1_tasks,
+    );
+    append_sanitized_task_list(&mut md, "Added Tasks", &diff.added_tasks);
+    append_sanitized_task_list(&mut md, "Removed Tasks", &diff.removed_tasks);
     md
 }

@@ -4,18 +4,26 @@
 //! - Regression diff calculation (`compare_bench_reports`) & Markdown diff rendering.
 //! - CLI flag parsing for `--compare-baseline` and `--fail-on-regression`.
 
-use computer_use_jarvis::bench::{BenchCategory, BenchSuite};
+use computer_use_jarvis::bench::{BenchCategory, BenchSuite, ExpectedBenchOutcome};
 use computer_use_jarvis::bench_diff::{
     BenchDiffError, MAX_BASELINE_REPORT_BYTES, RegressionThresholds, compare_bench_reports,
     load_bench_report_file, render_baseline_diff_markdown,
 };
 use computer_use_jarvis::bench_live::{
-    BenchExecutionMode, BenchLayerTelemetry, BenchReportFormat, LiveBenchReport,
-    LiveBenchTaskResult, SkydiveBaselineComparison, export_bench_report, load_external_bench_file,
-    run_external_bench_suite,
+    BenchExecutionMode, BenchLayerTelemetry, BenchPlanners, BenchReportFormat, ExternalBenchTask,
+    LiveBenchReport, LiveBenchTaskResult, SkydiveBaselineComparison, export_bench_report,
+    export_bench_report_with_diff, load_external_bench_file, run_external_bench_suite,
+    run_external_bench_suite_with_planners,
 };
+use computer_use_jarvis::daemon::{L2RilPlanner, NoopL3BatchPlanner, PlannedL2Step};
 use computer_use_jarvis::runtime::{CliCommand, parse_cli_args};
+use jarvis_context_router_mcp::McpToolCall;
+use jarvis_context_router_mcp::mcp_client::{McpError, McpToolOutput, McpTransport};
+use jarvis_hotkey_abort::AbortSignal;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn unique_temp_dir(prefix: &str) -> PathBuf {
@@ -94,10 +102,14 @@ async fn shipped_jsonl_suites_load_and_pass_replay_100_pct() {
     let sky_path = manifest_dir.join("suites/skybench_core.jsonl");
 
     let rb15_tasks = load_external_bench_file(&rb15_path).expect("load realtime_bench_15.jsonl");
+    assert_eq!(
+        rb15_tasks.len(),
+        15,
+        "expected exactly 15 tasks in realtime_bench_15.jsonl"
+    );
     assert!(
-        rb15_tasks.len() >= 10,
-        "expected >= 10 tasks in realtime_bench_15.jsonl, got {}",
-        rb15_tasks.len()
+        rb15_tasks.iter().any(|t| !t.controls.is_empty()),
+        "expected representative tasks in realtime_bench_15.jsonl to populate controls"
     );
     let rb15_report = run_external_bench_suite("realtime_bench_15", &rb15_tasks, 3).await;
     assert_eq!(rb15_report.pass_at_1_count, rb15_tasks.len());
@@ -106,10 +118,14 @@ async fn shipped_jsonl_suites_load_and_pass_replay_100_pct() {
     assert_eq!(rb15_report.transport_errors, 0);
 
     let sky_tasks = load_external_bench_file(&sky_path).expect("load skybench_core.jsonl");
+    assert_eq!(
+        sky_tasks.len(),
+        9,
+        "expected 9 tasks in skybench_core.jsonl"
+    );
     assert!(
-        sky_tasks.len() >= 6,
-        "expected >= 6 tasks in skybench_core.jsonl, got {}",
-        sky_tasks.len()
+        sky_tasks.iter().any(|t| !t.controls.is_empty()),
+        "expected representative tasks in skybench_core.jsonl to populate controls"
     );
     let sky_report = run_external_bench_suite("skybench_core", &sky_tasks, 3).await;
     assert_eq!(sky_report.pass_at_1_count, sky_tasks.len());
@@ -351,4 +367,232 @@ fn cli_parses_compare_baseline_and_fail_on_regression_flags() {
     .map(String::from)
     .collect();
     assert!(parse_cli_args(&dup).is_err());
+}
+
+#[test]
+fn compare_bench_reports_rejects_mismatched_trials_duplicate_ids_and_bad_counts() {
+    let base = sample_report("rb15", 100.0, 100.0, 100, 0, 0, &[("t-1", true, true)]);
+    let mut diff_trials = base.clone();
+    diff_trials.trials = 5;
+    assert!(matches!(
+        compare_bench_reports(&base, &diff_trials, &RegressionThresholds::default()),
+        Err(BenchDiffError::IncompatibleReports(_))
+    ));
+
+    let dup_ids = sample_report(
+        "rb15",
+        100.0,
+        100.0,
+        100,
+        0,
+        0,
+        &[("t-1", true, true), ("t-1", true, true)],
+    );
+    assert!(matches!(
+        compare_bench_reports(&dup_ids, &base, &RegressionThresholds::default()),
+        Err(BenchDiffError::InvalidReport(_))
+    ));
+
+    let mut bad_total = base.clone();
+    bad_total.total_tasks = 99;
+    assert!(matches!(
+        compare_bench_reports(&bad_total, &base, &RegressionThresholds::default()),
+        Err(BenchDiffError::InvalidReport(_))
+    ));
+
+    let mut bad_counts = base.clone();
+    bad_counts.pass_at_1_count = 0;
+    bad_counts.pass_all_count = 1;
+    assert!(matches!(
+        compare_bench_reports(&bad_counts, &base, &RegressionThresholds::default()),
+        Err(BenchDiffError::InvalidReport(_))
+    ));
+}
+
+#[test]
+fn compare_bench_reports_handles_float_epsilon_zero_baseline_p95_and_task_set_changes() {
+    // IEEE-754 boundary: 10.0 - 10.3 = -0.3000000000000007 vs max_drop = 0.3 must NOT false-fail.
+    let base_eps = sample_report(
+        "rb15",
+        10.3,
+        10.3,
+        100,
+        0,
+        0,
+        &[("t-stay", true, false), ("t-removed", true, true)],
+    );
+    let curr_eps = sample_report(
+        "rb15",
+        10.0,
+        10.0,
+        100,
+        0,
+        0,
+        &[("t-stay", false, false), ("t-added", true, true)],
+    );
+    let eps_thresholds = RegressionThresholds {
+        max_pass_at_1_drop_pp: 0.3,
+        max_pass_all_drop_pp: 0.3,
+        ..RegressionThresholds::default()
+    };
+    let diff = compare_bench_reports(&base_eps, &curr_eps, &eps_thresholds)
+        .expect("epsilon boundary compare");
+    assert!(
+        !diff.regressed,
+        "expected no false regression on IEEE-754 boundary"
+    );
+    assert_eq!(
+        diff.newly_failing_pass_at_1_tasks,
+        vec!["t-stay".to_string()]
+    );
+    assert_eq!(diff.added_tasks, vec!["t-added".to_string()]);
+    assert_eq!(diff.removed_tasks, vec!["t-removed".to_string()]);
+
+    // Zero baseline p95 with nonzero current p95 must flag regression when ratio gate is active.
+    let zero_base = sample_report("rb15", 100.0, 100.0, 0, 0, 0, &[("t-1", true, true)]);
+    let nonzero_curr = sample_report("rb15", 100.0, 100.0, 42, 0, 0, &[("t-1", true, true)]);
+    let ratio_gate = RegressionThresholds {
+        max_p95_latency_ratio: Some(2.0),
+        ..RegressionThresholds::default()
+    };
+    let zero_diff = compare_bench_reports(&zero_base, &nonzero_curr, &ratio_gate)
+        .expect("zero baseline p95 compare");
+    assert!(zero_diff.regressed);
+    assert!(
+        zero_diff
+            .regression_reasons
+            .iter()
+            .any(|r| r.contains("0us to 42us"))
+    );
+}
+
+#[test]
+fn export_bench_report_with_diff_includes_markdown_diff_and_strips_ansi_csi() {
+    let dir = unique_temp_dir("slice17-md-diff");
+    let md_path = dir.join("report.md");
+    let baseline = sample_report(
+        "\x1b[31msuite-ansi\x1b[0m",
+        100.0,
+        100.0,
+        100,
+        0,
+        0,
+        &[("\x1b[32mtask-ansi\x1b[0m", true, true)],
+    );
+    let current = sample_report(
+        "\x1b[31msuite-ansi\x1b[0m",
+        0.0,
+        0.0,
+        120,
+        0,
+        0,
+        &[("\x1b[32mtask-ansi\x1b[0m", false, false)],
+    );
+    let diff = compare_bench_reports(&baseline, &current, &RegressionThresholds::default())
+        .expect("compare");
+    export_bench_report_with_diff(&current, Some(&diff), &md_path, BenchReportFormat::Markdown)
+        .expect("export markdown with diff");
+    let content = std::fs::read_to_string(&md_path).expect("read exported markdown");
+    assert!(content.contains("## Baseline Regression Diff"));
+    assert!(content.contains("REGRESSION DETECTED"));
+    assert!(content.contains("suite-ansi"));
+    assert!(content.contains("task-ansi"));
+    assert!(!content.contains("31m"));
+    assert!(!content.contains("32m"));
+    assert!(!content.contains('\x1b'));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct SteerReplayTransport;
+
+impl McpTransport for SteerReplayTransport {
+    fn list_tools(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, McpError>> + Send + '_>> {
+        Box::pin(async { Ok(vec!["browser_act".to_string()]) })
+    }
+
+    fn call_tool_raw(
+        &self,
+        call: &McpToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<McpToolOutput, McpError>> + Send + '_>> {
+        let tool = call.tool.clone();
+        Box::pin(async move {
+            Ok(McpToolOutput {
+                text: format!("ok:{tool}"),
+                is_error: false,
+            })
+        })
+    }
+}
+
+struct TwoStepL2Planner;
+
+impl L2RilPlanner for TwoStepL2Planner {
+    fn plan_ril<'a>(
+        &'a self,
+        _utterance: &'a str,
+        _redacted_snapshot: &'a str,
+        _abort_signal: &'a AbortSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PlannedL2Step>, String>> + Send + 'a>> {
+        Box::pin(async {
+            Ok(vec![
+                PlannedL2Step {
+                    call: McpToolCall {
+                        tool: "browser_act".to_string(),
+                        arguments: serde_json::json!({ "action": "scroll", "direction": "down" }),
+                    },
+                    force_confirmation: false,
+                },
+                PlannedL2Step {
+                    call: McpToolCall {
+                        tool: "browser_act".to_string(),
+                        arguments: serde_json::json!({ "action": "scroll", "direction": "up" }),
+                    },
+                    force_confirmation: false,
+                },
+            ])
+        })
+    }
+}
+
+#[tokio::test]
+async fn l2_enabled_mid_task_steer_exercises_steering_queue_and_increments_metric() {
+    let task = ExternalBenchTask {
+        id: "steer-l2-test".to_string(),
+        suite: BenchSuite::RealtimeBench15,
+        category: BenchCategory::Work,
+        utterance: "find the quarterly summary and export it".to_string(),
+        url: Some("https://example.com/reports".to_string()),
+        window_title: "Reports".to_string(),
+        active_tab_id: Some("tab-1".to_string()),
+        raw_snapshot: "[1] button \"Export\"".to_string(),
+        controls: Vec::new(),
+        target_rect: None,
+        expected: ExpectedBenchOutcome::ExecutedTool("browser_act".to_string()),
+        mid_task_steer: Some("click Export".to_string()),
+        vision_tokens_used: 0,
+    };
+    let planners = BenchPlanners {
+        l2: Arc::new(TwoStepL2Planner),
+        l3: Arc::new(NoopL3BatchPlanner),
+        l2_enabled: true,
+        l3_enabled: false,
+    };
+    let report = run_external_bench_suite_with_planners(
+        "steer-suite",
+        BenchExecutionMode::Replay,
+        &[task],
+        2,
+        || SteerReplayTransport,
+        planners,
+    )
+    .await;
+    assert_eq!(report.pass_at_1_count, 1);
+    assert_eq!(report.pass_all_count, 1);
+    assert!(
+        report.mid_task_steers >= 2,
+        "expected >= 2 mid-task steers across 2 trials, got {}",
+        report.mid_task_steers
+    );
 }

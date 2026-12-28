@@ -34,7 +34,9 @@ use jarvis_hotkey_abort::global_hotkey::{
     GlobalHotkeyRouter, HotkeyBinding, KeyCode, Modifier, RawKeyEvent, VirtualHotkeyDriver,
 };
 use jarvis_hud_overlay::dodge::{HudAnchor, HudDodgePlanner, HudLayout, ScreenRect};
-use jarvis_hud_overlay::surface::{DpiScale, HudOverlaySurface, ManagedHudOverlay};
+use jarvis_hud_overlay::surface::{
+    DpiScale, HudOverlaySurface, ManagedHudOverlay, sanitize_hud_text,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
@@ -1279,10 +1281,11 @@ fn is_invisible_or_bidi(ch: char) -> bool {
 }
 
 pub(crate) fn sanitize_markdown_cell(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len().min(200));
+    let stripped = sanitize_hud_text(raw);
+    let mut out = String::with_capacity(stripped.len().min(200));
     let mut emitted = 0usize;
     let mut prev_space = false;
-    for ch in raw.chars() {
+    for ch in stripped.chars() {
         let mapped = match ch {
             '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
             '|' => '/',
@@ -1451,19 +1454,23 @@ pub fn render_skydive_markdown(report: &LiveBenchReport) -> String {
     md
 }
 
-fn validate_export_target(path: &Path) -> Result<(), String> {
+pub(crate) fn validate_safe_file_path(path: &Path, label: &str) -> Result<(), String> {
     if path.as_os_str().is_empty() {
-        return Err("export path cannot be empty".to_string());
+        return Err(format!("{label} path cannot be empty"));
     }
     let raw = path.as_os_str().to_string_lossy();
     if raw.ends_with('/') || raw.ends_with('\\') {
-        return Err("export path cannot end with a directory separator".to_string());
+        return Err(format!(
+            "{label} path cannot end with a directory separator"
+        ));
     }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
-        return Err("export path cannot contain parent directory traversal ('..')".to_string());
+        return Err(format!(
+            "{label} path cannot contain parent directory traversal ('..')"
+        ));
     }
     if path.file_name().is_none() {
-        return Err("export path must include a file name".to_string());
+        return Err(format!("{label} path must include a file name"));
     }
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
@@ -1474,24 +1481,29 @@ fn validate_export_target(path: &Path) -> Result<(), String> {
             }
             let anc_meta = std::fs::symlink_metadata(ancestor).map_err(|err| {
                 format!(
-                    "export parent directory '{}' is not accessible: {err}",
+                    "{label} parent directory '{}' is not accessible: {err}",
                     ancestor.display()
                 )
             })?;
             if anc_meta.file_type().is_symlink() {
                 return Err(format!(
-                    "export path ancestor '{}' cannot be a symlink",
+                    "{label} path ancestor '{}' cannot be a symlink",
                     ancestor.display()
                 ));
             }
             if !anc_meta.file_type().is_dir() {
                 return Err(format!(
-                    "export parent '{}' is not a directory",
+                    "{label} parent '{}' is not a directory",
                     ancestor.display()
                 ));
             }
         }
     }
+    Ok(())
+}
+
+fn validate_export_target(path: &Path) -> Result<(), String> {
+    validate_safe_file_path(path, "export")?;
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -1520,11 +1532,29 @@ pub fn export_bench_report(
     path: &Path,
     format: BenchReportFormat,
 ) -> Result<(), String> {
+    export_bench_report_with_diff(report, None, path, format)
+}
+
+/// Export a [`LiveBenchReport`] atomically to `path`, appending a sanitized
+/// baseline diff section when `format == BenchReportFormat::Markdown` and
+/// `diff` is `Some`.
+pub fn export_bench_report_with_diff(
+    report: &LiveBenchReport,
+    diff: Option<&crate::bench_diff::BenchBaselineDiff>,
+    path: &Path,
+    format: BenchReportFormat,
+) -> Result<(), String> {
     validate_export_target(path)?;
     let payload = match format {
         BenchReportFormat::Json => serde_json::to_string_pretty(report)
             .map_err(|err| format!("failed to serialize benchmark report as JSON: {err}"))?,
-        BenchReportFormat::Markdown => render_skydive_markdown(report),
+        BenchReportFormat::Markdown => {
+            let mut md = render_skydive_markdown(report);
+            if let Some(diff) = diff {
+                md.push_str(&crate::bench_diff::render_baseline_diff_markdown(diff));
+            }
+            md
+        }
     };
 
     let parent = path
