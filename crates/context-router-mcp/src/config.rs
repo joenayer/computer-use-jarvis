@@ -25,6 +25,11 @@ pub struct McpEndpointConfig {
     pub l2_api_key: Option<String>,
     /// Model identifier for L2 streaming RIL (`JARVIS_L2_MODEL` or [`DEFAULT_L2_MODEL`]).
     pub l2_model: String,
+    /// Optional `JARVIS_L3_ENDPOINT` for an OpenAI-compatible L3 compound batch planner.
+    pub l3_endpoint: Option<String>,
+    /// Optional Bearer API key loaded from `JARVIS_L3_API_KEY` (redacted in `Debug`, omitted from `Serialize`).
+    #[serde(skip_serializing)]
+    pub l3_api_key: Option<String>,
     /// Model identifier for L3 escalation (`JARVIS_L3_MODEL` or [`DEFAULT_L3_MODEL`]).
     pub l3_model: String,
 }
@@ -43,6 +48,11 @@ impl fmt::Debug for McpEndpointConfig {
                 &self.l2_api_key.as_ref().map(|_| "[REDACTED]"),
             )
             .field("l2_model", &self.l2_model)
+            .field("l3_endpoint", &self.l3_endpoint)
+            .field(
+                "l3_api_key",
+                &self.l3_api_key.as_ref().map(|_| "[REDACTED]"),
+            )
             .field("l3_model", &self.l3_model)
             .finish()
     }
@@ -67,6 +77,12 @@ impl McpEndpointConfig {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_L2_MODEL.to_string());
+        let l3_endpoint = std::env::var("JARVIS_L3_ENDPOINT")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        let l3_api_key = std::env::var("JARVIS_L3_API_KEY")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
         let l3_model = std::env::var("JARVIS_L3_MODEL")
             .ok()
             .filter(|v| !v.trim().is_empty())
@@ -77,6 +93,8 @@ impl McpEndpointConfig {
             l2_endpoint,
             l2_api_key,
             l2_model,
+            l3_endpoint,
+            l3_api_key,
             l3_model,
         }
     }

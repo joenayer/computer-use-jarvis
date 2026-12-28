@@ -12,6 +12,7 @@ use jarvis_context_router_mcp::grounding::{VisibleControl, parse_snapshot_contro
 use jarvis_context_router_mcp::l2_live::L2LiveClient;
 use jarvis_context_router_mcp::l2_stream::L2StreamEvent;
 use jarvis_context_router_mcp::l3_batch::{L3BatchPlan, L3BatchPreScan, compile_verified_l3_batch};
+use jarvis_context_router_mcp::l3_live::L3LiveClient;
 use jarvis_context_router_mcp::mcp_client::{McpToolOutput, McpTransport};
 use jarvis_context_router_mcp::privacy::{FirstFramePreview, redact_sensitive_snapshot};
 use jarvis_context_router_mcp::safety::{
@@ -359,6 +360,60 @@ impl L3BatchPlanner for NoopL3BatchPlanner {
         _abort_signal: &'a AbortSignal,
     ) -> Pin<Box<dyn Future<Output = Result<Option<L3BatchPlan>, String>> + Send + 'a>> {
         Box::pin(async { Ok(None) })
+    }
+}
+
+/// Live DNS-pinned OpenAI-compatible compound `batch` planner backed by [`L3LiveClient`].
+#[derive(Debug)]
+pub struct LiveL3BatchPlanner {
+    client: L3LiveClient,
+    custom_mask_patterns: Vec<String>,
+}
+
+impl LiveL3BatchPlanner {
+    #[must_use]
+    pub const fn new(client: L3LiveClient) -> Self {
+        Self {
+            client,
+            custom_mask_patterns: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_mask_patterns(client: L3LiveClient, custom_mask_patterns: Vec<String>) -> Self {
+        Self {
+            client,
+            custom_mask_patterns,
+        }
+    }
+}
+
+impl L3BatchPlanner for LiveL3BatchPlanner {
+    fn plan_batch<'a>(
+        &'a self,
+        utterance: &'a str,
+        redacted_snapshot: &'a str,
+        delta: &'a DeltaContext,
+        abort_signal: &'a AbortSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<L3BatchPlan>, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let mask_refs: Vec<&str> = self
+                .custom_mask_patterns
+                .iter()
+                .map(String::as_str)
+                .collect();
+            self.client
+                .plan_batch(
+                    utterance,
+                    redacted_snapshot,
+                    delta,
+                    &mask_refs,
+                    abort_signal,
+                )
+                .await
+                .map(Some)
+                .map_err(|err| err.to_string())
+        })
     }
 }
 
