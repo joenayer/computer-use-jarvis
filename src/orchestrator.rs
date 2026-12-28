@@ -39,6 +39,13 @@ pub type PostCaptureFuture<'a> =
 /// after each dispatch and retry attempt.
 pub trait AsyncPostCapture {
     fn capture_post(&mut self, before_frame_seq: u64) -> PostCaptureFuture<'_>;
+
+    /// Return the most recently captured post-action `(UiFrameSnapshot, Option<String>)`
+    /// when tracked by the provider, enabling mid-task voice steering to ground
+    /// against fresh DOM/window/URL state rather than the pre-turn snapshot.
+    fn latest_post_context(&self) -> Option<PostCaptureFrame> {
+        None
+    }
 }
 
 struct SyncPostCapture<F>(F);
@@ -820,6 +827,29 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
     /// Record a queued action (redacted) into the stop-receipt log.
     pub fn record_queued_action(&mut self, summary: &str) {
         self.record_redacted_queued(summary);
+    }
+
+    /// Trigger an immediate abort, record all remaining unexecuted queued
+    /// actions (redacted) into the stop-receipt log, render `HudState::Stopped`,
+    /// and return `OrchestratorOutcome::Aborted`.
+    pub fn abort_with_queued(
+        &mut self,
+        reason: &str,
+        remaining_queued: &[&str],
+    ) -> OrchestratorOutcome {
+        self.abort_latch
+            .handle_event(HotkeyEvent::AbortTriggered, Instant::now());
+        for queued in remaining_queued {
+            self.record_redacted_queued(queued);
+        }
+        let receipt = self.build_stop_receipt(reason);
+        self.hud_sink.render(
+            &HudState::Stopped {
+                receipt: receipt.clone(),
+            },
+            None,
+        );
+        OrchestratorOutcome::Aborted { receipt }
     }
 
     /// Reset the HUD sink to `HudState::Idle` (e.g., after a pending voice

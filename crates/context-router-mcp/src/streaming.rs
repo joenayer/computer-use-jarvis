@@ -122,7 +122,11 @@ fn match_barge_in_segment(segment_lower: &str) -> Option<&'static str> {
     None
 }
 
-fn contains_barge_in(text: &str) -> Option<&'static str> {
+/// Detect multilingual barge-in / abort keywords while ignoring UI-targeted
+/// commands such as `"click Stop Recording"` unless followed by a trailing
+/// interrupt clause (e.g. `"click Save, stop"`).
+#[must_use]
+pub fn contains_barge_in(text: &str) -> Option<&'static str> {
     let lower = text.trim().to_lowercase();
 
     // If the user explicitly targets a UI control (e.g. "click Stop Recording"
