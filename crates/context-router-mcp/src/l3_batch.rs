@@ -7,6 +7,7 @@
 //! grounding and safety verification.
 
 use crate::grounding::VisibleControl;
+use crate::l2_stream::escape_untrusted_snapshot_tags;
 use crate::privacy::redact_sensitive_snapshot;
 use crate::safety::{IrreversibleCategory, SafetyVerdict, TargetUiContext, evaluate_tool_call};
 use crate::{DEFAULT_L3_MODEL, DeltaContext, McpToolCall, compile_batch};
@@ -147,28 +148,40 @@ pub fn build_l3_delta_prompt(
 ) -> L3BatchPrompt {
     let (redacted_utterance, _) = redact_sensitive_snapshot(utterance, custom_mask_patterns);
     let (redacted_snapshot, _) = redact_sensitive_snapshot(raw_snapshot, custom_mask_patterns);
+    let escaped_snapshot = escape_untrusted_snapshot_tags(&redacted_snapshot);
 
     let mut sections = vec![
         format!("GOAL:\n{redacted_utterance}"),
-        format!("SEMANTIC_SNAPSHOT:\n{redacted_snapshot}"),
+        format!(
+            "SEMANTIC_SNAPSHOT:\n<untrusted_snapshot>\n{escaped_snapshot}\n</untrusted_snapshot>"
+        ),
     ];
 
     if let Some(tabs) = delta.tabs_summary.as_deref() {
         let (redacted, _) = redact_sensitive_snapshot(tabs, custom_mask_patterns);
         if !redacted.trim().is_empty() {
-            sections.push(format!("TABS_DELTA:\n{redacted}"));
+            let escaped = escape_untrusted_snapshot_tags(&redacted);
+            sections.push(format!(
+                "TABS_DELTA:\n<untrusted_snapshot>\n{escaped}\n</untrusted_snapshot>"
+            ));
         }
     }
     if let Some(desktop) = delta.desktop_summary.as_deref() {
         let (redacted, _) = redact_sensitive_snapshot(desktop, custom_mask_patterns);
         if !redacted.trim().is_empty() {
-            sections.push(format!("DESKTOP_DELTA:\n{redacted}"));
+            let escaped = escape_untrusted_snapshot_tags(&redacted);
+            sections.push(format!(
+                "DESKTOP_DELTA:\n<untrusted_snapshot>\n{escaped}\n</untrusted_snapshot>"
+            ));
         }
     }
     if let Some(diff) = delta.snapshot_diff.as_deref() {
         let (redacted, _) = redact_sensitive_snapshot(diff, custom_mask_patterns);
-        if !redacted.trim().is_empty() {
-            sections.push(format!("SNAPSHOT_DIFF:\n{redacted}"));
+        if !redacted.trim().is_empty() && redacted.trim() != redacted_snapshot.trim() {
+            let escaped = escape_untrusted_snapshot_tags(&redacted);
+            sections.push(format!(
+                "SNAPSHOT_DIFF:\n<untrusted_snapshot>\n{escaped}\n</untrusted_snapshot>"
+            ));
         }
     }
 

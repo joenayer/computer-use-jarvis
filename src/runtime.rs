@@ -5,8 +5,8 @@
 use crate::bench_live::BenchExecutionMode;
 use crate::daemon::{
     DEFAULT_CONFIRMATION_TTL_MS, DEFAULT_MAX_L2_ACTIONS_PER_TURN, DaemonConfig, DaemonMetrics,
-    DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, LiveL2RilPlanner, McpContextProvider,
-    NoopL2RilPlanner, PlannedL2Step,
+    DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, L3BatchPlanner, LiveL2RilPlanner,
+    LiveL3BatchPlanner, McpContextProvider, NoopL2RilPlanner, NoopL3BatchPlanner, PlannedL2Step,
 };
 use crate::live_session::{LiveSessionConfig, LiveVoicePipeline};
 use crate::orchestrator::{JarvisOrchestrator, OrchestratorConfig};
@@ -17,6 +17,7 @@ use jarvis_audio_stt::native_mic::{NativeMicProcess, Pcm16StreamCapture};
 use jarvis_audio_stt::streaming_stt::{StreamingSttConfig, StreamingSttSession};
 use jarvis_audio_stt::{ModelProfile, SttBackend, TranscriptEvent, VadEndpointer};
 use jarvis_context_router_mcp::l2_live::{L2ClientConfig, L2LiveClient};
+use jarvis_context_router_mcp::l3_live::{L3ClientConfig, L3LiveClient};
 use jarvis_context_router_mcp::mcp_client::{
     McpError, McpToolOutput, McpTransport, RmcpConnectOptions, RmcpStreamableClient,
 };
@@ -68,6 +69,7 @@ pub struct DaemonCliOptions {
     pub max_l2_actions_per_turn: usize,
     pub ptt_chord: String,
     pub no_l2: bool,
+    pub no_l3: bool,
     pub json_hud: bool,
     pub stdin_voice: bool,
     pub native_mic: bool,
@@ -83,6 +85,7 @@ impl Default for DaemonCliOptions {
             max_l2_actions_per_turn: DEFAULT_MAX_L2_ACTIONS_PER_TURN,
             ptt_chord: "Alt+Space".to_string(),
             no_l2: false,
+            no_l3: false,
             json_hud: false,
             stdin_voice: false,
             native_mic: false,
@@ -240,6 +243,7 @@ fn parse_daemon_flags(args: &[String]) -> Result<DaemonCliOptions, CliError> {
                 opts.ptt_chord = raw.to_string();
             }
             "--no-l2" => opts.no_l2 = true,
+            "--no-l3" => opts.no_l3 = true,
             "--json-hud" => opts.json_hud = true,
             "--stdin-voice" => opts.stdin_voice = true,
             "--native-mic" => opts.native_mic = true,
@@ -288,6 +292,12 @@ impl fmt::Debug for DaemonRuntimeConfig {
                 &self.endpoint.l2_api_key.as_ref().map(|_| "<redacted>"),
             )
             .field("l2_model", &self.endpoint.l2_model)
+            .field("l3_endpoint", &self.endpoint.l3_endpoint)
+            .field(
+                "l3_api_key",
+                &self.endpoint.l3_api_key.as_ref().map(|_| "<redacted>"),
+            )
+            .field("l3_model", &self.endpoint.l3_model)
             .field("daemon", &self.daemon)
             .field("cli", &self.cli)
             .finish()
@@ -330,6 +340,17 @@ impl DaemonRuntimeConfig {
         {
             validate_mcp_endpoint_url(l2_url)
                 .map_err(|err| format!("invalid JARVIS_L2_ENDPOINT: {err}"))?;
+        }
+
+        if !self.cli.no_l3
+            && let Some(l3_url) = self
+                .endpoint
+                .l3_endpoint
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        {
+            validate_mcp_endpoint_url(l3_url)
+                .map_err(|err| format!("invalid JARVIS_L3_ENDPOINT: {err}"))?;
         }
 
         DaemonConfig::new(
@@ -558,6 +579,32 @@ fn current_epoch_ms() -> u64 {
         .unwrap_or(0)
 }
 
+async fn connect_runtime_l3_planner(
+    cfg: &DaemonRuntimeConfig,
+) -> Result<Arc<dyn L3BatchPlanner>, String> {
+    if !cfg.cli.no_l3
+        && let Some(l3_url) = cfg
+            .endpoint
+            .l3_endpoint
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+    {
+        let mut l3_cfg = L3ClientConfig::new(l3_url, &cfg.endpoint.l3_model)
+            .map_err(|err| format!("failed to configure L3 client: {err}"))?;
+        if let Some(key) = cfg.endpoint.l3_api_key.as_deref() {
+            l3_cfg = l3_cfg
+                .with_api_key(key)
+                .map_err(|err| format!("invalid JARVIS_L3_API_KEY: {err}"))?;
+        }
+        let l3_client = L3LiveClient::connect(l3_cfg)
+            .await
+            .map_err(|err| format!("failed to initialize L3 client: {err}"))?;
+        Ok(Arc::new(LiveL3BatchPlanner::new(l3_client)))
+    } else {
+        Ok(Arc::new(NoopL3BatchPlanner))
+    }
+}
+
 /// Connect to the configured MCP server (and optional L2 SSE planner) and run
 /// the live [`JarvisDaemon`] loop over a line-delimited voice input stream
 /// (`--stdin-voice`).
@@ -679,7 +726,8 @@ where
         LiveSessionConfig::default(),
     );
 
-    let mut daemon = JarvisDaemon::new(pipeline, planner, cfg.daemon);
+    let l3_planner = connect_runtime_l3_planner(cfg).await?;
+    let mut daemon = JarvisDaemon::new(pipeline, planner, cfg.daemon).with_l3_planner(l3_planner);
     let mut ctx_provider = McpContextProvider::new(SharedRmcpTransport(Arc::clone(&client)));
     let mut hud_output =
         RuntimeHudOutput::from_cli(cfg.cli.native_hud, cfg.cli.json_hud, hud_writer);
@@ -1106,7 +1154,8 @@ where
         LiveSessionConfig::default(),
     );
 
-    let mut daemon = JarvisDaemon::new(pipeline, planner, cfg.daemon);
+    let l3_planner = connect_runtime_l3_planner(cfg).await?;
+    let mut daemon = JarvisDaemon::new(pipeline, planner, cfg.daemon).with_l3_planner(l3_planner);
     let mut ctx_provider = McpContextProvider::new(SharedRmcpTransport(Arc::clone(&client)));
     let mut hud_output =
         RuntimeHudOutput::from_cli(cfg.cli.native_hud, cfg.cli.json_hud, hud_writer);

@@ -331,6 +331,7 @@ fn l2_config_debug_and_serialize_never_leak_api_key() {
         l2_api_key: Some(secret.to_string()),
         l2_model: "qwen3.5-9b-instruct".to_string(),
         l3_model: "gpt-6.3-astra-low".to_string(),
+        ..McpEndpointConfig::default()
     };
     let mcp_dbg = format!("{mcp_cfg:?}");
     let mcp_json = serde_json::to_string(&mcp_cfg).expect("serialize McpEndpointConfig");

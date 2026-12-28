@@ -404,6 +404,7 @@ async fn native_daemon_wires_pcm_mic_evdev_hotkey_and_native_hud_into_jarvis_dae
             l2_api_key: None,
             l2_model: "test-model".to_string(),
             l3_model: "test-l3-model".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig::default(),
         cli: DaemonCliOptions {
@@ -565,6 +566,7 @@ async fn native_daemon_line_protocol_terminal_status_bar_and_stray_space_release
             l2_api_key: None,
             l2_model: "test-model".to_string(),
             l3_model: "test-l3-model".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig::default(),
         cli: DaemonCliOptions {
@@ -645,6 +647,7 @@ async fn native_daemon_streams_live_events_without_eof_and_exits_on_shutdown_not
             l2_api_key: None,
             l2_model: "test-model".to_string(),
             l3_model: "test-l3-model".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig::default(),
         cli: DaemonCliOptions {
@@ -725,6 +728,7 @@ async fn native_daemon_rejects_out_of_range_evdev_tv_usec_and_sanitizes_bad_line
             l2_api_key: None,
             l2_model: "test-model".to_string(),
             l3_model: "test-l3-model".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig::default(),
         cli: DaemonCliOptions {

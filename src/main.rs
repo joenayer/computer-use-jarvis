@@ -13,6 +13,8 @@ use jarvis_audio_stt::capture::{AudioCaptureConfig, detect_default_input_backend
 use jarvis_audio_stt::native_mic::{NativeMicProcess, probe_native_mic_binary};
 use jarvis_audio_stt::streaming_stt::SherpaCliSttBackend;
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
+use jarvis_context_router_mcp::l2_live::L2ClientConfig;
+use jarvis_context_router_mcp::l3_live::L3ClientConfig;
 use jarvis_context_router_mcp::mcp_client::DEFAULT_CONNECT_TIMEOUT;
 use jarvis_context_router_mcp::url_resolver::resolve_and_pin_endpoint_with_timeout;
 use jarvis_context_router_mcp::{McpEndpointConfig, RouteDecision, route_input};
@@ -120,7 +122,7 @@ fn main() -> ExitCode {
         println!("computer-use-jarvis v{}", env!("CARGO_PKG_VERSION"));
         println!("Usage: computer-use-jarvis --demo <utterance or RIL command>");
         println!(
-            "       computer-use-jarvis --daemon (--stdin-voice | --native-mic) [--native-hotkey] [--native-hud] [--max-turns N] [--confirmation-ttl-ms MS] [--max-l2-actions N] [--ptt-chord CHORD] [--json-hud] [--no-l2]"
+            "       computer-use-jarvis --daemon (--stdin-voice | --native-mic) [--native-hotkey] [--native-hud] [--max-turns N] [--confirmation-ttl-ms MS] [--max-l2-actions N] [--ptt-chord CHORD] [--json-hud] [--no-l2] [--no-l3]"
         );
         println!("       computer-use-jarvis --doctor");
         println!("       computer-use-jarvis --live-check");
@@ -333,6 +335,11 @@ fn main() -> ExitCode {
                 pinned_mcp.pinned_addrs.len()
             );
             if let Some(l2_url) = cfg.l2_endpoint.as_deref() {
+                if let Some(l2_key) = cfg.l2_api_key.as_deref() {
+                    L2ClientConfig::new(l2_url, &cfg.l2_model)
+                        .and_then(|c| c.with_api_key(l2_key))
+                        .map_err(|e| format!("JARVIS_L2_API_KEY validation failed: {e}"))?;
+                }
                 let pinned_l2 =
                     resolve_and_pin_endpoint_with_timeout(l2_url, DEFAULT_CONNECT_TIMEOUT)
                         .await
@@ -345,6 +352,25 @@ fn main() -> ExitCode {
                 );
             } else {
                 println!("l2_endpoint=optional-unset");
+            }
+            if let Some(l3_url) = cfg.l3_endpoint.as_deref() {
+                if let Some(l3_key) = cfg.l3_api_key.as_deref() {
+                    L3ClientConfig::new(l3_url, &cfg.l3_model)
+                        .and_then(|c| c.with_api_key(l3_key))
+                        .map_err(|e| format!("JARVIS_L3_API_KEY validation failed: {e}"))?;
+                }
+                let pinned_l3 =
+                    resolve_and_pin_endpoint_with_timeout(l3_url, DEFAULT_CONNECT_TIMEOUT)
+                        .await
+                        .map_err(|e| format!("JARVIS_L3_ENDPOINT validation failed: {e}"))?;
+                println!(
+                    "l3_endpoint=ok ({} -> {} pinned addr(s), model={})",
+                    sanitize_doctor_url(l3_url),
+                    pinned_l3.pinned_addrs.len(),
+                    cfg.l3_model
+                );
+            } else {
+                println!("l3_endpoint=optional-unset");
             }
             Ok(())
         });
@@ -441,6 +467,31 @@ fn main() -> ExitCode {
         println!(
             "l2_planner={}",
             if cfg.l2_endpoint.is_some() {
+                "live"
+            } else {
+                "disabled"
+            }
+        );
+        println!(
+            "l3_endpoint={}",
+            cfg.l3_endpoint
+                .as_deref()
+                .map(sanitize_doctor_url)
+                .as_deref()
+                .unwrap_or("<unset: JARVIS_L3_ENDPOINT>")
+        );
+        println!(
+            "l3_api_key={}",
+            if cfg.l3_api_key.is_some() {
+                "<set>"
+            } else {
+                "<unset: JARVIS_L3_API_KEY>"
+            }
+        );
+        println!("l3_model={}", cfg.l3_model);
+        println!(
+            "l3_planner={}",
+            if cfg.l3_endpoint.is_some() {
                 "live"
             } else {
                 "disabled"

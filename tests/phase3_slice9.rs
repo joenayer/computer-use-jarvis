@@ -287,6 +287,7 @@ fn cli_parser_and_runtime_config_validate_flags_and_never_leak_secrets() {
             l2_api_key: Some("super-secret-l2-key-888".to_string()),
             l2_model: "gemini-2.5-flash-lite".to_string(),
             l3_model: "gemini-2.5-pro".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig::default(),
         cli: DaemonCliOptions::default(),
@@ -314,6 +315,7 @@ fn cli_parser_and_runtime_config_validate_flags_and_never_leak_secrets() {
             l2_api_key: None,
             l2_model: "gemini-2.5-flash-lite".to_string(),
             l3_model: "gemini-2.5-pro".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig::default(),
         cli: DaemonCliOptions {
@@ -689,6 +691,7 @@ async fn live_daemon_runner_executes_end_to_end_over_rmcp_and_l2_sse_with_stdin_
             l2_api_key: Some("test-l2-key".to_string()),
             l2_model: "gemini-2.5-flash-lite".to_string(),
             l3_model: "gemini-2.5-pro".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig {
             confirmation_ttl_ms: 8_000,
@@ -828,6 +831,7 @@ async fn jsonl_hud_continues_emitting_past_max_hud_history_cap() {
             l2_api_key: None,
             l2_model: "gemini-2.5-flash-lite".to_string(),
             l3_model: "gemini-2.5-pro".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig::default(),
         cli: DaemonCliOptions {
@@ -889,6 +893,7 @@ async fn shutdown_notify_interrupts_idle_blocked_stdin_immediately() {
             l2_api_key: None,
             l2_model: "gemini-2.5-flash-lite".to_string(),
             l3_model: "gemini-2.5-pro".to_string(),
+            ..McpEndpointConfig::default()
         },
         daemon: DaemonConfig::default(),
         cli: DaemonCliOptions {
