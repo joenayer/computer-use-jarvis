@@ -3,9 +3,9 @@
 //! Streamable HTTP and live L2 SSE streaming.
 
 use crate::daemon::{
-    ContextSnapshotProvider, DEFAULT_CONFIRMATION_TTL_MS, DEFAULT_MAX_L2_ACTIONS_PER_TURN,
-    DaemonConfig, DaemonMetrics, DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, LiveL2RilPlanner,
-    McpContextProvider, NoopL2RilPlanner, PlannedL2Step, snapshot_content_hash,
+    DEFAULT_CONFIRMATION_TTL_MS, DEFAULT_MAX_L2_ACTIONS_PER_TURN, DaemonConfig, DaemonMetrics,
+    DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, LiveL2RilPlanner, McpContextProvider,
+    NoopL2RilPlanner, PlannedL2Step,
 };
 use crate::live_session::{LiveSessionConfig, LiveVoicePipeline};
 use crate::orchestrator::{JarvisOrchestrator, OrchestratorConfig};
@@ -17,7 +17,6 @@ use jarvis_context_router_mcp::mcp_client::{
     McpError, McpToolOutput, McpTransport, RmcpConnectOptions, RmcpStreamableClient,
 };
 use jarvis_context_router_mcp::url_resolver::validate_mcp_endpoint_url;
-use jarvis_context_router_mcp::verifier::UiFrameSnapshot;
 use jarvis_context_router_mcp::{McpEndpointConfig, McpToolCall};
 use jarvis_hotkey_abort::global_hotkey::{
     GlobalHotkeyRouter, HotkeyBinding, RawKeyEvent, VirtualHotkeyDriver,
@@ -241,6 +240,18 @@ impl DaemonRuntimeConfig {
             self.daemon.confirmation_ttl_ms,
             self.daemon.max_l2_actions_per_turn,
         )?;
+        if self.cli.confirmation_ttl_ms != self.daemon.confirmation_ttl_ms {
+            return Err(format!(
+                "cli.confirmation_ttl_ms ({}) does not match daemon.confirmation_ttl_ms ({})",
+                self.cli.confirmation_ttl_ms, self.daemon.confirmation_ttl_ms
+            ));
+        }
+        if self.cli.max_l2_actions_per_turn != self.daemon.max_l2_actions_per_turn {
+            return Err(format!(
+                "cli.max_l2_actions_per_turn ({}) does not match daemon.max_l2_actions_per_turn ({})",
+                self.cli.max_l2_actions_per_turn, self.daemon.max_l2_actions_per_turn
+            ));
+        }
         if self.cli.max_turns == Some(0) {
             return Err("max_turns must be >= 1".to_string());
         }
@@ -453,12 +464,30 @@ fn current_epoch_ms() -> u64 {
 /// (`--stdin-voice`).
 pub async fn run_live_daemon_with_reader<R, W>(
     cfg: &DaemonRuntimeConfig,
-    mut reader: R,
+    reader: R,
     hud_writer: W,
     shutdown: Arc<AtomicBool>,
 ) -> Result<DaemonRunSummary, String>
 where
-    R: BufRead,
+    R: BufRead + Send + 'static,
+    W: Write + Send,
+{
+    let notify = Arc::new(tokio::sync::Notify::new());
+    run_live_daemon_with_notify(cfg, reader, hud_writer, shutdown, notify).await
+}
+
+/// Connect to the configured MCP server (and optional L2 SSE planner) and run
+/// the live [`JarvisDaemon`] loop with non-blocking stdin reading on a dedicated
+/// OS thread and instant `tokio::select!` shutdown via `shutdown_notify`.
+pub async fn run_live_daemon_with_notify<R, W>(
+    cfg: &DaemonRuntimeConfig,
+    mut reader: R,
+    hud_writer: W,
+    shutdown: Arc<AtomicBool>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+) -> Result<DaemonRunSummary, String>
+where
+    R: BufRead + Send + 'static,
     W: Write + Send,
 {
     cfg.validate()?;
@@ -559,7 +588,22 @@ where
         None
     };
 
-    let mut last_hud_emitted = 0usize;
+    // Move blocking `BufRead::read_until` off Tokio worker threads onto a
+    // dedicated OS reader thread so `Ctrl+C` / `shutdown_notify` wakes
+    // immediately via `tokio::select!`.
+    let (line_tx, mut line_rx) = tokio::sync::mpsc::channel::<Result<Option<String>, String>>(4);
+    let reader_shutdown = Arc::clone(&shutdown);
+    std::thread::spawn(move || {
+        while !reader_shutdown.load(Ordering::Acquire) {
+            let res = read_bounded_line(&mut reader);
+            let is_done = matches!(res, Ok(None) | Err(_));
+            if line_tx.blocking_send(res).is_err() || is_done {
+                break;
+            }
+        }
+    });
+
+    let mut last_hud_total: u64 = 0;
     let mut turns_executed = 0usize;
     let start_instant = Instant::now();
 
@@ -573,9 +617,26 @@ where
             break ShutdownReason::MaxTurnsReached;
         }
 
-        let Some(line) = read_bounded_line(&mut reader)? else {
-            break ShutdownReason::InputEof;
+        let line = tokio::select! {
+            biased;
+            () = shutdown_notify.notified() => {
+                break ShutdownReason::SignalRequested;
+            }
+            maybe_res = line_rx.recv() => {
+                match maybe_res {
+                    Some(Ok(Some(line))) => line,
+                    Some(Ok(None)) | None => break ShutdownReason::InputEof,
+                    Some(Err(err)) => return Err(err),
+                }
+            }
+            () = tokio::time::sleep(Duration::from_millis(25)) => {
+                if shutdown.load(Ordering::Acquire) {
+                    break ShutdownReason::SignalRequested;
+                }
+                continue;
+            }
         };
+
         let utterance = line.trim();
         if utterance.is_empty() {
             continue;
@@ -617,27 +678,15 @@ where
         stt_backend.push(utterance.to_string());
 
         let now_ms = current_epoch_ms();
-        let before_ctx = ctx_provider.capture_before(now_ms).await?;
-        let post_snapshot = UiFrameSnapshot {
-            frame_seq: (turns_executed as u64).saturating_add(1),
-            captured_at_ms: now_ms.saturating_add(10),
-            active_window: before_ctx.window_title.clone(),
-            active_tab_id: before_ctx.active_tab_id.clone(),
-            url: before_ctx.url.clone(),
-            dom_hash: snapshot_content_hash(&before_ctx.raw_snapshot),
-        };
-
-        let outcome = daemon
-            .step_tick_with_context(&before_ctx, || post_snapshot.clone())
-            .await?;
+        let outcome = daemon.step_tick_live(&mut ctx_provider, now_ms).await?;
         turns_executed = turns_executed.saturating_add(1);
 
         if let Some(sink) = jsonl_sink.as_mut() {
-            let history = daemon.pipeline().hud().history();
-            for frame in history.iter().skip(last_hud_emitted) {
+            let hud = daemon.pipeline().hud();
+            for frame in hud.frames_since(last_hud_total) {
                 sink.render(&frame.state, frame.telemetry.as_ref());
             }
-            last_hud_emitted = history.len();
+            last_hud_total = hud.total_recorded();
         }
 
         if matches!(outcome, DaemonTurnOutcome::Aborted { .. }) {

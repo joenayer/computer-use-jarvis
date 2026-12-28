@@ -6,7 +6,7 @@ use computer_use_jarvis::live_session::{LiveSessionConfig, LiveVoicePipeline};
 use computer_use_jarvis::orchestrator::{JarvisOrchestrator, OrchestratorConfig};
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonCliOptions, DaemonRuntimeConfig, JsonlHudSink, ShutdownReason,
-    parse_cli_args, run_live_daemon_with_reader,
+    parse_cli_args, run_live_daemon_with_notify, run_live_daemon_with_reader,
 };
 use jarvis_audio_stt::capture::{AudioCaptureConfig, PcmFrame, ScriptedMicSource};
 use jarvis_audio_stt::streaming_stt::{StreamingSttConfig, StreamingSttSession};
@@ -303,6 +303,33 @@ fn cli_parser_and_runtime_config_validate_flags_and_never_leak_secrets() {
 
     cfg.endpoint.mcp_url = None;
     assert!(cfg.validate().is_err(), "missing mcp_url must fail closed");
+
+    // cli/daemon parameter drift must fail closed.
+    let mut drift_cfg = DaemonRuntimeConfig {
+        endpoint: McpEndpointConfig {
+            mcp_url: Some("http://127.0.0.1:4199/mcp".to_string()),
+            mcp_auth_token: None,
+            l2_endpoint: None,
+            l2_api_key: None,
+            l2_model: "gemini-2.5-flash-lite".to_string(),
+            l3_model: "gemini-2.5-pro".to_string(),
+        },
+        daemon: DaemonConfig::default(),
+        cli: DaemonCliOptions {
+            confirmation_ttl_ms: 9_000,
+            ..DaemonCliOptions::default()
+        },
+    };
+    assert!(
+        drift_cfg.validate().is_err(),
+        "cli/daemon confirmation_ttl_ms mismatch must fail closed"
+    );
+    drift_cfg.cli.confirmation_ttl_ms = drift_cfg.daemon.confirmation_ttl_ms;
+    drift_cfg.cli.max_l2_actions_per_turn = 3;
+    assert!(
+        drift_cfg.validate().is_err(),
+        "cli/daemon max_l2_actions_per_turn mismatch must fail closed"
+    );
 }
 
 #[tokio::test]
@@ -525,9 +552,13 @@ async fn read_full_http_request(socket: &mut TcpStream) -> Option<(String, Strin
     Some((header_str, body))
 }
 
-async fn spawn_mock_mcp_server() -> String {
+async fn spawn_mock_mcp_server() -> (String, Arc<AtomicUsize>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mcp");
     let addr = listener.local_addr().expect("local addr");
+    let act_count = Arc::new(AtomicUsize::new(0));
+    let snapshot_count = Arc::new(AtomicUsize::new(0));
+    let act_count_bg = Arc::clone(&act_count);
+    let snapshot_count_bg = Arc::clone(&snapshot_count);
     tokio::spawn(async move {
         let session_id = "jarvis-slice9-session";
         while let Ok((mut socket, _)) = listener.accept().await {
@@ -575,16 +606,24 @@ async fn spawn_mock_mcp_server() -> String {
                 "tools/call" => {
                     let tool = req["params"]["name"].as_str().unwrap_or("");
                     let payload = match tool {
-                        "browser_snapshot" => json!({
-                            "snapshot": "[1] button \"Billing Summary\"",
-                            "url": "https://app.example.com/home",
-                            "tab_id": "tab-home"
-                        })
-                        .to_string(),
+                        "browser_snapshot" => {
+                            let snap_n = snapshot_count_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                            let acts = act_count_bg.load(Ordering::SeqCst);
+                            json!({
+                                "snapshot": format!("[1] button \"Billing Summary\" (acts={acts}, snap={snap_n})"),
+                                "url": "https://app.example.com/home",
+                                "tab_id": "tab-home"
+                            })
+                            .to_string()
+                        }
                         "desktop_observe" => json!({
                             "active_window": "Chromium - Home"
                         })
                         .to_string(),
+                        "browser_act" => {
+                            act_count_bg.fetch_add(1, Ordering::SeqCst);
+                            format!("executed:{tool}")
+                        }
                         _ => format!("executed:{tool}"),
                     };
                     json!({
@@ -612,7 +651,7 @@ async fn spawn_mock_mcp_server() -> String {
             let _ = socket.write_all(http_resp.as_bytes()).await;
         }
     });
-    format!("http://{addr}/mcp")
+    (format!("http://{addr}/mcp"), act_count, snapshot_count)
 }
 
 async fn spawn_mock_l2_sse_server() -> String {
@@ -638,7 +677,7 @@ async fn spawn_mock_l2_sse_server() -> String {
 
 #[tokio::test]
 async fn live_daemon_runner_executes_end_to_end_over_rmcp_and_l2_sse_with_stdin_voice() {
-    let mcp_url = spawn_mock_mcp_server().await;
+    let (mcp_url, act_count, snapshot_count) = spawn_mock_mcp_server().await;
     let l2_url = spawn_mock_l2_sse_server().await;
 
     let cfg = DaemonRuntimeConfig {
@@ -650,7 +689,10 @@ async fn live_daemon_runner_executes_end_to_end_over_rmcp_and_l2_sse_with_stdin_
             l2_model: "gemini-2.5-flash-lite".to_string(),
             l3_model: "gemini-2.5-pro".to_string(),
         },
-        daemon: DaemonConfig::default(),
+        daemon: DaemonConfig {
+            confirmation_ttl_ms: 8_000,
+            max_l2_actions_per_turn: 4,
+        },
         cli: DaemonCliOptions {
             max_turns: Some(5),
             confirmation_ttl_ms: 8_000,
@@ -674,6 +716,18 @@ async fn live_daemon_runner_executes_end_to_end_over_rmcp_and_l2_sse_with_stdin_
     assert_eq!(summary.metrics.l1_executed, 1);
     assert_eq!(summary.metrics.l2_executed, 1);
     assert_eq!(summary.shutdown_reason, ShutdownReason::InputEof);
+    // Live async post-action verification: exactly 2 actions (0 spurious retries!)
+    // and >= 4 snapshots (before + after for both turns).
+    assert_eq!(
+        act_count.load(Ordering::SeqCst),
+        2,
+        "live post-action verification should succeed on 1st attempt with 0 spurious retries"
+    );
+    assert!(
+        snapshot_count.load(Ordering::SeqCst) >= 4,
+        "expected before+after browser_snapshot calls per turn, got {}",
+        snapshot_count.load(Ordering::SeqCst)
+    );
 
     let hud_text = String::from_utf8(hud_out).expect("utf8 hud output");
     let lines: Vec<&str> = hud_text.lines().collect();
@@ -685,4 +739,190 @@ async fn live_daemon_runner_executes_end_to_end_over_rmcp_and_l2_sse_with_stdin_
         let parsed: Value = serde_json::from_str(line).expect("each HUD line must be valid JSON");
         assert!(parsed.get("kind").is_some());
     }
+}
+
+#[tokio::test]
+async fn pending_confirmation_expires_fail_closed_on_url_or_tab_shift() {
+    let post = UiFrameSnapshot {
+        frame_seq: 99,
+        captured_at_ms: 1_600,
+        active_window: "Chromium - Checkout".to_string(),
+        active_tab_id: Some("tab-1".to_string()),
+        url: Some("https://shop.example.com/pay".to_string()),
+        dom_hash: "fnv1a64:0000000000000009".to_string(),
+    };
+
+    // Case 1: URL changes while confirmation is pending -> fail-closed expiry.
+    let (mut daemon_url, calls_url, _) =
+        build_daemon_with_planner(&["click Pay", "yes confirm"], NoopL2RilPlanner);
+    let pay_ctx = LiveContextSnapshot {
+        window_title: "Chromium - Checkout".to_string(),
+        raw_snapshot: "[1] button \"Pay\"".to_string(),
+        url: Some("https://shop.example.com/pay".to_string()),
+        active_tab_id: Some("tab-1".to_string()),
+        captured_at_ms: 1_500,
+        vision_tokens_used: 0,
+    };
+    let out1 = daemon_url
+        .step_tick_with_context(&pay_ctx, || post.clone())
+        .await
+        .expect("tick 1");
+    assert!(matches!(
+        out1,
+        DaemonTurnOutcome::AwaitingVoiceConfirmation { .. }
+    ));
+
+    let mut shifted_url_ctx = pay_ctx.clone();
+    shifted_url_ctx.url = Some("https://evil.example.com/pay".to_string());
+    shifted_url_ctx.captured_at_ms = 2_000;
+    push_turn_input(&mut daemon_url, Instant::now() + Duration::from_millis(500));
+    let out2 = daemon_url
+        .step_tick_with_context(&shifted_url_ctx, || post.clone())
+        .await
+        .expect("tick 2");
+    assert!(matches!(
+        out2,
+        DaemonTurnOutcome::ConfirmationExpired { .. }
+    ));
+    assert_eq!(daemon_url.metrics().confirmations_expired, 1);
+    assert_eq!(calls_url.load(Ordering::SeqCst), 0);
+
+    // Case 2: active_tab_id changes while confirmation is pending -> fail-closed expiry.
+    let (mut daemon_tab, calls_tab, _) =
+        build_daemon_with_planner(&["click Pay", "yes confirm"], NoopL2RilPlanner);
+    let out3 = daemon_tab
+        .step_tick_with_context(&pay_ctx, || post.clone())
+        .await
+        .expect("tick 3");
+    assert!(matches!(
+        out3,
+        DaemonTurnOutcome::AwaitingVoiceConfirmation { .. }
+    ));
+
+    let mut shifted_tab_ctx = pay_ctx.clone();
+    shifted_tab_ctx.active_tab_id = Some("tab-2".to_string());
+    shifted_tab_ctx.captured_at_ms = 2_000;
+    push_turn_input(&mut daemon_tab, Instant::now() + Duration::from_millis(500));
+    let out4 = daemon_tab
+        .step_tick_with_context(&shifted_tab_ctx, || post.clone())
+        .await
+        .expect("tick 4");
+    assert!(matches!(
+        out4,
+        DaemonTurnOutcome::ConfirmationExpired { .. }
+    ));
+    assert_eq!(daemon_tab.metrics().confirmations_expired, 1);
+    assert_eq!(calls_tab.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn jsonl_hud_continues_emitting_past_max_hud_history_cap() {
+    let (mcp_url, _, _) = spawn_mock_mcp_server().await;
+    let cfg = DaemonRuntimeConfig {
+        endpoint: McpEndpointConfig {
+            mcp_url: Some(mcp_url),
+            mcp_auth_token: None,
+            l2_endpoint: None,
+            l2_api_key: None,
+            l2_model: "gemini-2.5-flash-lite".to_string(),
+            l3_model: "gemini-2.5-pro".to_string(),
+        },
+        daemon: DaemonConfig::default(),
+        cli: DaemonCliOptions {
+            max_turns: Some(25),
+            no_l2: true,
+            json_hud: true,
+            stdin_voice: true,
+            ..DaemonCliOptions::default()
+        },
+    };
+
+    // 20 turns x >=2 HUD frames/turn = >=40 HUD frames (> MAX_HUD_HISTORY = 32).
+    let input_str = "scroll down\n".repeat(20);
+    let input = Cursor::new(input_str.into_bytes());
+    let mut hud_out: Vec<u8> = Vec::new();
+    let shutdown = Arc::new(AtomicBool::new(false));
+
+    let summary = run_live_daemon_with_reader(&cfg, input, &mut hud_out, shutdown)
+        .await
+        .expect("20-turn daemon run should succeed");
+    assert_eq!(summary.turns_executed, 20);
+    let hud_text = String::from_utf8(hud_out).expect("utf8 hud output");
+    let line_count = hud_text.lines().count();
+    assert!(
+        line_count > 32,
+        "JSONL HUD must keep emitting past MAX_HUD_HISTORY=32, got {line_count} lines"
+    );
+}
+
+struct BlockingReader {
+    rx: std::sync::mpsc::Receiver<()>,
+}
+
+impl std::io::Read for BlockingReader {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        // Block until the test drops the sender (simulating idle stdin).
+        let _ = self.rx.recv();
+        Ok(0)
+    }
+}
+
+impl std::io::BufRead for BlockingReader {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        let _ = self.rx.recv();
+        Ok(&[])
+    }
+
+    fn consume(&mut self, _amt: usize) {}
+}
+
+#[tokio::test]
+async fn shutdown_notify_interrupts_idle_blocked_stdin_immediately() {
+    let (mcp_url, _, _) = spawn_mock_mcp_server().await;
+    let cfg = DaemonRuntimeConfig {
+        endpoint: McpEndpointConfig {
+            mcp_url: Some(mcp_url),
+            mcp_auth_token: None,
+            l2_endpoint: None,
+            l2_api_key: None,
+            l2_model: "gemini-2.5-flash-lite".to_string(),
+            l3_model: "gemini-2.5-pro".to_string(),
+        },
+        daemon: DaemonConfig::default(),
+        cli: DaemonCliOptions {
+            max_turns: None,
+            no_l2: true,
+            json_hud: false,
+            stdin_voice: true,
+            ..DaemonCliOptions::default()
+        },
+    };
+
+    let (tx, rx) = std::sync::mpsc::channel::<()>();
+    let reader = BlockingReader { rx };
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let shutdown_bg = Arc::clone(&shutdown);
+    let notify_bg = Arc::clone(&notify);
+
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        shutdown_bg.store(true, Ordering::Release);
+        notify_bg.notify_waiters();
+    });
+
+    let start = Instant::now();
+    let mut hud_out: Vec<u8> = Vec::new();
+    let summary = run_live_daemon_with_notify(&cfg, reader, &mut hud_out, shutdown, notify)
+        .await
+        .expect("shutdown should return cleanly");
+    let elapsed = start.elapsed();
+    drop(tx);
+
+    assert_eq!(summary.shutdown_reason, ShutdownReason::SignalRequested);
+    assert_eq!(summary.turns_executed, 0);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "shutdown_notify must wake immediately while stdin is blocked, took {elapsed:?}"
+    );
 }

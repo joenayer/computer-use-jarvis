@@ -2,7 +2,7 @@ use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
 use computer_use_jarvis::runtime::{
-    CliCommand, DaemonRuntimeConfig, parse_cli_args, run_live_daemon_with_reader,
+    CliCommand, DaemonRuntimeConfig, parse_cli_args, run_live_daemon_with_notify,
 };
 use jarvis_audio_stt::capture::detect_default_input_backend;
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
@@ -45,7 +45,7 @@ fn main() -> ExitCode {
         println!("computer-use-jarvis v{}", env!("CARGO_PKG_VERSION"));
         println!("Usage: computer-use-jarvis --demo <utterance or RIL command>");
         println!(
-            "       computer-use-jarvis --daemon --stdin-voice [--max-turns N] [--json-hud] [--no-l2]"
+            "       computer-use-jarvis --daemon --stdin-voice [--max-turns N] [--confirmation-ttl-ms MS] [--max-l2-actions N] [--ptt-chord CHORD] [--json-hud] [--no-l2]"
         );
         println!("       computer-use-jarvis --doctor");
         println!("       computer-use-jarvis --live-check");
@@ -63,17 +63,20 @@ fn main() -> ExitCode {
             }
         };
         let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(tokio::sync::Notify::new());
         let shutdown_signal = Arc::clone(&shutdown);
+        let notify_signal = Arc::clone(&shutdown_notify);
         let res = rt.block_on(async move {
             tokio::spawn(async move {
                 if tokio::signal::ctrl_c().await.is_ok() {
                     shutdown_signal.store(true, Ordering::Release);
+                    notify_signal.notify_waiters();
                 }
             });
-            let stdin = std::io::stdin();
-            let reader = BufReader::new(stdin.lock());
+            let reader = BufReader::new(std::io::stdin());
             let stdout = std::io::stdout();
-            run_live_daemon_with_reader(&runtime_cfg, reader, stdout, shutdown).await
+            run_live_daemon_with_notify(&runtime_cfg, reader, stdout, shutdown, shutdown_notify)
+                .await
         });
         return match res {
             Ok(summary) => {

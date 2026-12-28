@@ -5,7 +5,7 @@
 //! - Bounded tick/daemon runner with graceful shutdown and structured telemetry.
 
 use crate::live_session::{LiveVoicePipeline, VoicePollResult};
-use crate::orchestrator::{OrchestratorOutcome, TurnInput};
+use crate::orchestrator::{AsyncPostCapture, OrchestratorOutcome, PostCaptureFuture, TurnInput};
 use jarvis_audio_stt::SttBackend;
 use jarvis_audio_stt::capture::AudioCaptureSource;
 use jarvis_context_router_mcp::McpToolCall;
@@ -205,6 +205,8 @@ struct PendingConfirmation {
     challenge: ConfirmationChallenge,
     kind: PendingActionKind,
     window_title: String,
+    url: Option<String>,
+    active_tab_id: Option<String>,
     snapshot_hash: String,
     issued_at_ms: u64,
     expires_at_ms: u64,
@@ -330,6 +332,15 @@ pub trait ContextSnapshotProvider: Send {
         &'a mut self,
         now_ms: u64,
     ) -> Pin<Box<dyn Future<Output = Result<UiFrameSnapshot, String>> + Send + 'a>>;
+
+    /// Capture both the post-action [`UiFrameSnapshot`] and optional refreshed DOM
+    /// snapshot text so post-action CAPTCHA injections are detected before retry.
+    fn capture_after_with_dom(&mut self, now_ms: u64) -> PostCaptureFuture<'_> {
+        Box::pin(async move {
+            let snap = self.capture_after(now_ms).await?;
+            Ok((snap, None))
+        })
+    }
 }
 
 /// MCP-backed delta context provider fetching `browser_snapshot` + `desktop_observe`
@@ -454,6 +465,54 @@ impl<T: McpTransport> ContextSnapshotProvider for McpContextProvider<T> {
                 url: live.url,
                 dom_hash: snapshot_content_hash(&live.raw_snapshot),
             })
+        })
+    }
+
+    fn capture_after_with_dom(&mut self, now_ms: u64) -> PostCaptureFuture<'_> {
+        Box::pin(async move {
+            let live = self.fetch_live(now_ms).await?;
+            self.frame_seq = self.frame_seq.saturating_add(1);
+            let dom_hash = snapshot_content_hash(&live.raw_snapshot);
+            let snap = UiFrameSnapshot {
+                frame_seq: self.frame_seq,
+                captured_at_ms: now_ms,
+                active_window: live.window_title,
+                active_tab_id: live.active_tab_id,
+                url: live.url,
+                dom_hash,
+            };
+            Ok((snap, Some(live.raw_snapshot)))
+        })
+    }
+}
+
+struct SyncDaemonPostCapture<F>(F);
+
+impl<F> AsyncPostCapture for SyncDaemonPostCapture<F>
+where
+    F: FnMut() -> UiFrameSnapshot,
+{
+    fn capture_post(&mut self, _before_frame_seq: u64) -> PostCaptureFuture<'_> {
+        let snap = (self.0)();
+        Box::pin(std::future::ready(Ok((snap, None))))
+    }
+}
+
+struct LiveContextPostCapture<'p, C> {
+    provider: &'p mut C,
+    now_ms: u64,
+    highest_seq: u64,
+}
+
+impl<C: ContextSnapshotProvider> AsyncPostCapture for LiveContextPostCapture<'_, C> {
+    fn capture_post(&mut self, before_frame_seq: u64) -> PostCaptureFuture<'_> {
+        self.highest_seq = self.highest_seq.max(before_frame_seq).saturating_add(1);
+        let target_seq = self.highest_seq;
+        let post_now_ms = self.now_ms.saturating_add(10);
+        Box::pin(async move {
+            let (mut snap, dom) = self.provider.capture_after_with_dom(post_now_ms).await?;
+            snap.frame_seq = snap.frame_seq.max(target_seq);
+            Ok((snap, dom))
         })
     }
 }
@@ -636,6 +695,8 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         &mut self,
         window_title: &str,
         raw_snapshot: &str,
+        url: Option<&str>,
+        active_tab_id: Option<&str>,
         now_ms: u64,
     ) -> Option<String> {
         let pending = self.pending_confirmation.as_ref()?;
@@ -653,6 +714,20 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             self.pipeline.orchestrator_mut().render_idle_hud();
             return Some("active window changed while confirmation was pending".to_string());
         }
+        if pending.url.as_deref() != url {
+            self.pending_confirmation = None;
+            self.metrics.confirmations_expired =
+                self.metrics.confirmations_expired.saturating_add(1);
+            self.pipeline.orchestrator_mut().render_idle_hud();
+            return Some("active URL changed while confirmation was pending".to_string());
+        }
+        if pending.active_tab_id.as_deref() != active_tab_id {
+            self.pending_confirmation = None;
+            self.metrics.confirmations_expired =
+                self.metrics.confirmations_expired.saturating_add(1);
+            self.pipeline.orchestrator_mut().render_idle_hud();
+            return Some("active tab changed while confirmation was pending".to_string());
+        }
         if pending.snapshot_hash != snapshot_content_hash(raw_snapshot) {
             self.pending_confirmation = None;
             self.metrics.confirmations_expired =
@@ -667,9 +742,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         &mut self,
         outcome: OrchestratorOutcome,
         pending_kind: Option<PendingActionKind>,
-        window_title: &str,
-        raw_snapshot: &str,
-        now_ms: u64,
+        ctx: &LiveContextSnapshot,
     ) -> DaemonTurnOutcome {
         match outcome {
             OrchestratorOutcome::Aborted { receipt } => {
@@ -697,10 +770,14 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 self.pending_confirmation = Some(PendingConfirmation {
                     challenge: challenge.clone(),
                     kind,
-                    window_title: window_title.to_string(),
-                    snapshot_hash: snapshot_content_hash(raw_snapshot),
-                    issued_at_ms: now_ms,
-                    expires_at_ms: now_ms.saturating_add(self.config.confirmation_ttl_ms),
+                    window_title: ctx.window_title.clone(),
+                    url: ctx.url.clone(),
+                    active_tab_id: ctx.active_tab_id.clone(),
+                    snapshot_hash: snapshot_content_hash(&ctx.raw_snapshot),
+                    issued_at_ms: ctx.captured_at_ms,
+                    expires_at_ms: ctx
+                        .captured_at_ms
+                        .saturating_add(self.config.confirmation_ttl_ms),
                 });
                 self.metrics.confirmations_requested =
                     self.metrics.confirmations_requested.saturating_add(1);
@@ -777,10 +854,47 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
     pub async fn step_tick_with_context<F>(
         &mut self,
         ctx: &LiveContextSnapshot,
-        mut post_capture: F,
+        post_capture: F,
     ) -> Result<DaemonTurnOutcome, String>
     where
         F: FnMut() -> UiFrameSnapshot,
+    {
+        let mut sync_post = SyncDaemonPostCapture(post_capture);
+        self.step_tick_with_async_post(ctx, &mut sync_post).await
+    }
+
+    /// Execute a single live daemon tick by capturing pre-action context via
+    /// `ctx_provider.capture_before` and real post-action frames via
+    /// `ctx_provider.capture_after_with_dom` with strictly monotonic `frame_seq`.
+    pub async fn step_tick_live<C>(
+        &mut self,
+        ctx_provider: &mut C,
+        now_ms: u64,
+    ) -> Result<DaemonTurnOutcome, String>
+    where
+        C: ContextSnapshotProvider,
+    {
+        let before_ctx = ctx_provider.capture_before(now_ms).await?;
+        let mut live_post = LiveContextPostCapture {
+            provider: ctx_provider,
+            now_ms,
+            highest_seq: self.pipeline.current_frame_seq(),
+        };
+        let outcome = self
+            .step_tick_with_async_post(&before_ctx, &mut live_post)
+            .await?;
+        self.pipeline.advance_frame_seq_to(live_post.highest_seq);
+        Ok(outcome)
+    }
+
+    /// Execute a single daemon tick with an async post-action snapshot provider.
+    pub async fn step_tick_with_async_post<PC>(
+        &mut self,
+        ctx: &LiveContextSnapshot,
+        post_capture: &mut PC,
+    ) -> Result<DaemonTurnOutcome, String>
+    where
+        PC: AsyncPostCapture + ?Sized,
     {
         let window_title = ctx.window_title.as_str();
         let raw_snapshot = ctx.raw_snapshot.as_str();
@@ -797,18 +911,16 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                     .pipeline
                     .emit_aborted(window_title, raw_snapshot, now_ms)
                     .await;
-                return Ok(self.record_outcome_and_map(
-                    aborted,
-                    None,
-                    window_title,
-                    raw_snapshot,
-                    now_ms,
-                ));
+                return Ok(self.record_outcome_and_map(aborted, None, ctx));
             }
             VoicePollResult::Waiting(reason) => {
-                if let Some(expired_reason) =
-                    self.check_pending_expiry(window_title, raw_snapshot, now_ms)
-                {
+                if let Some(expired_reason) = self.check_pending_expiry(
+                    window_title,
+                    raw_snapshot,
+                    url,
+                    active_tab_id,
+                    now_ms,
+                ) {
                     return Ok(DaemonTurnOutcome::ConfirmationExpired {
                         reason: expired_reason,
                     });
@@ -821,7 +933,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         // Handle pending voice confirmation before normal routing.
         if self.pending_confirmation.is_some() {
             if let Some(expired_reason) =
-                self.check_pending_expiry(window_title, raw_snapshot, now_ms)
+                self.check_pending_expiry(window_title, raw_snapshot, url, active_tab_id, now_ms)
             {
                 return Ok(DaemonTurnOutcome::ConfirmationExpired {
                     reason: expired_reason,
@@ -902,7 +1014,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                             };
                             self.pipeline
                                 .orchestrator_mut()
-                                .step_turn(&input, &mut post_capture)
+                                .step_turn_async_post(&input, post_capture)
                                 .await
                         }
                         PendingActionKind::PlannedL2Call {
@@ -944,13 +1056,13 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                             };
                             self.pipeline
                                 .orchestrator_mut()
-                                .dispatch_planned_l2_call(
+                                .dispatch_planned_l2_call_async_post(
                                     &tool_call,
                                     fresh_ui_ctx.as_ref(),
                                     &input,
                                     force_confirmation,
                                     &[],
-                                    &mut post_capture,
+                                    post_capture,
                                 )
                                 .await
                         }
@@ -959,13 +1071,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         self.metrics.confirmations_approved =
                             self.metrics.confirmations_approved.saturating_add(1);
                     }
-                    return Ok(self.record_outcome_and_map(
-                        outcome,
-                        None,
-                        window_title,
-                        raw_snapshot,
-                        now_ms,
-                    ));
+                    return Ok(self.record_outcome_and_map(outcome, None, ctx));
                 }
             }
         }
@@ -992,7 +1098,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         let outcome = self
             .pipeline
             .orchestrator_mut()
-            .step_turn(&input, &mut post_capture)
+            .step_turn_async_post(&input, post_capture)
             .await;
 
         let OrchestratorOutcome::EscalatedL3 {
@@ -1003,9 +1109,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             return Ok(self.record_outcome_and_map(
                 outcome,
                 Some(PendingActionKind::VoiceUtterance(utterance_text)),
-                window_title,
-                raw_snapshot,
-                now_ms,
+                ctx,
             ));
         };
 
@@ -1016,13 +1120,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                 .pipeline
                 .emit_aborted(window_title, raw_snapshot, now_ms)
                 .await;
-            return Ok(self.record_outcome_and_map(
-                aborted,
-                None,
-                window_title,
-                raw_snapshot,
-                now_ms,
-            ));
+            return Ok(self.record_outcome_and_map(aborted, None, ctx));
         }
 
         let plan = match self
@@ -1037,13 +1135,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         .pipeline
                         .emit_aborted(window_title, raw_snapshot, now_ms)
                         .await;
-                    return Ok(self.record_outcome_and_map(
-                        aborted,
-                        None,
-                        window_title,
-                        raw_snapshot,
-                        now_ms,
-                    ));
+                    return Ok(self.record_outcome_and_map(aborted, None, ctx));
                 }
                 self.metrics.blocked = self.metrics.blocked.saturating_add(1);
                 return Ok(DaemonTurnOutcome::Blocked {
@@ -1117,13 +1209,13 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             let step_out = self
                 .pipeline
                 .orchestrator_mut()
-                .dispatch_planned_l2_call(
+                .dispatch_planned_l2_call_async_post(
                     &step.call,
                     ui_ctx.as_ref(),
                     &step_input,
                     step.force_confirmation,
                     &remaining_tools,
-                    &mut post_capture,
+                    post_capture,
                 )
                 .await;
             match step_out {
@@ -1142,13 +1234,7 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                         ui_ctx,
                         force_confirmation: step.force_confirmation,
                     });
-                    return Ok(self.record_outcome_and_map(
-                        other,
-                        pending_kind,
-                        window_title,
-                        raw_snapshot,
-                        now_ms,
-                    ));
+                    return Ok(self.record_outcome_and_map(other, pending_kind, ctx));
                 }
             }
         }

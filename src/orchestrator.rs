@@ -23,7 +23,35 @@ use jarvis_hud_overlay::dodge::{DodgeOutcome, HudAnchor, HudDodgePlanner, HudLay
 use jarvis_hud_overlay::{HudSink, HudState, LatencyTelemetry, StopReceipt};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Instant;
+
+/// Refreshed post-action UI frame paired with optional raw DOM snapshot text.
+pub type PostCaptureFrame = (UiFrameSnapshot, Option<String>);
+
+/// Boxed async future returning a post-action [`PostCaptureFrame`].
+pub type PostCaptureFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<PostCaptureFrame, String>> + Send + 'a>>;
+
+/// Async post-action snapshot provider used by [`JarvisOrchestrator`] to capture
+/// a live post-action UI frame (and optional refreshed DOM text for CAPTCHA checks)
+/// after each dispatch and retry attempt.
+pub trait AsyncPostCapture {
+    fn capture_post(&mut self, before_frame_seq: u64) -> PostCaptureFuture<'_>;
+}
+
+struct SyncPostCapture<F>(F);
+
+impl<F> AsyncPostCapture for SyncPostCapture<F>
+where
+    F: FnMut() -> PostCaptureFrame,
+{
+    fn capture_post(&mut self, _before_frame_seq: u64) -> PostCaptureFuture<'_> {
+        let res = (self.0)();
+        Box::pin(std::future::ready(Ok(res)))
+    }
+}
 
 /// Default safety padding (px) around target click rects when auto-dodging the HUD pill.
 pub const DEFAULT_HUD_DODGE_PADDING_PX: u32 = 12;
@@ -361,10 +389,24 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
     pub async fn step_turn_with_post_capture<F>(
         &mut self,
         input: &TurnInput<'_>,
-        mut post_capture_fn: F,
+        post_capture_fn: F,
     ) -> OrchestratorOutcome
     where
         F: FnMut() -> (UiFrameSnapshot, Option<String>),
+    {
+        let mut sync_post = SyncPostCapture(post_capture_fn);
+        self.step_turn_async_post(input, &mut sync_post).await
+    }
+
+    /// Execute one end-to-end turn with an async post-action snapshot provider
+    /// so live daemons can call `browser_snapshot` + `desktop_observe` after dispatch.
+    pub async fn step_turn_async_post<P>(
+        &mut self,
+        input: &TurnInput<'_>,
+        post_capture: &mut P,
+    ) -> OrchestratorOutcome
+    where
+        P: AsyncPostCapture + ?Sized,
     {
         let turn_start = Instant::now();
 
@@ -486,7 +528,7 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                 }
             }
             StreamingDecision::DispatchEarly { tool_call, ui_ctx } => {
-                self.dispatch_and_verify(
+                self.dispatch_and_verify_async(
                     DispatchRequest {
                         layer: "L1-early",
                         tool_call: &tool_call,
@@ -495,12 +537,12 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                         turn_start,
                         strict_confirmation: false,
                     },
-                    &mut post_capture_fn,
+                    post_capture,
                 )
                 .await
             }
             StreamingDecision::DispatchFinal { tool_call, ui_ctx } => {
-                self.dispatch_and_verify(
+                self.dispatch_and_verify_async(
                     DispatchRequest {
                         layer: "L1",
                         tool_call: &tool_call,
@@ -509,14 +551,14 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                         turn_start,
                         strict_confirmation: false,
                     },
-                    &mut post_capture_fn,
+                    post_capture,
                 )
                 .await
             }
             StreamingDecision::RequireConfirmation {
                 tool_call, ui_ctx, ..
             } => {
-                self.dispatch_and_verify(
+                self.dispatch_and_verify_async(
                     DispatchRequest {
                         layer: "L1",
                         tool_call: &tool_call,
@@ -525,20 +567,20 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                         turn_start,
                         strict_confirmation: true,
                     },
-                    &mut post_capture_fn,
+                    post_capture,
                 )
                 .await
             }
         }
     }
 
-    async fn dispatch_and_verify<F>(
+    async fn dispatch_and_verify_async<P>(
         &mut self,
         req: DispatchRequest<'_>,
-        post_capture_fn: &mut F,
+        post_capture: &mut P,
     ) -> OrchestratorOutcome
     where
-        F: FnMut() -> (UiFrameSnapshot, Option<String>),
+        P: AsyncPostCapture + ?Sized,
     {
         let DispatchRequest {
             layer,
@@ -667,25 +709,34 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
 
         // Post-action verification + bounded retry ONLY for idempotent no-change actions,
         // advancing `current_snapshot` and refreshed DOM text on retry.
-        let (mut latest_snapshot, mut latest_dom) = post_capture_fn();
-        let mut post_verdict = self.client.verifier().verify_post_action(
-            input.before_frame,
-            &latest_snapshot,
-            idempotent,
-        );
+        let (mut latest_snapshot, mut latest_dom, mut post_verdict) = match post_capture
+            .capture_post(input.before_frame.frame_seq)
+            .await
+        {
+            Ok((snap, dom)) => {
+                let verdict = self.client.verifier().verify_post_action(
+                    input.before_frame,
+                    &snap,
+                    idempotent,
+                );
+                (Some(snap), dom, verdict)
+            }
+            Err(_) => (None, None, PostActionVerdict::UncertainNoRetry),
+        };
 
         while post_verdict == PostActionVerdict::NoChangeRetryAllowed
             && retries_used < self.config.max_idempotent_retries
             && !self.abort_latch.signal().is_aborted()
         {
+            let Some(ref current_snap) = latest_snapshot else {
+                post_verdict = PostActionVerdict::UncertainNoRetry;
+                break;
+            };
             let retry_dom = latest_dom
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(input.raw_snapshot);
-            if let Some(challenge) = self
-                .captcha
-                .inspect(latest_snapshot.url.as_deref(), retry_dom)
-            {
+            if let Some(challenge) = self.captcha.inspect(current_snap.url.as_deref(), retry_dom) {
                 self.hud_sink.render(
                     &HudState::CaptchaHandoff {
                         challenge: challenge.indicator.clone(),
@@ -698,26 +749,34 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             }
 
             retries_used = retries_used.saturating_add(1);
-            let retry_now_ms = input.now_ms.max(latest_snapshot.captured_at_ms);
+            let retry_now_ms = input.now_ms.max(current_snap.captured_at_ms);
             let retry_ctx = VerifiedDispatchContext {
                 ui_ctx,
                 expected_focus: input.expected_focus,
-                current_snapshot: &latest_snapshot,
+                current_snapshot: current_snap,
                 now_ms: retry_now_ms,
                 idempotent,
                 approval_token: None,
             };
+            let prev_seq = current_snap.frame_seq;
             match self.client.dispatch_verified(tool_call, &retry_ctx).await {
                 Ok(out) => {
                     last_output = out;
-                    let (after, after_dom) = post_capture_fn();
-                    post_verdict = self.client.verifier().verify_post_action(
-                        &latest_snapshot,
-                        &after,
-                        idempotent,
-                    );
-                    latest_snapshot = after;
-                    latest_dom = after_dom;
+                    match post_capture.capture_post(prev_seq).await {
+                        Ok((after, after_dom)) => {
+                            post_verdict = self.client.verifier().verify_post_action(
+                                current_snap,
+                                &after,
+                                idempotent,
+                            );
+                            latest_snapshot = Some(after);
+                            latest_dom = after_dom;
+                        }
+                        Err(_) => {
+                            post_verdict = PostActionVerdict::UncertainNoRetry;
+                            break;
+                        }
+                    }
                 }
                 Err(_) => {
                     post_verdict = PostActionVerdict::UncertainNoRetry;
@@ -788,6 +847,32 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
     where
         F: FnMut() -> UiFrameSnapshot,
     {
+        let mut sync_post = SyncPostCapture(|| (post_capture_fn(), None));
+        self.dispatch_planned_l2_call_async_post(
+            tool_call,
+            ui_ctx,
+            input,
+            force_confirmation,
+            remaining_queued,
+            &mut sync_post,
+        )
+        .await
+    }
+
+    /// Execute a single L2-planned [`McpToolCall`] with an async post-action
+    /// snapshot provider.
+    pub async fn dispatch_planned_l2_call_async_post<P>(
+        &mut self,
+        tool_call: &McpToolCall,
+        ui_ctx: Option<&TargetUiContext>,
+        input: &TurnInput<'_>,
+        force_confirmation: bool,
+        remaining_queued: &[&str],
+        post_capture: &mut P,
+    ) -> OrchestratorOutcome
+    where
+        P: AsyncPostCapture + ?Sized,
+    {
         let turn_start = Instant::now();
         if self.abort_latch.signal().is_aborted() {
             self.record_redacted_queued(&tool_call.tool);
@@ -833,8 +918,7 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
             SafetyVerdict::Allow => force_confirmation,
         };
 
-        let mut wrapped_post = || (post_capture_fn(), None);
-        self.dispatch_and_verify(
+        self.dispatch_and_verify_async(
             DispatchRequest {
                 layer: "L2",
                 tool_call,
@@ -843,7 +927,7 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                 turn_start,
                 strict_confirmation,
             },
-            &mut wrapped_post,
+            post_capture,
         )
         .await
     }

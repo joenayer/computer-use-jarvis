@@ -142,6 +142,17 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport>
     }
 
     #[must_use]
+    pub const fn current_frame_seq(&self) -> u64 {
+        self.frame_seq
+    }
+
+    pub fn advance_frame_seq_to(&mut self, min_seq: u64) {
+        if self.frame_seq < min_seq {
+            self.frame_seq = min_seq;
+        }
+    }
+
+    #[must_use]
     pub fn abort_signal(&self) -> jarvis_hotkey_abort::AbortSignal {
         self.orchestrator.abort_signal()
     }

@@ -228,6 +228,7 @@ pub struct ManagedHudOverlay {
     dpi: DpiScale,
     frame: HudOverlayFrame,
     history: VecDeque<HudOverlayFrame>,
+    total_recorded: u64,
 }
 
 impl ManagedHudOverlay {
@@ -252,6 +253,7 @@ impl ManagedHudOverlay {
             dpi,
             frame,
             history: VecDeque::new(),
+            total_recorded: 0,
         }
     }
 
@@ -260,11 +262,31 @@ impl ManagedHudOverlay {
         &self.history
     }
 
+    /// Total number of HUD frames recorded since creation (monotonic, never capped
+    /// by `MAX_HUD_HISTORY`).
+    #[must_use]
+    pub const fn total_recorded(&self) -> u64 {
+        self.total_recorded
+    }
+
+    /// Return all retained HUD frames recorded after `since_total` (up to
+    /// `MAX_HUD_HISTORY` most recent frames).
+    #[must_use]
+    pub fn frames_since(&self, since_total: u64) -> Vec<HudOverlayFrame> {
+        let delta = self.total_recorded.saturating_sub(since_total);
+        let take = usize::try_from(delta)
+            .unwrap_or(self.history.len())
+            .min(self.history.len());
+        let skip = self.history.len().saturating_sub(take);
+        self.history.iter().skip(skip).cloned().collect()
+    }
+
     fn record_frame(&mut self) {
         if self.history.len() >= MAX_HUD_HISTORY {
             self.history.pop_front();
         }
         self.history.push_back(self.frame.clone());
+        self.total_recorded = self.total_recorded.saturating_add(1);
     }
 }
 
