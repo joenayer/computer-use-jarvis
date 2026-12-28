@@ -215,6 +215,12 @@ pub(crate) fn validate_report_invariants(
             report.pass_all_count, report.pass_at_1_count
         )));
     }
+    if report.p50_latency_us > report.p95_latency_us {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} report p50_latency_us ({}) exceeds p95_latency_us ({})",
+            report.p50_latency_us, report.p95_latency_us
+        )));
+    }
     let mut seen_ids = HashSet::with_capacity(report.results.len());
     for res in &report.results {
         if res.id.trim().is_empty() {

@@ -407,29 +407,111 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
             pack.overall_pass_all_count, pack.total_tasks
         )));
     }
+    if pack.overall_pass_all_count > pack.overall_pass_at_1_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_all_count ({}) exceeds overall_pass_at_1_count ({})",
+            pack.overall_pass_all_count, pack.overall_pass_at_1_count
+        )));
+    }
+    if pack.p50_latency_us > pack.p95_latency_us {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report p50_latency_us ({}) exceeds p95_latency_us ({})",
+            pack.p50_latency_us, pack.p95_latency_us
+        )));
+    }
 
     let mut seen_suites = HashSet::with_capacity(pack.suites.len());
     let mut sum_tasks = 0usize;
+    let mut sum_pass_at_1 = 0usize;
+    let mut sum_pass_all = 0usize;
+    let mut sum_vision = 0u64;
+    let mut sum_safety = 0u64;
+    let mut sum_steers = 0u64;
+    let mut sum_transport = 0u64;
     for suite in &pack.suites {
         validate_report_invariants(suite, label)?;
         if suite.trials != pack.trials {
             return Err(BenchDiffError::InvalidReport(format!(
                 "{label} pack suite '{}' trials ({}) does not match pack trials ({})",
-                suite.suite_name, suite.trials, pack.trials
+                sanitize_markdown_cell(&suite.suite_name),
+                suite.trials,
+                pack.trials
             )));
         }
         if !seen_suites.insert(suite.suite_name.as_str()) {
             return Err(BenchDiffError::InvalidReport(format!(
                 "{label} pack report contains duplicate suite_name '{}'",
-                suite.suite_name
+                sanitize_markdown_cell(&suite.suite_name)
             )));
         }
         sum_tasks = sum_tasks.saturating_add(suite.total_tasks);
+        sum_pass_at_1 = sum_pass_at_1.saturating_add(suite.pass_at_1_count);
+        sum_pass_all = sum_pass_all.saturating_add(suite.pass_all_count);
+        sum_vision = sum_vision.saturating_add(suite.total_vision_tokens);
+        sum_safety = sum_safety.saturating_add(suite.safety_blocks);
+        sum_steers = sum_steers.saturating_add(suite.mid_task_steers);
+        sum_transport = sum_transport.saturating_add(suite.transport_errors);
     }
     if sum_tasks != pack.total_tasks {
         return Err(BenchDiffError::InvalidReport(format!(
             "{label} pack report total_tasks ({}) does not match sum of suite tasks ({sum_tasks})",
             pack.total_tasks
+        )));
+    }
+    if sum_pass_at_1 != pack.overall_pass_at_1_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_at_1_count ({}) does not match sum of suite pass_at_1_count ({sum_pass_at_1})",
+            pack.overall_pass_at_1_count
+        )));
+    }
+    if sum_pass_all != pack.overall_pass_all_count {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_all_count ({}) does not match sum of suite pass_all_count ({sum_pass_all})",
+            pack.overall_pass_all_count
+        )));
+    }
+    if sum_vision != pack.total_vision_tokens {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_vision_tokens ({}) does not match sum of suite vision tokens ({sum_vision})",
+            pack.total_vision_tokens
+        )));
+    }
+    if sum_safety != pack.total_safety_blocks {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_safety_blocks ({}) does not match sum of suite safety blocks ({sum_safety})",
+            pack.total_safety_blocks
+        )));
+    }
+    if sum_steers != pack.total_mid_task_steers {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_mid_task_steers ({}) does not match sum of suite mid_task_steers ({sum_steers})",
+            pack.total_mid_task_steers
+        )));
+    }
+    if sum_transport != pack.total_transport_errors {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report total_transport_errors ({}) does not match sum of suite transport errors ({sum_transport})",
+            pack.total_transport_errors
+        )));
+    }
+    let (expected_p1_pct, expected_pall_pct) = if pack.total_tasks == 0 {
+        (0.0, 0.0)
+    } else {
+        (
+            (pack.overall_pass_at_1_count as f64 / pack.total_tasks as f64) * 100.0,
+            (pack.overall_pass_all_count as f64 / pack.total_tasks as f64) * 100.0,
+        )
+    };
+    if (pack.overall_pass_at_1_pct - expected_p1_pct).abs() > FLOAT_EPS {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_at_1_pct ({}) does not match count/total ({expected_p1_pct})",
+            pack.overall_pass_at_1_pct
+        )));
+    }
+    if (pack.overall_pass_all_pct - expected_pall_pct).abs() > FLOAT_EPS {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report overall_pass_all_pct ({}) does not match count/total ({expected_pall_pct})",
+            pack.overall_pass_all_pct
         )));
     }
     Ok(())
@@ -488,6 +570,11 @@ pub fn compare_bench_pack_reports(
         } else {
             removed_suites.push((*name).to_string());
         }
+    }
+    if suite_diffs.is_empty() {
+        return Err(BenchDiffError::IncompatibleReports(
+            "no overlapping suites between baseline and current pack".to_string(),
+        ));
     }
 
     let pass_at_1_delta_pp = current.overall_pass_at_1_pct - baseline.overall_pass_at_1_pct;

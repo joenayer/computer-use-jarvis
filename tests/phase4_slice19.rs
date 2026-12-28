@@ -1,13 +1,21 @@
-use computer_use_jarvis::bench_diff::RegressionThresholds;
-use computer_use_jarvis::bench_live::BenchReportFormat;
+use computer_use_jarvis::bench_diff::{BenchDiffError, RegressionThresholds};
+use computer_use_jarvis::bench_live::{
+    BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat,
+};
 use computer_use_jarvis::bench_pack::{
-    compare_bench_pack_reports, export_bench_pack_report, export_bench_pack_report_with_diff,
-    load_bench_pack_report_file, render_pack_baseline_diff_markdown, run_bench_pack_replay,
+    BenchPackReport, compare_bench_pack_reports, export_bench_pack_report,
+    export_bench_pack_report_with_diff, load_bench_pack_report_file,
+    render_pack_baseline_diff_markdown, run_bench_pack_live_3layer, run_bench_pack_replay,
 };
 use computer_use_jarvis::runtime::{CliCommand, parse_cli_args};
+use jarvis_context_router_mcp::McpEndpointConfig;
+use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -87,6 +95,43 @@ fn cli_parses_bench_pack_baseline_and_thresholds_and_rejects_duplicate_booleans(
             "--no-l2",
         ],
         vec!["--bench-pack", "suites", "--no-l3", "--no-l3"],
+        vec!["--bench-pack", "suites", "--live-mcp", "--replay"],
+        vec!["--bench-pack", "suites", "--json", "--format", "markdown"],
+        vec!["--bench-pack", "suites", "--trials", "2", "--trials", "3"],
+        vec![
+            "--bench-pack",
+            "suites",
+            "--out",
+            "a.json",
+            "--out",
+            "b.json",
+        ],
+        vec![
+            "--bench-pack",
+            "suites",
+            "--format",
+            "json",
+            "--format",
+            "markdown",
+        ],
+        vec![
+            "--bench-pack",
+            "suites",
+            "--compare-baseline",
+            "a.json",
+            "--compare-baseline",
+            "b.json",
+        ],
+        vec![
+            "--bench-pack",
+            "suites",
+            "--compare-baseline",
+            "base.json",
+            "--max-p95-ratio",
+            "1.5",
+            "--max-p95-ratio",
+            "2.0",
+        ],
         vec![
             "--bench-pack",
             "suites",
@@ -176,14 +221,30 @@ async fn compare_bench_pack_reports_tracks_regressions_suite_changes_and_sanitiz
 
     // Regressed pack triggers pass@1, p95 zero-baseline, vision tokens, transport errors, and added/removed suites.
     let mut regressed_base = base.clone();
+    regressed_base.p50_latency_us = 0;
     regressed_base.p95_latency_us = 0;
     let mut current = base.clone();
-    current.overall_pass_at_1_count = current.overall_pass_at_1_count.saturating_sub(2);
+    // Mutate underlying suite[0] cleanly and recompute pack aggregates to preserve invariants.
+    current.suites[0].pass_at_1_count = current.suites[0].pass_at_1_count.saturating_sub(2);
+    current.suites[0].pass_all_count = current.suites[0]
+        .pass_all_count
+        .min(current.suites[0].pass_at_1_count);
+    current.suites[0].pass_at_1_pct =
+        (current.suites[0].pass_at_1_count as f64 / current.suites[0].total_tasks as f64) * 100.0;
+    current.suites[0].pass_all_pct =
+        (current.suites[0].pass_all_count as f64 / current.suites[0].total_tasks as f64) * 100.0;
+    current.suites[0].total_vision_tokens = 12;
+    current.suites[0].transport_errors = 1;
+    current.overall_pass_at_1_count = current.suites.iter().map(|s| s.pass_at_1_count).sum();
+    current.overall_pass_all_count = current.suites.iter().map(|s| s.pass_all_count).sum();
     current.overall_pass_at_1_pct =
         (current.overall_pass_at_1_count as f64 / current.total_tasks as f64) * 100.0;
+    current.overall_pass_all_pct =
+        (current.overall_pass_all_count as f64 / current.total_tasks as f64) * 100.0;
+    current.p50_latency_us = 100;
     current.p95_latency_us = 250;
-    current.total_vision_tokens = 12;
-    current.total_transport_errors = 1;
+    current.total_vision_tokens = current.suites.iter().map(|s| s.total_vision_tokens).sum();
+    current.total_transport_errors = current.suites.iter().map(|s| s.transport_errors).sum();
     current.suites[1].suite_name = "new_suite|evil\x1b[31m<script>\u{202E}".to_string();
 
     let diff = compare_bench_pack_reports(
@@ -243,10 +304,11 @@ fn binary_bench_pack_compare_baseline_enforces_thresholds_and_exports_diff_markd
         String::from_utf8_lossy(&base_run.stderr)
     );
 
-    // Mutate baseline p95_latency_us to 1us so strict ratio fails and lenient passes.
+    // Mutate baseline p50/p95 to 1us so strict ratio fails and lenient passes.
     let mut base_json: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&base_path).expect("read base"))
             .expect("parse base");
+    base_json["p50_latency_us"] = serde_json::json!(1);
     base_json["p95_latency_us"] = serde_json::json!(1);
     std::fs::write(
         &base_path,
@@ -302,6 +364,308 @@ fn binary_bench_pack_compare_baseline_enforces_thresholds_and_exports_diff_markd
         "expected regression reason on stderr: {}",
         String::from_utf8_lossy(&strict.stderr)
     );
+
+    // JSON mode keeps stdout pure JSON while routing pack-baseline-diff to stderr.
+    let json_run = Command::new(bin)
+        .args([
+            "--bench-pack",
+            suites_dir.to_str().expect("utf8"),
+            "--trials",
+            "2",
+            "--replay",
+            "--json",
+            "--compare-baseline",
+            base_path.to_str().expect("utf8"),
+            "--max-p95-ratio",
+            "1000000.0",
+        ])
+        .output()
+        .expect("run json pack diff");
+    assert!(json_run.status.success(), "json pack diff should succeed");
+    let parsed_stdout: BenchPackReport =
+        serde_json::from_slice(&json_run.stdout).expect("stdout must parse cleanly as JSON");
+    assert_eq!(parsed_stdout.suite_count, 2);
+    assert!(
+        String::from_utf8_lossy(&json_run.stderr).contains("pack-baseline-diff [PASS]:"),
+        "expected pack-baseline-diff on stderr in JSON mode: {}",
+        String::from_utf8_lossy(&json_run.stderr)
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn pack_invariants_reject_inconsistent_counts_disjoint_packs_and_catch_masked_suite_regressions()
+ {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let suites_dir = manifest_dir.join("suites");
+    let base = run_bench_pack_replay(&suites_dir, 2)
+        .await
+        .expect("run base pack");
+
+    // p50 > p95 rejected in both pack and suite invariants.
+    let mut bad_p50 = base.clone();
+    bad_p50.p50_latency_us = bad_p50.p95_latency_us.saturating_add(10);
+    assert!(matches!(
+        compare_bench_pack_reports(&bad_p50, &base, &RegressionThresholds::default()),
+        Err(BenchDiffError::InvalidReport(_))
+    ));
+
+    // overall_pass_all_count > overall_pass_at_1_count and suite-sum mismatch rejected.
+    let mut bad_sum = base.clone();
+    bad_sum.overall_pass_at_1_count = bad_sum.overall_pass_at_1_count.saturating_sub(1);
+    bad_sum.overall_pass_at_1_pct =
+        (bad_sum.overall_pass_at_1_count as f64 / bad_sum.total_tasks as f64) * 100.0;
+    assert!(matches!(
+        compare_bench_pack_reports(&base, &bad_sum, &RegressionThresholds::default()),
+        Err(BenchDiffError::InvalidReport(_))
+    ));
+
+    // Disjoint packs (0 overlapping suites) fail closed with IncompatibleReports.
+    let mut disjoint = base.clone();
+    disjoint.suites[0].suite_name = "other_suite_a.jsonl".to_string();
+    disjoint.suites[1].suite_name = "other_suite_b.jsonl".to_string();
+    assert!(matches!(
+        compare_bench_pack_reports(&base, &disjoint, &RegressionThresholds::default()),
+        Err(BenchDiffError::IncompatibleReports(_))
+    ));
+
+    // Masked regression: Suite A drops pass@1 by 1 while Suite B improves by 1 -> net pack delta is 0,
+    // yet per-suite regression propagation must still flag regressed = true.
+    let mut masked_base = base.clone();
+    masked_base.suites[1].pass_at_1_count = masked_base.suites[1].pass_at_1_count.saturating_sub(1);
+    masked_base.suites[1].pass_all_count = masked_base.suites[1]
+        .pass_all_count
+        .min(masked_base.suites[1].pass_at_1_count);
+    masked_base.suites[1].pass_at_1_pct = (masked_base.suites[1].pass_at_1_count as f64
+        / masked_base.suites[1].total_tasks as f64)
+        * 100.0;
+    masked_base.suites[1].pass_all_pct = (masked_base.suites[1].pass_all_count as f64
+        / masked_base.suites[1].total_tasks as f64)
+        * 100.0;
+    masked_base.overall_pass_at_1_count =
+        masked_base.suites.iter().map(|s| s.pass_at_1_count).sum();
+    masked_base.overall_pass_all_count = masked_base.suites.iter().map(|s| s.pass_all_count).sum();
+    masked_base.overall_pass_at_1_pct =
+        (masked_base.overall_pass_at_1_count as f64 / masked_base.total_tasks as f64) * 100.0;
+    masked_base.overall_pass_all_pct =
+        (masked_base.overall_pass_all_count as f64 / masked_base.total_tasks as f64) * 100.0;
+
+    let mut masked_curr = base.clone();
+    masked_curr.suites[0].pass_at_1_count = masked_curr.suites[0].pass_at_1_count.saturating_sub(1);
+    masked_curr.suites[0].pass_all_count = masked_curr.suites[0]
+        .pass_all_count
+        .min(masked_curr.suites[0].pass_at_1_count);
+    masked_curr.suites[0].pass_at_1_pct = (masked_curr.suites[0].pass_at_1_count as f64
+        / masked_curr.suites[0].total_tasks as f64)
+        * 100.0;
+    masked_curr.suites[0].pass_all_pct = (masked_curr.suites[0].pass_all_count as f64
+        / masked_curr.suites[0].total_tasks as f64)
+        * 100.0;
+    masked_curr.overall_pass_at_1_count =
+        masked_curr.suites.iter().map(|s| s.pass_at_1_count).sum();
+    masked_curr.overall_pass_all_count = masked_curr.suites.iter().map(|s| s.pass_all_count).sum();
+    masked_curr.overall_pass_at_1_pct =
+        (masked_curr.overall_pass_at_1_count as f64 / masked_curr.total_tasks as f64) * 100.0;
+    masked_curr.overall_pass_all_pct =
+        (masked_curr.overall_pass_all_count as f64 / masked_curr.total_tasks as f64) * 100.0;
+
+    let masked_diff =
+        compare_bench_pack_reports(&masked_base, &masked_curr, &RegressionThresholds::default())
+            .expect("masked pack diff");
+    assert!(masked_diff.pass_at_1_delta_pp.abs() < 1e-9);
+    assert!(
+        masked_diff.regressed,
+        "per-suite regression must propagate even when overall pack delta is 0"
+    );
+
+    // Exact FLOAT_EPS boundary tolerance: ratio == max_p95_latency_ratio must pass.
+    let mut eps_base = base.clone();
+    eps_base.p50_latency_us = 100;
+    eps_base.p95_latency_us = 100;
+    let mut eps_curr = base.clone();
+    eps_curr.p50_latency_us = 100;
+    eps_curr.p95_latency_us = 150;
+    let eps_diff = compare_bench_pack_reports(
+        &eps_base,
+        &eps_curr,
+        &RegressionThresholds {
+            max_p95_latency_ratio: Some(1.5),
+            ..Default::default()
+        },
+    )
+    .expect("eps pack diff");
+    assert!(
+        !eps_diff.regressed,
+        "exact 1.5x ratio must pass within FLOAT_EPS"
+    );
+}
+
+async fn spawn_counting_mock_mcp_server() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock MCP server");
+    let addr = listener.local_addr().expect("local addr");
+    let init_count = Arc::new(AtomicUsize::new(0));
+    let init_clone = Arc::clone(&init_count);
+    let seq = Arc::new(AtomicU64::new(0));
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let init_inner = Arc::clone(&init_clone);
+            let seq_inner = Arc::clone(&seq);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 32 * 1024];
+                let Ok(n) = socket.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let body_start = req.find("\r\n\r\n").map(|i| i + 4).unwrap_or(req.len());
+                let body = &req[body_start..];
+                let parsed: serde_json::Value =
+                    serde_json::from_str(body).unwrap_or_else(|_| json!({}));
+                let method = parsed.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = parsed.get("id").cloned().unwrap_or(json!(1));
+
+                let (status, resp_body) = match method {
+                    "initialize" => {
+                        init_inner.fetch_add(1, Ordering::SeqCst);
+                        (
+                            "200 OK",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "protocolVersion": "2025-03-26",
+                                    "capabilities": { "tools": {} },
+                                    "serverInfo": { "name": "mock-mcp-pool", "version": "0.1.0" }
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                    "notifications/initialized" => ("202 Accepted", String::new()),
+                    "tools/list" => (
+                        "200 OK",
+                        json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "tools": [
+                                    { "name": "browser_act", "description": "browser", "inputSchema": { "type": "object" } },
+                                    { "name": "browser_snapshot", "description": "snapshot", "inputSchema": { "type": "object" } },
+                                    { "name": "desktop_observe", "description": "observe", "inputSchema": { "type": "object" } }
+                                ]
+                            }
+                        })
+                        .to_string(),
+                    ),
+                    "tools/call" => {
+                        let tool_name = parsed
+                            .pointer("/params/name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("unknown");
+                        let text = match tool_name {
+                            "desktop_observe" => json!({
+                                "active_window": "Browser",
+                                "url": "https://example.test/home",
+                                "active_tab_id": "tab-1"
+                            })
+                            .to_string(),
+                            "browser_snapshot" => {
+                                let rev = seq_inner.fetch_add(1, Ordering::SeqCst) + 1;
+                                json!({
+                                    "snapshot": format!("[1] Search\n#rev={rev}"),
+                                    "url": "https://example.test/home",
+                                    "tab_id": "tab-1"
+                                })
+                                .to_string()
+                            }
+                            _ => format!("ok:{tool_name}"),
+                        };
+                        (
+                            "200 OK",
+                            json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "content": [{ "type": "text", "text": text }],
+                                    "isError": false
+                                }
+                            })
+                            .to_string(),
+                        )
+                    }
+                    _ => (
+                        "200 OK",
+                        json!({ "jsonrpc": "2.0", "id": id, "result": {} }).to_string(),
+                    ),
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (format!("http://127.0.0.1:{}/mcp", addr.port()), init_count)
+}
+
+#[tokio::test]
+async fn run_bench_pack_live_3layer_pools_single_mcp_session_across_suites() {
+    let (mcp_url, init_count) = spawn_counting_mock_mcp_server().await;
+    let tmp = unique_temp_dir("live-pool");
+    let task_line = serde_json::json!({
+        "id": "scroll-1",
+        "suite": "SkyBench",
+        "category": "Work",
+        "utterance": "scroll down",
+        "window_title": "Browser",
+        "url": "https://example.test/home",
+        "active_tab_id": "tab-1",
+        "raw_snapshot": "[1] Search",
+        "expected": { "ExecutedTool": "browser_act" }
+    })
+    .to_string();
+    std::fs::write(tmp.join("suite_a.jsonl"), format!("{task_line}\n")).expect("write suite_a");
+    std::fs::write(tmp.join("suite_b.jsonl"), format!("{task_line}\n")).expect("write suite_b");
+
+    let cfg = BenchLivePlannerConfig {
+        endpoint: McpEndpointConfig {
+            mcp_url: Some(mcp_url),
+            ..Default::default()
+        },
+        no_l2: true,
+        no_l3: true,
+        custom_mask_patterns: Vec::new(),
+    };
+
+    let pack = run_bench_pack_live_3layer(&tmp, 1, &cfg)
+        .await
+        .expect("run live pack with pooled session");
+
+    assert_eq!(
+        init_count.load(Ordering::SeqCst),
+        1,
+        "run_bench_pack_live_3layer must pool a single MCP initialize handshake across all suites"
+    );
+    assert_eq!(pack.execution_mode, BenchExecutionMode::LiveMcp);
+    assert_eq!(pack.suite_count, 2);
+    assert_eq!(pack.total_tasks, 2);
+    assert_eq!(pack.overall_pass_at_1_count, 2);
+    assert_eq!(pack.total_transport_errors, 0);
+    assert_eq!(pack.suites[0].suite_name, "suite_a.jsonl");
+    assert_eq!(pack.suites[1].suite_name, "suite_b.jsonl");
+    assert_eq!(pack.suites[0].layer_telemetry.l1_reflex_executed, 1);
+    assert_eq!(pack.suites[1].layer_telemetry.l1_reflex_executed, 1);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
