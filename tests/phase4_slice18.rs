@@ -55,6 +55,7 @@ fn cli_parses_configurable_regression_thresholds_and_rejects_invalid() {
             max_transport_error_increase: 1,
             max_vision_token_increase: 10,
             max_p95_latency_ratio: Some(1.5),
+            max_category_pass_at_1_drop_pp: None,
         }
     );
 

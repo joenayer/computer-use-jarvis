@@ -44,3 +44,6 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
         run: cargo test --workspace
+      - name: Benchmark Pack Replay Gate
+        if: matrix.os == 'ubuntu-latest'
+        run: cargo run -- --bench-pack suites --trials 2 --replay

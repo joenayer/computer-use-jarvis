@@ -209,6 +209,7 @@ fn parse_bench_common_flags(
     let mut trials_set = false;
     let mut pass_at_1_drop_set = false;
     let mut pass_all_drop_set = false;
+    let mut category_pass_at_1_drop_set = false;
     let mut p95_ratio_set = false;
     let mut vision_increase_set = false;
     let mut transport_errors_set = false;
@@ -337,6 +338,27 @@ fn parse_bench_common_flags(
                 opts.thresholds.max_pass_all_drop_pp = val;
                 pass_all_drop_set = true;
             }
+            "--max-category-pass-at-1-drop" => {
+                if category_pass_at_1_drop_set {
+                    return Err(CliError(
+                        "duplicate --max-category-pass-at-1-drop flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-category-pass-at-1-drop")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-category-pass-at-1-drop value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                    return Err(CliError(
+                        "--max-category-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_category_pass_at_1_drop_pp = Some(val);
+                category_pass_at_1_drop_set = true;
+            }
             "--max-p95-ratio" => {
                 if p95_ratio_set {
                     return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
@@ -406,6 +428,7 @@ fn parse_bench_common_flags(
     }
     let any_threshold_set = pass_at_1_drop_set
         || pass_all_drop_set
+        || category_pass_at_1_drop_set
         || p95_ratio_set
         || vision_increase_set
         || transport_errors_set;

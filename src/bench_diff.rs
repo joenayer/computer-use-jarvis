@@ -8,17 +8,22 @@
 #[cfg(unix)]
 use crate::bench_live::unix_no_follow_nonblock_flags;
 use crate::bench_live::{
-    LiveBenchReport, MAX_BENCH_TRIALS, sanitize_markdown_cell, validate_safe_file_path,
+    BenchBreakdownRow, LiveBenchReport, LiveBenchTaskResult, MAX_BENCH_TRIALS,
+    is_invisible_or_bidi, sanitize_markdown_cell, validate_safe_file_path,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
+use std::fmt::Write as _;
 use std::fs::{Metadata, OpenOptions};
 use std::io::Read;
 use std::path::Path;
 
 /// Hard cap on baseline JSON report size (4 MiB).
 pub const MAX_BASELINE_REPORT_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Hard cap on category breakdown rows accepted in a report.
+pub const MAX_CATEGORY_BREAKDOWN_ROWS: usize = 32;
 
 /// Floating-point comparison tolerance preventing IEEE-754 boundary false positives.
 const FLOAT_EPS: f64 = 1e-9;
@@ -72,6 +77,11 @@ pub struct RegressionThresholds {
     /// (must be `>= 1.0` when set; also flags `0us -> >0us` regressions).
     #[serde(default)]
     pub max_p95_latency_ratio: Option<f64>,
+    /// Optional maximum allowed drop in any individual category's `pass@1`
+    /// percentage points (catches masked category regressions where overall
+    /// pass@1 stays flat while one category degrades).
+    #[serde(default)]
+    pub max_category_pass_at_1_drop_pp: Option<f64>,
 }
 
 impl Default for RegressionThresholds {
@@ -82,6 +92,7 @@ impl Default for RegressionThresholds {
             max_transport_error_increase: 0,
             max_vision_token_increase: 0,
             max_p95_latency_ratio: None,
+            max_category_pass_at_1_drop_pp: None,
         }
     }
 }
@@ -110,8 +121,28 @@ impl RegressionThresholds {
                 "max_p95_latency_ratio must be finite and >= 1.0".to_string(),
             ));
         }
+        if let Some(cat_drop) = self.max_category_pass_at_1_drop_pp
+            && (!cat_drop.is_finite() || !(0.0..=100.0).contains(&cat_drop))
+        {
+            return Err(BenchDiffError::InvalidThreshold(
+                "max_category_pass_at_1_drop_pp must be finite in 0.0..=100.0".to_string(),
+            ));
+        }
         Ok(())
     }
+}
+
+/// Per-category delta between a baseline and current benchmark report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CategoryBaselineDiff {
+    pub category: String,
+    pub baseline_tasks: usize,
+    pub current_tasks: usize,
+    pub pass_at_1_delta_pp: f64,
+    pub pass_all_delta_pp: f64,
+    pub p50_latency_delta_us: i128,
+    pub p95_latency_delta_us: i128,
+    pub vision_tokens_delta: i128,
 }
 
 /// Structured diff between a baseline [`LiveBenchReport`] and a current run.
@@ -128,6 +159,8 @@ pub struct BenchBaselineDiff {
     pub vision_tokens_delta: i128,
     pub safety_blocks_delta: i128,
     pub transport_errors_delta: i128,
+    #[serde(default)]
+    pub category_diffs: Vec<CategoryBaselineDiff>,
     pub newly_failing_tasks: Vec<String>,
     pub newly_passing_tasks: Vec<String>,
     #[serde(default)]
@@ -235,7 +268,271 @@ pub(crate) fn validate_report_invariants(
             )));
         }
     }
+    if !report.category_breakdown.is_empty() {
+        let expected_rows = derive_category_rows_from_results(&report.results);
+        validate_category_breakdown_rows(
+            &report.category_breakdown,
+            &expected_rows,
+            report.total_tasks,
+            report.pass_at_1_count,
+            report.pass_all_count,
+            report.total_vision_tokens,
+            &format!("{label} report"),
+        )?;
+    }
     Ok(())
+}
+
+pub(crate) fn validate_category_breakdown_rows(
+    rows: &[BenchBreakdownRow],
+    expected_rows: &[BenchBreakdownRow],
+    expected_total_tasks: usize,
+    expected_pass_at_1: usize,
+    expected_pass_all: usize,
+    expected_vision_tokens: u64,
+    scope: &str,
+) -> Result<(), BenchDiffError> {
+    if rows.len() > MAX_CATEGORY_BREAKDOWN_ROWS {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{scope} category_breakdown exceeds maximum limit of {MAX_CATEGORY_BREAKDOWN_ROWS} rows"
+        )));
+    }
+    let mut cat_sum_tasks = 0usize;
+    let mut cat_sum_pass_at_1 = 0usize;
+    let mut cat_sum_pass_all = 0usize;
+    let mut cat_sum_vision = 0u64;
+    let mut seen_cats = HashSet::with_capacity(rows.len());
+    for row in rows {
+        if row.label.trim().is_empty()
+            || row.label != row.label.trim()
+            || row
+                .label
+                .chars()
+                .any(|c| c.is_control() || is_invisible_or_bidi(c))
+        {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{scope} category_breakdown row has invalid label"
+            )));
+        }
+        if !seen_cats.insert(row.label.as_str()) {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{scope} category_breakdown contains duplicate category '{}'",
+                sanitize_markdown_cell(&row.label)
+            )));
+        }
+        if row.total_tasks == 0
+            || row.pass_at_1_count > row.total_tasks
+            || row.pass_all_count > row.pass_at_1_count
+            || row.p50_latency_us > row.p95_latency_us
+            || !row.pass_at_1_pct.is_finite()
+            || !(0.0..=100.0).contains(&row.pass_at_1_pct)
+            || !row.pass_all_pct.is_finite()
+            || !(0.0..=100.0).contains(&row.pass_all_pct)
+        {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{scope} category_breakdown row '{}' has inconsistent metrics",
+                sanitize_markdown_cell(&row.label)
+            )));
+        }
+        let expected_row_p1 = (row.pass_at_1_count as f64 / row.total_tasks as f64) * 100.0;
+        let expected_row_pall = (row.pass_all_count as f64 / row.total_tasks as f64) * 100.0;
+        if (row.pass_at_1_pct - expected_row_p1).abs() > FLOAT_EPS
+            || (row.pass_all_pct - expected_row_pall).abs() > FLOAT_EPS
+        {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{scope} category_breakdown row '{}' percentage does not match count/total",
+                sanitize_markdown_cell(&row.label)
+            )));
+        }
+        cat_sum_tasks = cat_sum_tasks.saturating_add(row.total_tasks);
+        cat_sum_pass_at_1 = cat_sum_pass_at_1.saturating_add(row.pass_at_1_count);
+        cat_sum_pass_all = cat_sum_pass_all.saturating_add(row.pass_all_count);
+        cat_sum_vision = cat_sum_vision
+            .checked_add(row.vision_tokens)
+            .ok_or_else(|| {
+                BenchDiffError::InvalidReport(format!(
+                    "{scope} category_breakdown vision_tokens sum overflowed u64"
+                ))
+            })?;
+    }
+    if cat_sum_tasks != expected_total_tasks {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{scope} category_breakdown task sum ({cat_sum_tasks}) does not match total_tasks ({expected_total_tasks})"
+        )));
+    }
+    if cat_sum_pass_at_1 != expected_pass_at_1 {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{scope} category_breakdown pass_at_1 sum ({cat_sum_pass_at_1}) does not match pass_at_1_count ({expected_pass_at_1})"
+        )));
+    }
+    if cat_sum_pass_all != expected_pass_all {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{scope} category_breakdown pass_all sum ({cat_sum_pass_all}) does not match pass_all_count ({expected_pass_all})"
+        )));
+    }
+    if cat_sum_vision != expected_vision_tokens {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{scope} category_breakdown vision_tokens sum ({cat_sum_vision}) does not match total_vision_tokens ({expected_vision_tokens})"
+        )));
+    }
+    let expected_map: BTreeMap<&str, &BenchBreakdownRow> = expected_rows
+        .iter()
+        .map(|r| (r.label.as_str(), r))
+        .collect();
+    if rows.len() != expected_map.len() {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{scope} category_breakdown category count ({}) does not match underlying results ({})",
+            rows.len(),
+            expected_map.len()
+        )));
+    }
+    for row in rows {
+        let Some(exp) = expected_map.get(row.label.as_str()) else {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{scope} category_breakdown contains unexpected category '{}'",
+                sanitize_markdown_cell(&row.label)
+            )));
+        };
+        if row.total_tasks != exp.total_tasks
+            || row.pass_at_1_count != exp.pass_at_1_count
+            || row.pass_all_count != exp.pass_all_count
+            || row.vision_tokens != exp.vision_tokens
+        {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{scope} category_breakdown row '{}' does not match underlying results",
+                sanitize_markdown_cell(&row.label)
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn derive_category_rows_from_results(
+    results: &[LiveBenchTaskResult],
+) -> Vec<BenchBreakdownRow> {
+    let mut grouped: BTreeMap<String, (usize, usize, usize, u64)> = BTreeMap::new();
+    for res in results {
+        let entry = grouped.entry(format!("{:?}", res.category)).or_default();
+        entry.0 = entry.0.saturating_add(1);
+        if res.pass_at_1 {
+            entry.1 = entry.1.saturating_add(1);
+        }
+        if res.pass_all {
+            entry.2 = entry.2.saturating_add(1);
+        }
+        let task_vision = u64::from(res.vision_tokens).saturating_mul(u64::from(res.total_trials));
+        entry.3 = entry.3.saturating_add(task_vision);
+    }
+    grouped
+        .into_iter()
+        .map(|(label, (total, p1, pall, vision))| BenchBreakdownRow {
+            label,
+            total_tasks: total,
+            pass_at_1_count: p1,
+            pass_at_1_pct: if total == 0 {
+                0.0
+            } else {
+                (p1 as f64 / total as f64) * 100.0
+            },
+            pass_all_count: pall,
+            pass_all_pct: if total == 0 {
+                0.0
+            } else {
+                (pall as f64 / total as f64) * 100.0
+            },
+            p50_latency_us: 0,
+            p95_latency_us: 0,
+            vision_tokens: vision,
+        })
+        .collect()
+}
+
+pub(crate) fn derive_category_rows_from_report(report: &LiveBenchReport) -> Vec<BenchBreakdownRow> {
+    if !report.category_breakdown.is_empty() {
+        return report.category_breakdown.clone();
+    }
+    derive_category_rows_from_results(&report.results)
+}
+
+pub(crate) fn compute_category_diffs(
+    baseline_rows: &[BenchBreakdownRow],
+    current_rows: &[BenchBreakdownRow],
+) -> Vec<CategoryBaselineDiff> {
+    let base_map: BTreeMap<&str, &BenchBreakdownRow> = baseline_rows
+        .iter()
+        .map(|r| (r.label.as_str(), r))
+        .collect();
+    let curr_map: BTreeMap<&str, &BenchBreakdownRow> =
+        current_rows.iter().map(|r| (r.label.as_str(), r)).collect();
+    let mut diffs = Vec::new();
+    for (cat, base) in &base_map {
+        if let Some(curr) = curr_map.get(cat) {
+            diffs.push(CategoryBaselineDiff {
+                category: (*cat).to_string(),
+                baseline_tasks: base.total_tasks,
+                current_tasks: curr.total_tasks,
+                pass_at_1_delta_pp: curr.pass_at_1_pct - base.pass_at_1_pct,
+                pass_all_delta_pp: curr.pass_all_pct - base.pass_all_pct,
+                p50_latency_delta_us: i128::from(curr.p50_latency_us)
+                    - i128::from(base.p50_latency_us),
+                p95_latency_delta_us: i128::from(curr.p95_latency_us)
+                    - i128::from(base.p95_latency_us),
+                vision_tokens_delta: i128::from(curr.vision_tokens)
+                    - i128::from(base.vision_tokens),
+            });
+        }
+    }
+    diffs
+}
+
+pub(crate) fn evaluate_category_regressions(
+    category_diffs: &[CategoryBaselineDiff],
+    thresholds: &RegressionThresholds,
+    scope_prefix: &str,
+    reasons: &mut Vec<String>,
+) {
+    let Some(max_drop) = thresholds.max_category_pass_at_1_drop_pp else {
+        return;
+    };
+    for cdiff in category_diffs {
+        if -cdiff.pass_at_1_delta_pp > max_drop + FLOAT_EPS {
+            reasons.push(format!(
+                "{scope_prefix}category {} pass@1 dropped by {:.2}pp (allowed drop <= {:.2}pp)",
+                sanitize_markdown_cell(&cdiff.category),
+                -cdiff.pass_at_1_delta_pp,
+                max_drop
+            ));
+        }
+    }
+}
+
+pub(crate) fn append_category_diffs_markdown(
+    md: &mut String,
+    trials: u8,
+    category_diffs: &[CategoryBaselineDiff],
+) {
+    if category_diffs.is_empty() {
+        return;
+    }
+    let _ = writeln!(md, "\n### Per-Category Deltas\n");
+    let _ = writeln!(
+        md,
+        "| Category | Tasks (Base -> Curr) | Pass@1 Delta | Pass^{trials} Delta | p95 Delta | Vision Delta |"
+    );
+    let _ = writeln!(md, "| --- | ---: | ---: | ---: | ---: | ---: |");
+    for cdiff in category_diffs {
+        let _ = writeln!(
+            md,
+            "| {} | {} -> {} | {:+.2}pp | {:+.2}pp | {:+}us | {:+} |",
+            sanitize_markdown_cell(&cdiff.category),
+            cdiff.baseline_tasks,
+            cdiff.current_tasks,
+            cdiff.pass_at_1_delta_pp,
+            cdiff.pass_all_delta_pp,
+            cdiff.p95_latency_delta_us,
+            cdiff.vision_tokens_delta,
+        );
+    }
 }
 
 pub(crate) fn read_bounded_baseline_bytes(path: &Path) -> Result<Vec<u8>, BenchDiffError> {
@@ -433,6 +730,11 @@ pub fn compare_bench_reports(
         }
     }
 
+    let base_cat_rows = derive_category_rows_from_report(baseline);
+    let curr_cat_rows = derive_category_rows_from_report(current);
+    let category_diffs = compute_category_diffs(&base_cat_rows, &curr_cat_rows);
+    evaluate_category_regressions(&category_diffs, thresholds, "", &mut regression_reasons);
+
     let regressed = !regression_reasons.is_empty();
     Ok(BenchBaselineDiff {
         baseline_suite_name: baseline.suite_name.clone(),
@@ -446,6 +748,7 @@ pub fn compare_bench_reports(
         vision_tokens_delta,
         safety_blocks_delta,
         transport_errors_delta,
+        category_diffs,
         newly_failing_tasks,
         newly_passing_tasks,
         newly_failing_pass_at_1_tasks,
@@ -509,6 +812,8 @@ pub fn render_baseline_diff_markdown(diff: &BenchBaselineDiff) -> String {
         "| Transport Errors | {:+} |\n",
         diff.transport_errors_delta
     ));
+
+    append_category_diffs_markdown(&mut md, diff.current_trials, &diff.category_diffs);
 
     if !diff.regression_reasons.is_empty() {
         md.push_str("\n### Regression Reasons\n\n");
