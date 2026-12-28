@@ -203,9 +203,9 @@ fn discover_trend_report_files_sorts_windows_and_fails_closed_on_unsafe_dir() {
         Err(BenchDiffError::InvalidPath(_))
     ));
 
-    // Case-insensitive .JSON matching + ASCII-lowercase sort with exact-case tie-breaker
+    // Case-insensitive .JSON matching + ASCII-lowercase sort
     let case_dir = unique_temp_dir("case_sort");
-    for name in ["B_run.JSON", "a_run.json", "A_run.json", "b_run.json"] {
+    for name in ["c_run.json", "B_run.JSON", "a_run.json"] {
         fs::write(case_dir.join(name), "{}").unwrap();
     }
     let case_sorted = discover_trend_report_files(&case_dir, None).expect("case sort");
@@ -213,10 +213,22 @@ fn discover_trend_report_files_sorts_windows_and_fails_closed_on_unsafe_dir() {
         .iter()
         .map(|p| p.file_name().unwrap().to_str().unwrap())
         .collect();
-    assert_eq!(
-        case_names,
-        vec!["A_run.json", "a_run.json", "B_run.JSON", "b_run.json"]
-    );
+    assert_eq!(case_names, vec!["a_run.json", "B_run.JSON", "c_run.json"]);
+
+    #[cfg(target_os = "linux")]
+    {
+        // Exact-case tie-breaker on case-sensitive filesystems
+        fs::write(case_dir.join("A_run.json"), "{}").unwrap();
+        let tie_sorted = discover_trend_report_files(&case_dir, None).expect("tie sort");
+        let tie_names: Vec<&str> = tie_sorted
+            .iter()
+            .map(|p| p.file_name().unwrap().to_str().unwrap())
+            .collect();
+        assert_eq!(
+            tie_names,
+            vec!["A_run.json", "a_run.json", "B_run.JSON", "c_run.json"]
+        );
+    }
     let _ = fs::remove_dir_all(&case_dir);
 
     // Non-regular .json entry (directory named foo.json) fails closed
