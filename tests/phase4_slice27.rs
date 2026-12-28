@@ -258,9 +258,101 @@ fn binary_bench_diff_handles_pack_and_suite_exports_json_md_and_regression_exit(
         .output()
         .expect("run --bench-diff pack regression");
     assert!(!fail.status.success(), "expected regression exit code");
+    assert_eq!(fail.status.code(), Some(1), "expected exact exit code 1");
     let md = fs::read_to_string(&reg_md).expect("read reg_md");
     assert!(md.starts_with("## Pack Baseline Regression Diff"));
     assert!(md.contains("REGRESSION"));
+
+    // 2b. --thresholds-file + CLI override layering: policy with max_p95_latency_ratio=1.5 fails
+    //     on slow_pack, while adding --max-p95-ratio 20.0 overrides only that field and passes.
+    let strict_policy = dir.join("strict_policy.json");
+    fs::write(
+        &strict_policy,
+        r#"{"max_pass_at_1_drop_pp":0.0,"max_pass_all_drop_pp":0.0,"max_p95_latency_ratio":1.5,"max_vision_token_increase":0,"max_transport_error_increase":0,"fail_on_removed_suite":true}"#,
+    )
+    .unwrap();
+    let policy_fail = Command::new(bin)
+        .args([
+            "--bench-diff",
+            "baselines/replay_pack_t2.json",
+            slow_pack_path.to_str().unwrap(),
+            "--thresholds-file",
+            strict_policy.to_str().unwrap(),
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run --bench-diff strict policy fail");
+    assert_eq!(policy_fail.status.code(), Some(1));
+
+    let policy_overridden = Command::new(bin)
+        .args([
+            "--bench-diff",
+            "baselines/replay_pack_t2.json",
+            slow_pack_path.to_str().unwrap(),
+            "--thresholds-file",
+            strict_policy.to_str().unwrap(),
+            "--max-p95-ratio",
+            "2000.0",
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run --bench-diff policy overridden");
+    assert!(
+        policy_overridden.status.success(),
+        "CLI override should relax only max_p95_latency_ratio; stderr={}",
+        String::from_utf8_lossy(&policy_overridden.stderr)
+    );
+
+    // 2c. Pack --json stdout + stderr summary + --format json + --format markdown stdout
+    let pack_json_out = Command::new(bin)
+        .args([
+            "--bench-diff",
+            "baselines/replay_pack_t2.json",
+            "baselines/replay_pack_t2.json",
+            "--json",
+        ])
+        .output()
+        .expect("run --bench-diff pack --json");
+    assert!(pack_json_out.status.success());
+    let parsed_pack_stdout: BenchPackBaselineDiff =
+        serde_json::from_slice(&pack_json_out.stdout).expect("pack --json stdout valid");
+    assert!(!parsed_pack_stdout.regressed);
+    assert!(
+        String::from_utf8_lossy(&pack_json_out.stderr).contains("pack-baseline-diff [PASS]:"),
+        "expected pack summary on stderr; stderr={}",
+        String::from_utf8_lossy(&pack_json_out.stderr)
+    );
+
+    let pack_fmt_json = Command::new(bin)
+        .args([
+            "--bench-diff",
+            "baselines/replay_pack_t2.json",
+            "baselines/replay_pack_t2.json",
+            "--format",
+            "json",
+        ])
+        .output()
+        .expect("run --bench-diff pack --format json");
+    assert!(pack_fmt_json.status.success());
+    let _: BenchPackBaselineDiff =
+        serde_json::from_slice(&pack_fmt_json.stdout).expect("pack --format json stdout valid");
+
+    let pack_md_stdout = Command::new(bin)
+        .args([
+            "--bench-diff",
+            "baselines/replay_pack_t2.json",
+            "baselines/replay_pack_t2.json",
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run --bench-diff pack --format markdown");
+    assert!(pack_md_stdout.status.success());
+    let pack_md_str = String::from_utf8_lossy(&pack_md_stdout.stdout);
+    assert!(
+        pack_md_str.starts_with("## Pack Baseline Regression Diff"),
+        "pack markdown stdout={pack_md_str}"
+    );
 
     // 3. Suite vs Suite offline diff with --json to stdout
     let suite_base = dir.join("suite_base.json");
@@ -292,6 +384,29 @@ fn binary_bench_diff_handles_pack_and_suite_exports_json_md_and_regression_exit(
     let suite_diff: computer_use_jarvis::bench_diff::BenchBaselineDiff =
         serde_json::from_str(&stdout).expect("stdout must be valid BenchBaselineDiff JSON");
     assert!(!suite_diff.regressed);
+    assert!(
+        String::from_utf8_lossy(&suite_json_out.stderr).contains("baseline-diff [PASS]:"),
+        "expected suite summary on stderr; stderr={}",
+        String::from_utf8_lossy(&suite_json_out.stderr)
+    );
+
+    // 3b. Suite --format markdown stdout (must not start with leading newline)
+    let suite_md_stdout = Command::new(bin)
+        .args([
+            "--bench-diff",
+            suite_base.to_str().unwrap(),
+            suite_base.to_str().unwrap(),
+            "--format",
+            "markdown",
+        ])
+        .output()
+        .expect("run --bench-diff suite --format markdown");
+    assert!(suite_md_stdout.status.success());
+    let suite_md_str = String::from_utf8_lossy(&suite_md_stdout.stdout);
+    assert!(
+        suite_md_str.starts_with("## Baseline Regression Diff"),
+        "suite markdown stdout should start without leading newline; got={suite_md_str:?}"
+    );
 
     // 4. Canonical collision: --diff-out pointing to ./suite_base.json must fail without clobbering
     let orig_bytes = fs::read(&suite_base).unwrap();
@@ -329,6 +444,80 @@ fn binary_bench_diff_handles_pack_and_suite_exports_json_md_and_regression_exit(
 
     // Suppress unused import warning on LiveBenchReport if needed
     let _: LiveBenchReport = serde_json::from_slice(&orig_bytes).expect("valid LiveBenchReport");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bench_diff_rejects_hybrid_json_duplicate_flags_extra_positionals_and_labels_current_errors() {
+    let dir = unique_temp_dir("edge_cases");
+
+    // 1. Hybrid JSON containing both suite and pack markers must fail closed as ambiguous
+    let hybrid = dir.join("hybrid.json");
+    fs::write(
+        &hybrid,
+        r#"{"pack_name":"p","suites":[],"suite_name":"s","results":[]}"#,
+    )
+    .unwrap();
+    let hybrid_err = compare_bench_artifact_files(
+        &hybrid,
+        Path::new("baselines/replay_pack_t2.json"),
+        &RegressionThresholds::default(),
+    )
+    .expect_err("hybrid JSON must fail closed");
+    assert!(
+        hybrid_err.to_string().contains("ambiguous"),
+        "err={hybrid_err}"
+    );
+
+    // 2. Missing current file must report "current" (not "baseline")
+    let missing_current = dir.join("does_not_exist.json");
+    let curr_err = compare_bench_artifact_files(
+        Path::new("baselines/replay_pack_t2.json"),
+        &missing_current,
+        &RegressionThresholds::default(),
+    )
+    .expect_err("missing current file must fail");
+    let curr_msg = curr_err.to_string();
+    assert!(
+        curr_msg.contains("current") && !curr_msg.contains("baseline"),
+        "expected current label in error; got={curr_msg}"
+    );
+
+    // 3. Duplicate flags and extra positional args rejected cleanly
+    for bad in [
+        vec!["--bench-diff", "a.json", "b.json", "--json", "--json"],
+        vec![
+            "--bench-diff",
+            "a.json",
+            "b.json",
+            "--fail-on-regression",
+            "--fail-on-regression",
+        ],
+        vec![
+            "--bench-diff",
+            "a.json",
+            "b.json",
+            "--max-p95-ratio",
+            "1.5",
+            "--max-p95-ratio",
+            "2.0",
+        ],
+    ] {
+        let args: Vec<String> = bad.into_iter().map(String::from).collect();
+        let err = parse_cli_args(&args).expect_err("duplicate flag must fail");
+        assert!(err.to_string().contains("duplicate"), "err={err}");
+    }
+
+    let extra_pos: Vec<String> = ["--bench-diff", "a.json", "b.json", "c.json"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let extra_err = parse_cli_args(&extra_pos).expect_err("extra positional must fail");
+    assert!(
+        extra_err.to_string().contains("unexpected positional"),
+        "err={extra_err}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -248,18 +248,6 @@ fn parse_bench_common_flags(
     };
     let mut idx = 0usize;
     let mut trials_set = false;
-    let mut pass_at_1_drop_set = false;
-    let mut pass_all_drop_set = false;
-    let mut category_pass_at_1_drop_set = false;
-    let mut category_pass_all_drop_set = false;
-    let mut category_p95_ratio_set = false;
-    let mut category_vision_increase_set = false;
-    let mut fail_on_removed_category_set = false;
-    let mut fail_on_removed_suite_set = false;
-    let mut fail_on_removed_task_set = false;
-    let mut p95_ratio_set = false;
-    let mut vision_increase_set = false;
-    let mut transport_errors_set = false;
     while idx < args.len() {
         match args[idx].as_str() {
             "--trials" => {
@@ -385,216 +373,6 @@ fn parse_bench_common_flags(
                 }
                 opts.fail_on_regression = true;
             }
-            "--max-pass-at-1-drop" => {
-                if pass_at_1_drop_set {
-                    return Err(CliError("duplicate --max-pass-at-1-drop flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-pass-at-1-drop")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-pass-at-1-drop value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
-                    return Err(CliError(
-                        "--max-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_pass_at_1_drop_pp = val;
-                opts.threshold_overrides.max_pass_at_1_drop_pp = Some(val);
-                pass_at_1_drop_set = true;
-            }
-            "--max-pass-all-drop" => {
-                if pass_all_drop_set {
-                    return Err(CliError("duplicate --max-pass-all-drop flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-pass-all-drop")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-pass-all-drop value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
-                    return Err(CliError(
-                        "--max-pass-all-drop must be finite in 0.0..=100.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_pass_all_drop_pp = val;
-                opts.threshold_overrides.max_pass_all_drop_pp = Some(val);
-                pass_all_drop_set = true;
-            }
-            "--max-category-pass-at-1-drop" => {
-                if category_pass_at_1_drop_set {
-                    return Err(CliError(
-                        "duplicate --max-category-pass-at-1-drop flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-category-pass-at-1-drop")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-category-pass-at-1-drop value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
-                    return Err(CliError(
-                        "--max-category-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_category_pass_at_1_drop_pp = Some(val);
-                opts.threshold_overrides.max_category_pass_at_1_drop_pp = Some(val);
-                category_pass_at_1_drop_set = true;
-            }
-            "--max-category-pass-all-drop" => {
-                if category_pass_all_drop_set {
-                    return Err(CliError(
-                        "duplicate --max-category-pass-all-drop flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-category-pass-all-drop")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-category-pass-all-drop value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
-                    return Err(CliError(
-                        "--max-category-pass-all-drop must be finite in 0.0..=100.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_category_pass_all_drop_pp = Some(val);
-                opts.threshold_overrides.max_category_pass_all_drop_pp = Some(val);
-                category_pass_all_drop_set = true;
-            }
-            "--max-category-p95-ratio" => {
-                if category_p95_ratio_set {
-                    return Err(CliError(
-                        "duplicate --max-category-p95-ratio flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-category-p95-ratio")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-category-p95-ratio value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || val < 1.0 {
-                    return Err(CliError(
-                        "--max-category-p95-ratio must be finite and >= 1.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_category_p95_latency_ratio = Some(val);
-                opts.threshold_overrides.max_category_p95_latency_ratio = Some(val);
-                category_p95_ratio_set = true;
-            }
-            "--max-category-vision-increase" => {
-                if category_vision_increase_set {
-                    return Err(CliError(
-                        "duplicate --max-category-vision-increase flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-category-vision-increase")?;
-                let val: u64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-category-vision-increase value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                opts.thresholds.max_category_vision_token_increase = Some(val);
-                opts.threshold_overrides.max_category_vision_token_increase = Some(val);
-                category_vision_increase_set = true;
-            }
-            "--fail-on-removed-category" => {
-                if fail_on_removed_category_set {
-                    return Err(CliError(
-                        "duplicate --fail-on-removed-category flag".to_string(),
-                    ));
-                }
-                opts.thresholds.fail_on_removed_category = true;
-                opts.threshold_overrides.fail_on_removed_category = Some(true);
-                fail_on_removed_category_set = true;
-            }
-            "--fail-on-removed-suite" => {
-                if cmd_name != "--bench-pack" {
-                    return Err(CliError(
-                        "--fail-on-removed-suite is only valid with --bench-pack".to_string(),
-                    ));
-                }
-                if fail_on_removed_suite_set {
-                    return Err(CliError(
-                        "duplicate --fail-on-removed-suite flag".to_string(),
-                    ));
-                }
-                opts.thresholds.fail_on_removed_suite = true;
-                opts.threshold_overrides.fail_on_removed_suite = Some(true);
-                fail_on_removed_suite_set = true;
-            }
-            "--fail-on-removed-task" => {
-                if fail_on_removed_task_set {
-                    return Err(CliError(
-                        "duplicate --fail-on-removed-task flag".to_string(),
-                    ));
-                }
-                opts.thresholds.fail_on_removed_task = true;
-                opts.threshold_overrides.fail_on_removed_task = Some(true);
-                fail_on_removed_task_set = true;
-            }
-            "--max-p95-ratio" => {
-                if p95_ratio_set {
-                    return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-p95-ratio")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-p95-ratio value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || val < 1.0 {
-                    return Err(CliError(
-                        "--max-p95-ratio must be finite and >= 1.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_p95_latency_ratio = Some(val);
-                opts.threshold_overrides.max_p95_latency_ratio = Some(val);
-                p95_ratio_set = true;
-            }
-            "--max-vision-increase" => {
-                if vision_increase_set {
-                    return Err(CliError("duplicate --max-vision-increase flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-vision-increase")?;
-                let val: u64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-vision-increase value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                opts.thresholds.max_vision_token_increase = val;
-                opts.threshold_overrides.max_vision_token_increase = Some(val);
-                vision_increase_set = true;
-            }
-            "--max-transport-errors" => {
-                if transport_errors_set {
-                    return Err(CliError(
-                        "duplicate --max-transport-errors flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-transport-errors")?;
-                let val: u64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-transport-errors value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                opts.thresholds.max_transport_error_increase = val;
-                opts.threshold_overrides.max_transport_error_increase = Some(val);
-                transport_errors_set = true;
-            }
             "--category" => {
                 if opts.filter.category.is_some() {
                     return Err(CliError("duplicate --category flag".to_string()));
@@ -612,10 +390,18 @@ fn parse_bench_common_flags(
                 opts.filter.validate().map_err(CliError)?;
             }
             unknown => {
-                return Err(CliError(format!(
-                    "unknown {cmd_name} flag: {}",
-                    sanitize_hud_text(unknown)
-                )));
+                if !try_parse_threshold_flag(
+                    args,
+                    &mut idx,
+                    cmd_name == "--bench-pack",
+                    &mut opts.thresholds,
+                    &mut opts.threshold_overrides,
+                )? {
+                    return Err(CliError(format!(
+                        "unknown {cmd_name} flag: {}",
+                        sanitize_hud_text(unknown)
+                    )));
+                }
             }
         }
         idx = idx.saturating_add(1);
@@ -625,19 +411,7 @@ fn parse_bench_common_flags(
             "cannot combine --json and --format markdown".to_string(),
         ));
     }
-    let any_threshold_set = opts.thresholds_file.is_some()
-        || pass_at_1_drop_set
-        || pass_all_drop_set
-        || category_pass_at_1_drop_set
-        || category_pass_all_drop_set
-        || category_p95_ratio_set
-        || category_vision_increase_set
-        || fail_on_removed_category_set
-        || fail_on_removed_suite_set
-        || fail_on_removed_task_set
-        || p95_ratio_set
-        || vision_increase_set
-        || transport_errors_set;
+    let any_threshold_set = opts.thresholds_file.is_some() || !opts.threshold_overrides.is_empty();
     if (opts.fail_on_regression || any_threshold_set) && opts.compare_baseline.is_none() {
         return Err(CliError(
             "regression threshold flags and --fail-on-regression require --compare-baseline <path.json>"
@@ -734,6 +508,228 @@ fn parse_bench_pack_flags(args: &[String]) -> Result<BenchPackCliOptions, CliErr
     })
 }
 
+fn try_parse_threshold_flag(
+    args: &[String],
+    idx: &mut usize,
+    allow_removed_suite: bool,
+    thresholds: &mut RegressionThresholds,
+    overrides: &mut ThresholdOverrides,
+) -> Result<bool, CliError> {
+    match args[*idx].as_str() {
+        "--max-pass-at-1-drop" => {
+            if overrides.max_pass_at_1_drop_pp.is_some() {
+                return Err(CliError("duplicate --max-pass-at-1-drop flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-pass-at-1-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-pass-at-1-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(
+                    "--max-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
+                ));
+            }
+            thresholds.max_pass_at_1_drop_pp = val;
+            overrides.max_pass_at_1_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-pass-all-drop" => {
+            if overrides.max_pass_all_drop_pp.is_some() {
+                return Err(CliError("duplicate --max-pass-all-drop flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-pass-all-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-pass-all-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(
+                    "--max-pass-all-drop must be finite in 0.0..=100.0".to_string(),
+                ));
+            }
+            thresholds.max_pass_all_drop_pp = val;
+            overrides.max_pass_all_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-category-pass-at-1-drop" => {
+            if overrides.max_category_pass_at_1_drop_pp.is_some() {
+                return Err(CliError(
+                    "duplicate --max-category-pass-at-1-drop flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-category-pass-at-1-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-category-pass-at-1-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(
+                    "--max-category-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
+                ));
+            }
+            thresholds.max_category_pass_at_1_drop_pp = Some(val);
+            overrides.max_category_pass_at_1_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-category-pass-all-drop" => {
+            if overrides.max_category_pass_all_drop_pp.is_some() {
+                return Err(CliError(
+                    "duplicate --max-category-pass-all-drop flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-category-pass-all-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-category-pass-all-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+                return Err(CliError(
+                    "--max-category-pass-all-drop must be finite in 0.0..=100.0".to_string(),
+                ));
+            }
+            thresholds.max_category_pass_all_drop_pp = Some(val);
+            overrides.max_category_pass_all_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-category-p95-ratio" => {
+            if overrides.max_category_p95_latency_ratio.is_some() {
+                return Err(CliError(
+                    "duplicate --max-category-p95-ratio flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-category-p95-ratio")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-category-p95-ratio value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || val < 1.0 {
+                return Err(CliError(
+                    "--max-category-p95-ratio must be finite and >= 1.0".to_string(),
+                ));
+            }
+            thresholds.max_category_p95_latency_ratio = Some(val);
+            overrides.max_category_p95_latency_ratio = Some(val);
+            Ok(true)
+        }
+        "--max-category-vision-increase" => {
+            if overrides.max_category_vision_token_increase.is_some() {
+                return Err(CliError(
+                    "duplicate --max-category-vision-increase flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-category-vision-increase")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-category-vision-increase value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            thresholds.max_category_vision_token_increase = Some(val);
+            overrides.max_category_vision_token_increase = Some(val);
+            Ok(true)
+        }
+        "--fail-on-removed-category" => {
+            if overrides.fail_on_removed_category.is_some() {
+                return Err(CliError(
+                    "duplicate --fail-on-removed-category flag".to_string(),
+                ));
+            }
+            thresholds.fail_on_removed_category = true;
+            overrides.fail_on_removed_category = Some(true);
+            Ok(true)
+        }
+        "--fail-on-removed-suite" => {
+            if !allow_removed_suite {
+                return Err(CliError(
+                    "--fail-on-removed-suite is only valid with --bench-pack".to_string(),
+                ));
+            }
+            if overrides.fail_on_removed_suite.is_some() {
+                return Err(CliError(
+                    "duplicate --fail-on-removed-suite flag".to_string(),
+                ));
+            }
+            thresholds.fail_on_removed_suite = true;
+            overrides.fail_on_removed_suite = Some(true);
+            Ok(true)
+        }
+        "--fail-on-removed-task" => {
+            if overrides.fail_on_removed_task.is_some() {
+                return Err(CliError(
+                    "duplicate --fail-on-removed-task flag".to_string(),
+                ));
+            }
+            thresholds.fail_on_removed_task = true;
+            overrides.fail_on_removed_task = Some(true);
+            Ok(true)
+        }
+        "--max-p95-ratio" => {
+            if overrides.max_p95_latency_ratio.is_some() {
+                return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-p95-ratio")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-p95-ratio value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            if !val.is_finite() || val < 1.0 {
+                return Err(CliError(
+                    "--max-p95-ratio must be finite and >= 1.0".to_string(),
+                ));
+            }
+            thresholds.max_p95_latency_ratio = Some(val);
+            overrides.max_p95_latency_ratio = Some(val);
+            Ok(true)
+        }
+        "--max-vision-increase" => {
+            if overrides.max_vision_token_increase.is_some() {
+                return Err(CliError("duplicate --max-vision-increase flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-vision-increase")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-vision-increase value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            thresholds.max_vision_token_increase = val;
+            overrides.max_vision_token_increase = Some(val);
+            Ok(true)
+        }
+        "--max-transport-errors" => {
+            if overrides.max_transport_error_increase.is_some() {
+                return Err(CliError(
+                    "duplicate --max-transport-errors flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-transport-errors")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-transport-errors value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            thresholds.max_transport_error_increase = val;
+            overrides.max_transport_error_increase = Some(val);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn parse_bench_diff_flags(args: &[String]) -> Result<BenchDiffCliOptions, CliError> {
     let Some(baseline) = args.first() else {
         return Err(CliError(
@@ -768,18 +764,6 @@ fn parse_bench_diff_flags(args: &[String]) -> Result<BenchDiffCliOptions, CliErr
         threshold_overrides: ThresholdOverrides::default(),
     };
     let mut idx = 2usize;
-    let mut pass_at_1_drop_set = false;
-    let mut pass_all_drop_set = false;
-    let mut category_pass_at_1_drop_set = false;
-    let mut category_pass_all_drop_set = false;
-    let mut category_p95_ratio_set = false;
-    let mut category_vision_increase_set = false;
-    let mut fail_on_removed_category_set = false;
-    let mut fail_on_removed_suite_set = false;
-    let mut fail_on_removed_task_set = false;
-    let mut p95_ratio_set = false;
-    let mut vision_increase_set = false;
-    let mut transport_errors_set = false;
 
     while idx < args.len() {
         match args[idx].as_str() {
@@ -829,216 +813,25 @@ fn parse_bench_diff_flags(args: &[String]) -> Result<BenchDiffCliOptions, CliErr
                 }
                 opts.fail_on_regression = true;
             }
-            "--max-pass-at-1-drop" => {
-                if pass_at_1_drop_set {
-                    return Err(CliError("duplicate --max-pass-at-1-drop flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-pass-at-1-drop")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-pass-at-1-drop value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
-                    return Err(CliError(
-                        "--max-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_pass_at_1_drop_pp = val;
-                opts.threshold_overrides.max_pass_at_1_drop_pp = Some(val);
-                pass_at_1_drop_set = true;
-            }
-            "--max-pass-all-drop" => {
-                if pass_all_drop_set {
-                    return Err(CliError("duplicate --max-pass-all-drop flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-pass-all-drop")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-pass-all-drop value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
-                    return Err(CliError(
-                        "--max-pass-all-drop must be finite in 0.0..=100.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_pass_all_drop_pp = val;
-                opts.threshold_overrides.max_pass_all_drop_pp = Some(val);
-                pass_all_drop_set = true;
-            }
-            "--max-category-pass-at-1-drop" => {
-                if category_pass_at_1_drop_set {
-                    return Err(CliError(
-                        "duplicate --max-category-pass-at-1-drop flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-category-pass-at-1-drop")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-category-pass-at-1-drop value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
-                    return Err(CliError(
-                        "--max-category-pass-at-1-drop must be finite in 0.0..=100.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_category_pass_at_1_drop_pp = Some(val);
-                opts.threshold_overrides.max_category_pass_at_1_drop_pp = Some(val);
-                category_pass_at_1_drop_set = true;
-            }
-            "--max-category-pass-all-drop" => {
-                if category_pass_all_drop_set {
-                    return Err(CliError(
-                        "duplicate --max-category-pass-all-drop flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-category-pass-all-drop")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-category-pass-all-drop value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || !(0.0..=100.0).contains(&val) {
-                    return Err(CliError(
-                        "--max-category-pass-all-drop must be finite in 0.0..=100.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_category_pass_all_drop_pp = Some(val);
-                opts.threshold_overrides.max_category_pass_all_drop_pp = Some(val);
-                category_pass_all_drop_set = true;
-            }
-            "--max-category-p95-ratio" => {
-                if category_p95_ratio_set {
-                    return Err(CliError(
-                        "duplicate --max-category-p95-ratio flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-category-p95-ratio")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-category-p95-ratio value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || val < 1.0 {
-                    return Err(CliError(
-                        "--max-category-p95-ratio must be finite and >= 1.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_category_p95_latency_ratio = Some(val);
-                opts.threshold_overrides.max_category_p95_latency_ratio = Some(val);
-                category_p95_ratio_set = true;
-            }
-            "--max-category-vision-increase" => {
-                if category_vision_increase_set {
-                    return Err(CliError(
-                        "duplicate --max-category-vision-increase flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-category-vision-increase")?;
-                let val: u64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-category-vision-increase value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                opts.thresholds.max_category_vision_token_increase = Some(val);
-                opts.threshold_overrides.max_category_vision_token_increase = Some(val);
-                category_vision_increase_set = true;
-            }
-            "--fail-on-removed-category" => {
-                if fail_on_removed_category_set {
-                    return Err(CliError(
-                        "duplicate --fail-on-removed-category flag".to_string(),
-                    ));
-                }
-                opts.thresholds.fail_on_removed_category = true;
-                opts.threshold_overrides.fail_on_removed_category = Some(true);
-                fail_on_removed_category_set = true;
-            }
-            "--fail-on-removed-suite" => {
-                if fail_on_removed_suite_set {
-                    return Err(CliError(
-                        "duplicate --fail-on-removed-suite flag".to_string(),
-                    ));
-                }
-                opts.thresholds.fail_on_removed_suite = true;
-                opts.threshold_overrides.fail_on_removed_suite = Some(true);
-                fail_on_removed_suite_set = true;
-            }
-            "--fail-on-removed-task" => {
-                if fail_on_removed_task_set {
-                    return Err(CliError(
-                        "duplicate --fail-on-removed-task flag".to_string(),
-                    ));
-                }
-                opts.thresholds.fail_on_removed_task = true;
-                opts.threshold_overrides.fail_on_removed_task = Some(true);
-                fail_on_removed_task_set = true;
-            }
-            "--max-p95-ratio" => {
-                if p95_ratio_set {
-                    return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-p95-ratio")?;
-                let val: f64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-p95-ratio value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                if !val.is_finite() || val < 1.0 {
-                    return Err(CliError(
-                        "--max-p95-ratio must be finite and >= 1.0".to_string(),
-                    ));
-                }
-                opts.thresholds.max_p95_latency_ratio = Some(val);
-                opts.threshold_overrides.max_p95_latency_ratio = Some(val);
-                p95_ratio_set = true;
-            }
-            "--max-vision-increase" => {
-                if vision_increase_set {
-                    return Err(CliError("duplicate --max-vision-increase flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-vision-increase")?;
-                let val: u64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-vision-increase value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                opts.thresholds.max_vision_token_increase = val;
-                opts.threshold_overrides.max_vision_token_increase = Some(val);
-                vision_increase_set = true;
-            }
-            "--max-transport-errors" => {
-                if transport_errors_set {
-                    return Err(CliError(
-                        "duplicate --max-transport-errors flag".to_string(),
-                    ));
-                }
-                let raw = next_flag_value(args, &mut idx, "--max-transport-errors")?;
-                let val: u64 = raw.parse().map_err(|_| {
-                    CliError(format!(
-                        "invalid --max-transport-errors value: {}",
-                        sanitize_hud_text(raw)
-                    ))
-                })?;
-                opts.thresholds.max_transport_error_increase = val;
-                opts.threshold_overrides.max_transport_error_increase = Some(val);
-                transport_errors_set = true;
-            }
             unknown => {
-                return Err(CliError(format!(
-                    "unknown --bench-diff flag: {}",
-                    sanitize_hud_text(unknown)
-                )));
+                if !try_parse_threshold_flag(
+                    args,
+                    &mut idx,
+                    true,
+                    &mut opts.thresholds,
+                    &mut opts.threshold_overrides,
+                )? {
+                    if !unknown.starts_with('-') {
+                        return Err(CliError(format!(
+                            "unexpected positional argument after --bench-diff <baseline> <current>: {}",
+                            sanitize_hud_text(unknown)
+                        )));
+                    }
+                    return Err(CliError(format!(
+                        "unknown --bench-diff flag: {}",
+                        sanitize_hud_text(unknown)
+                    )));
+                }
             }
         }
         idx = idx.saturating_add(1);

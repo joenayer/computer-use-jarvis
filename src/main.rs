@@ -713,13 +713,19 @@ fn main() -> ExitCode {
                     match serde_json::to_string_pretty(diff) {
                         Ok(json) => println!("{json}"),
                         Err(err) => {
-                            eprintln!("failed to serialize bench-diff report: {err}");
+                            eprintln!(
+                                "failed to serialize bench-diff report: {}",
+                                sanitize_hud_text(&err.to_string())
+                            );
                             return ExitCode::FAILURE;
                         }
                     }
                     eprintln!("{summary_line}");
                 } else if opts.report_format == Some(BenchReportFormat::Markdown) {
-                    print!("{}", render_baseline_diff_markdown(diff));
+                    print!(
+                        "{}",
+                        render_baseline_diff_markdown(diff).trim_start_matches('\n')
+                    );
                 } else {
                     println!("{summary_line}");
                 }
@@ -747,7 +753,10 @@ fn main() -> ExitCode {
                     match serde_json::to_string_pretty(diff) {
                         Ok(json) => println!("{json}"),
                         Err(err) => {
-                            eprintln!("failed to serialize bench-diff report: {err}");
+                            eprintln!(
+                                "failed to serialize bench-diff report: {}",
+                                sanitize_hud_text(&err.to_string())
+                            );
                             return ExitCode::FAILURE;
                         }
                     }
