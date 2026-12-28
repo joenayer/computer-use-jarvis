@@ -284,6 +284,8 @@ fn cli_parser_supports_native_daemon_and_live_mcp_bench_flags() {
             no_l3: false,
             out_path: None,
             report_format: None,
+            compare_baseline: None,
+            fail_on_regression: false,
         })
     );
 
@@ -302,6 +304,8 @@ fn cli_parser_supports_native_daemon_and_live_mcp_bench_flags() {
             no_l3: false,
             out_path: None,
             report_format: None,
+            compare_baseline: None,
+            fail_on_regression: false,
         })
     );
 

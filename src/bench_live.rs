@@ -1278,7 +1278,7 @@ fn is_invisible_or_bidi(ch: char) -> bool {
     )
 }
 
-fn sanitize_markdown_cell(raw: &str) -> String {
+pub(crate) fn sanitize_markdown_cell(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(200));
     let mut emitted = 0usize;
     let mut prev_space = false;

@@ -108,6 +108,10 @@ pub struct BenchLiveCliOptions {
     pub out_path: Option<String>,
     #[serde(default)]
     pub report_format: Option<BenchReportFormat>,
+    #[serde(default)]
+    pub compare_baseline: Option<String>,
+    #[serde(default)]
+    pub fail_on_regression: bool,
 }
 
 /// Top-level CLI command parsed from process arguments.
@@ -158,6 +162,8 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         no_l3: false,
         out_path: None,
         report_format: None,
+        compare_baseline: None,
+        fail_on_regression: false,
     };
     let mut idx = 1usize;
     let mut trials_set = false;
@@ -223,6 +229,19 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
             "--no-l3" => {
                 opts.no_l3 = true;
             }
+            "--compare-baseline" => {
+                if opts.compare_baseline.is_some() {
+                    return Err(CliError("duplicate --compare-baseline flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--compare-baseline")?;
+                if raw.trim().is_empty() || raw.starts_with('-') {
+                    return Err(CliError(format!("invalid --compare-baseline path: {raw}")));
+                }
+                opts.compare_baseline = Some(raw.to_string());
+            }
+            "--fail-on-regression" => {
+                opts.fail_on_regression = true;
+            }
             unknown => {
                 return Err(CliError(format!("unknown --bench-live flag: {unknown}")));
             }
@@ -232,6 +251,11 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
     if opts.json_output && opts.report_format == Some(BenchReportFormat::Markdown) {
         return Err(CliError(
             "cannot combine --json and --format markdown".to_string(),
+        ));
+    }
+    if opts.fail_on_regression && opts.compare_baseline.is_none() {
+        return Err(CliError(
+            "--fail-on-regression requires --compare-baseline <path.json>".to_string(),
         ));
     }
     Ok(opts)

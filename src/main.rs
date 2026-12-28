@@ -1,6 +1,10 @@
 use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
+use computer_use_jarvis::bench_diff::{
+    RegressionThresholds, compare_bench_reports, load_bench_report_file,
+    render_baseline_diff_markdown,
+};
 use computer_use_jarvis::bench_live::{
     BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, export_bench_report,
     load_external_bench_file, render_skydive_markdown, resolve_bench_execution_mode,
@@ -129,12 +133,22 @@ fn main() -> ExitCode {
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         println!(
-            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--out PATH] [--format json|markdown] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--out PATH] [--format json|markdown] [--compare-baseline PATH] [--fail-on-regression] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
 
     if let CliCommand::BenchLive(opts) = command {
+        let baseline_report = match opts.compare_baseline.as_deref() {
+            Some(path) => match load_bench_report_file(Path::new(path)) {
+                Ok(report) => Some(report),
+                Err(err) => {
+                    eprintln!("bench-live baseline failed: {err}");
+                    return ExitCode::FAILURE;
+                }
+            },
+            None => None,
+        };
         let tasks = match load_external_bench_file(Path::new(&opts.suite_path)) {
             Ok(tasks) => tasks,
             Err(err) => {
@@ -239,6 +253,43 @@ fn main() -> ExitCode {
                 report.layer_telemetry.l3_enabled,
                 report.layer_telemetry.escalated_l3_unhandled,
             );
+        }
+        if let Some(baseline) = baseline_report.as_ref() {
+            let diff =
+                match compare_bench_reports(baseline, &report, &RegressionThresholds::default()) {
+                    Ok(diff) => diff,
+                    Err(err) => {
+                        eprintln!("bench-live baseline diff failed: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                };
+            let status = if diff.regressed { "REGRESSION" } else { "PASS" };
+            let summary_line = format!(
+                "baseline-diff [{status}]: pass@1={:+.1}pp pass^K={:+.1}pp p50={:+}us p95={:+}us vision_tokens={:+} transport_errors={:+} newly_failing={} newly_passing={}",
+                diff.pass_at_1_delta_pp,
+                diff.pass_all_delta_pp,
+                diff.p50_latency_delta_us,
+                diff.p95_latency_delta_us,
+                diff.vision_tokens_delta,
+                diff.transport_errors_delta,
+                diff.newly_failing_tasks.len(),
+                diff.newly_passing_tasks.len(),
+            );
+            if opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Markdown) {
+                print!("{}", render_baseline_diff_markdown(&diff));
+            } else if opts.json_output
+                || (opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Json))
+            {
+                eprintln!("{summary_line}");
+            } else {
+                println!("{summary_line}");
+            }
+            if opts.fail_on_regression && diff.regressed {
+                for reason in &diff.regression_reasons {
+                    eprintln!("regression: {}", sanitize_hud_text(reason));
+                }
+                return ExitCode::FAILURE;
+            }
         }
         return ExitCode::SUCCESS;
     }
