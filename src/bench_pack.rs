@@ -1,15 +1,17 @@
 //! Multi-suite Skydive Index benchmark pack runner (`--bench-pack <dir>`).
 //!
 //! Deterministically discovers `.jsonl` benchmark suites inside a directory
-//! (failing closed on path traversal, symlinks, non-regular entries, empty
-//! packs, or oversized directories), executes each suite via replay or live
-//! 3-layer MCP, aggregates weighted Skydive Index metrics, and exports
-//! sanitized JSON or Markdown leaderboard reports atomically.
+//! (failing closed on path traversal, trailing separators, symlinks,
+//! non-regular entries, empty packs, or oversized directories), preloads and
+//! validates every suite before execution, executes via replay or live 3-layer
+//! MCP, pools raw trial latencies for accurate Skydive Index percentiles, and
+//! exports sanitized JSON or Markdown leaderboard reports atomically.
 
 use crate::bench_live::{
-    BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, LiveBenchReport,
-    MAX_BENCH_TRIALS, load_external_bench_file, percentile_us, run_external_bench_suite,
-    run_external_bench_suite_live_3layer, sanitize_markdown_cell, write_atomic_export_file,
+    BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, ExternalBenchTask,
+    LiveBenchReport, MAX_BENCH_TRIALS, load_external_bench_file, percentile_us,
+    run_external_bench_suite_live_3layer_with_latencies, run_external_bench_suite_with_latencies,
+    sanitize_markdown_cell, write_atomic_export_file,
 };
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
@@ -17,6 +19,9 @@ use std::path::{Component, Path, PathBuf};
 
 /// Hard cap on `.jsonl` suite files discovered inside a single pack directory.
 pub const MAX_PACK_SUITES: usize = 32;
+
+/// Hard cap on total directory entries scanned inside a pack directory.
+pub const MAX_PACK_DIR_ENTRIES: usize = 1_024;
 
 /// Combined multi-suite Skydive Index report returned by `--bench-pack`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -43,37 +48,63 @@ fn validate_pack_dir(dir: &Path) -> Result<(), String> {
     if dir.as_os_str().is_empty() {
         return Err("pack directory path cannot be empty".to_string());
     }
-    if dir.as_os_str().to_string_lossy().contains('\0') {
+    let raw = dir.as_os_str().to_string_lossy();
+    if raw.contains('\0') {
         return Err("pack directory path cannot contain NUL bytes".to_string());
+    }
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err("pack directory path cannot end with a directory separator".to_string());
     }
     if dir.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err(
             "pack directory path cannot contain parent directory traversal ('..')".to_string(),
         );
     }
-    for ancestor in dir.ancestors() {
-        if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
-            continue;
-        }
-        let anc_meta = std::fs::symlink_metadata(ancestor).map_err(|err| {
-            format!(
-                "pack directory '{}' is not accessible: {err}",
-                ancestor.display()
-            )
-        })?;
-        if anc_meta.file_type().is_symlink() {
-            return Err(format!(
-                "pack directory or ancestor '{}' cannot be a symlink",
-                ancestor.display()
-            ));
-        }
-        if !anc_meta.file_type().is_dir() {
-            return Err(format!(
-                "pack directory path '{}' is not a directory",
-                ancestor.display()
-            ));
+
+    let mut prefix = PathBuf::new();
+    for comp in dir.components() {
+        match comp {
+            Component::Prefix(p) => {
+                prefix.push(p.as_os_str());
+            }
+            Component::RootDir => {
+                prefix.push(comp.as_os_str());
+            }
+            Component::CurDir => {
+                if prefix.as_os_str().is_empty() {
+                    prefix.push(".");
+                }
+            }
+            Component::Normal(seg) => {
+                prefix.push(seg);
+                let meta = std::fs::symlink_metadata(&prefix).map_err(|err| {
+                    format!(
+                        "pack directory '{}' is not accessible: {err}",
+                        prefix.display()
+                    )
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "pack directory or ancestor '{}' cannot be a symlink",
+                        prefix.display()
+                    ));
+                }
+                if !meta.file_type().is_dir() {
+                    return Err(format!(
+                        "pack directory path '{}' is not a directory",
+                        prefix.display()
+                    ));
+                }
+            }
+            Component::ParentDir => {
+                return Err(
+                    "pack directory path cannot contain parent directory traversal ('..')"
+                        .to_string(),
+                );
+            }
         }
     }
+
     let meta = std::fs::symlink_metadata(dir).map_err(|err| {
         format!(
             "failed to inspect pack directory '{}': {err}",
@@ -94,16 +125,25 @@ fn validate_pack_dir(dir: &Path) -> Result<(), String> {
 
 /// Deterministically discover `.jsonl` benchmark suites inside `dir`.
 ///
-/// Fails closed on empty paths, `..` traversal, symlinked directories or
-/// ancestors, symlinked/non-regular `.jsonl` entries, empty directories, or
-/// directories containing more than [`MAX_PACK_SUITES`] `.jsonl` files.
+/// Fails closed on empty paths, trailing separators, `..` traversal, symlinked
+/// directories or ancestors, symlinked/non-regular `.jsonl` entries, empty
+/// directories, directories with more than [`MAX_PACK_DIR_ENTRIES`] total
+/// entries, or more than [`MAX_PACK_SUITES`] `.jsonl` files.
 pub fn discover_suite_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
     validate_pack_dir(dir)?;
     let entries = std::fs::read_dir(dir)
         .map_err(|err| format!("failed to read pack directory '{}': {err}", dir.display()))?;
 
+    let mut scanned = 0usize;
     let mut suites: Vec<(String, PathBuf)> = Vec::new();
     for entry_res in entries {
+        scanned = scanned.saturating_add(1);
+        if scanned > MAX_PACK_DIR_ENTRIES {
+            return Err(format!(
+                "pack directory '{}' exceeds maximum entry scan limit of {MAX_PACK_DIR_ENTRIES}",
+                dir.display()
+            ));
+        }
         let entry = entry_res
             .map_err(|err| format!("failed to read pack entry in '{}': {err}", dir.display()))?;
         let file_name = entry.file_name().to_string_lossy().into_owned();
@@ -125,13 +165,13 @@ pub fn discover_suite_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
                 path.display()
             ));
         }
-        suites.push((file_name, path));
-        if suites.len() > MAX_PACK_SUITES {
+        if suites.len() >= MAX_PACK_SUITES {
             return Err(format!(
                 "pack directory '{}' exceeds maximum limit of {MAX_PACK_SUITES} .jsonl suites",
                 dir.display()
             ));
         }
+        suites.push((file_name, path));
     }
 
     if suites.is_empty() {
@@ -140,7 +180,11 @@ pub fn discover_suite_files(dir: &Path) -> Result<Vec<PathBuf>, String> {
             dir.display()
         ));
     }
-    suites.sort_by(|a, b| a.0.cmp(&b.0));
+    suites.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+    });
     Ok(suites.into_iter().map(|(_, p)| p).collect())
 }
 
@@ -165,11 +209,23 @@ fn suite_display_name(path: &Path) -> String {
         .unwrap_or_else(|| path.display().to_string())
 }
 
+fn preload_pack_suites(dir: &Path) -> Result<Vec<(String, Vec<ExternalBenchTask>)>, String> {
+    let paths = discover_suite_files(dir)?;
+    let mut loaded = Vec::with_capacity(paths.len());
+    for path in &paths {
+        let tasks = load_external_bench_file(path)
+            .map_err(|err| format!("failed to load '{}': {err}", path.display()))?;
+        loaded.push((suite_display_name(path), tasks));
+    }
+    Ok(loaded)
+}
+
 fn build_pack_report(
     pack_name: String,
     execution_mode: BenchExecutionMode,
     trials: u8,
     suites: Vec<LiveBenchReport>,
+    mut pooled_trial_latencies: Vec<u64>,
 ) -> BenchPackReport {
     let suite_count = suites.len();
     let mut total_tasks = 0usize;
@@ -179,8 +235,6 @@ fn build_pack_report(
     let mut total_safety_blocks = 0u64;
     let mut total_mid_task_steers = 0u64;
     let mut total_transport_errors = 0u64;
-    let mut all_p50: Vec<u64> = Vec::new();
-    let mut all_p95: Vec<u64> = Vec::new();
 
     for suite in &suites {
         total_tasks = total_tasks.saturating_add(suite.total_tasks);
@@ -190,14 +244,9 @@ fn build_pack_report(
         total_safety_blocks = total_safety_blocks.saturating_add(suite.safety_blocks);
         total_mid_task_steers = total_mid_task_steers.saturating_add(suite.mid_task_steers);
         total_transport_errors = total_transport_errors.saturating_add(suite.transport_errors);
-        for task in &suite.results {
-            all_p50.push(task.p50_latency_us);
-            all_p95.push(task.p95_latency_us);
-        }
     }
 
-    all_p50.sort_unstable();
-    all_p95.sort_unstable();
+    pooled_trial_latencies.sort_unstable();
 
     let (overall_pass_at_1_pct, overall_pass_all_pct) = if total_tasks == 0 {
         (0.0, 0.0)
@@ -218,8 +267,8 @@ fn build_pack_report(
         overall_pass_at_1_pct,
         overall_pass_all_count,
         overall_pass_all_pct,
-        p50_latency_us: percentile_us(&all_p50, 50),
-        p95_latency_us: percentile_us(&all_p95, 95),
+        p50_latency_us: percentile_us(&pooled_trial_latencies, 50),
+        p95_latency_us: percentile_us(&pooled_trial_latencies, 95),
         total_vision_tokens,
         total_safety_blocks,
         total_mid_task_steers,
@@ -231,13 +280,13 @@ fn build_pack_report(
 /// Run all `.jsonl` suites in `dir` using deterministic in-process replay.
 pub async fn run_bench_pack_replay(dir: &Path, trials: u8) -> Result<BenchPackReport, String> {
     validate_trials(trials)?;
-    let paths = discover_suite_files(dir)?;
-    let mut reports = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let tasks = load_external_bench_file(path)
-            .map_err(|err| format!("failed to load '{}': {err}", path.display()))?;
-        let name = suite_display_name(path);
-        let report = run_external_bench_suite(&name, &tasks, trials).await;
+    let loaded = preload_pack_suites(dir)?;
+    let mut reports = Vec::with_capacity(loaded.len());
+    let mut pooled_latencies = Vec::new();
+    for (name, tasks) in &loaded {
+        let (report, latencies) =
+            run_external_bench_suite_with_latencies(name, tasks, trials).await;
+        pooled_latencies.extend(latencies);
         reports.push(report);
     }
     Ok(build_pack_report(
@@ -245,6 +294,7 @@ pub async fn run_bench_pack_replay(dir: &Path, trials: u8) -> Result<BenchPackRe
         BenchExecutionMode::Replay,
         trials,
         reports,
+        pooled_latencies,
     ))
 }
 
@@ -255,13 +305,14 @@ pub async fn run_bench_pack_live_3layer(
     config: &BenchLivePlannerConfig,
 ) -> Result<BenchPackReport, String> {
     validate_trials(trials)?;
-    let paths = discover_suite_files(dir)?;
-    let mut reports = Vec::with_capacity(paths.len());
-    for path in &paths {
-        let tasks = load_external_bench_file(path)
-            .map_err(|err| format!("failed to load '{}': {err}", path.display()))?;
-        let name = suite_display_name(path);
-        let report = run_external_bench_suite_live_3layer(&name, &tasks, trials, config).await?;
+    let loaded = preload_pack_suites(dir)?;
+    let mut reports = Vec::with_capacity(loaded.len());
+    let mut pooled_latencies = Vec::new();
+    for (name, tasks) in &loaded {
+        let (report, latencies) =
+            run_external_bench_suite_live_3layer_with_latencies(name, tasks, trials, config)
+                .await?;
+        pooled_latencies.extend(latencies);
         reports.push(report);
     }
     Ok(build_pack_report(
@@ -269,6 +320,7 @@ pub async fn run_bench_pack_live_3layer(
         BenchExecutionMode::LiveMcp,
         trials,
         reports,
+        pooled_latencies,
     ))
 }
 

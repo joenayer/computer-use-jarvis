@@ -1,5 +1,5 @@
 use computer_use_jarvis::bench_diff::RegressionThresholds;
-use computer_use_jarvis::bench_live::{BenchExecutionMode, BenchReportFormat};
+use computer_use_jarvis::bench_live::{BenchExecutionMode, BenchReportFormat, MAX_BENCH_TRIALS};
 use computer_use_jarvis::bench_pack::{
     BenchPackReport, MAX_PACK_SUITES, discover_suite_files, export_bench_pack_report,
     render_pack_markdown, run_bench_pack_replay,
@@ -200,7 +200,7 @@ fn discover_suite_files_is_deterministic_and_fails_closed_on_unsafe_inputs() {
     assert!(err.contains("exceeds"), "unexpected overflow error: {err}");
     let _ = std::fs::remove_dir_all(&overflow_dir);
 
-    // Reject symlinked directory or symlinked .jsonl file on Unix.
+    // Reject symlinked directory (with and without trailing slash) or symlinked .jsonl file on Unix.
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
@@ -208,6 +208,11 @@ fn discover_suite_files_is_deterministic_and_fails_closed_on_unsafe_inputs() {
         let link_dir = tmp.join("suites_link");
         symlink(&suites_dir, &link_dir).expect("symlink dir");
         assert!(discover_suite_files(&link_dir).is_err());
+        let trailing = PathBuf::from(format!("{}/", link_dir.display()));
+        assert!(
+            discover_suite_files(&trailing).is_err(),
+            "trailing-slash symlink dir must fail closed"
+        );
 
         let pack_with_sym = tmp.join("pack_sym");
         std::fs::create_dir_all(&pack_with_sym).expect("mkdir pack_sym");
@@ -329,6 +334,89 @@ fn binary_bench_live_honors_cli_regression_thresholds_and_bench_pack_exits_zero(
         String::from_utf8_lossy(&lenient.stderr)
     );
 
+    // Strict p95 ratio (1.0) against 1us baseline must fail closed and report regression.
+    let strict_p95 = Command::new(bin)
+        .args([
+            "--bench-live",
+            skybench.to_str().expect("utf8"),
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().expect("utf8"),
+            "--max-p95-ratio",
+            "1.0",
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run strict p95 check");
+    assert!(
+        !strict_p95.status.success(),
+        "strict p95 ratio 1.0 against 1us baseline must fail"
+    );
+    let strict_stderr = String::from_utf8_lossy(&strict_p95.stderr);
+    assert!(
+        strict_stderr.contains("regression:"),
+        "expected regression reason on stderr: {strict_stderr}"
+    );
+
+    // Mutate a temporary suite so 1 task fails (1/9 = 11.1pp drop), then verify
+    // --max-pass-at-1-drop 5.0 rejects and --max-pass-at-1-drop 12.0 passes.
+    let mut failing_suite = std::fs::read_to_string(&skybench).expect("read skybench");
+    failing_suite =
+        failing_suite.replacen("{\"ExecutedTool\":\"browser_act\"}", "\"EscalatedL3\"", 1);
+    let failing_suite_path = tmp.join("skybench_regressed.jsonl");
+    std::fs::write(&failing_suite_path, &failing_suite).expect("write regressed suite");
+
+    let strict_pass = Command::new(bin)
+        .args([
+            "--bench-live",
+            failing_suite_path.to_str().expect("utf8"),
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().expect("utf8"),
+            "--max-pass-at-1-drop",
+            "5.0",
+            "--max-pass-all-drop",
+            "5.0",
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run strict pass@1 drop check");
+    assert!(
+        !strict_pass.status.success(),
+        "1/9 drop (~11.1pp) must fail --max-pass-at-1-drop 5.0"
+    );
+    assert!(
+        String::from_utf8_lossy(&strict_pass.stderr).contains("regression:"),
+        "expected regression reason on stderr"
+    );
+
+    let tolerant_pass = Command::new(bin)
+        .args([
+            "--bench-live",
+            failing_suite_path.to_str().expect("utf8"),
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            base_path.to_str().expect("utf8"),
+            "--max-pass-at-1-drop",
+            "12.0",
+            "--max-pass-all-drop",
+            "12.0",
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run tolerant pass@1 drop check");
+    assert!(
+        tolerant_pass.status.success(),
+        "1/9 drop (~11.1pp) must pass --max-pass-at-1-drop 12.0: stderr={}",
+        String::from_utf8_lossy(&tolerant_pass.stderr)
+    );
+
     // 2. Run --bench-pack suites --trials 2 --out pack.md
     let pack_md = tmp.join("pack.md");
     let pack_out = Command::new(bin)
@@ -356,5 +444,58 @@ fn binary_bench_live_honors_cli_regression_thresholds_and_bench_pack_exits_zero(
     assert!(md_content.contains("realtime_bench_15.jsonl"));
     assert!(md_content.contains("skybench_core.jsonl"));
 
+    // 3. --bench-pack --live-mcp without JARVIS_MCP_URL must fail closed.
+    let no_mcp = Command::new(bin)
+        .env_remove("JARVIS_MCP_URL")
+        .args([
+            "--bench-pack",
+            suites_dir.to_str().expect("utf8"),
+            "--live-mcp",
+        ])
+        .output()
+        .expect("run --bench-pack --live-mcp without URL");
+    assert!(!no_mcp.status.success());
+    assert!(
+        String::from_utf8_lossy(&no_mcp.stderr).contains("JARVIS_MCP_URL"),
+        "expected JARVIS_MCP_URL error"
+    );
+
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn bench_pack_sanitizes_markdown_rejects_bad_trials_and_validates_threshold_upper_bound() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let suites_dir = manifest_dir.join("suites");
+
+    assert!(run_bench_pack_replay(&suites_dir, 0).await.is_err());
+    assert!(
+        run_bench_pack_replay(&suites_dir, MAX_BENCH_TRIALS + 1)
+            .await
+            .is_err()
+    );
+
+    let bad_pass1 = RegressionThresholds {
+        max_pass_at_1_drop_pp: 100.1,
+        ..Default::default()
+    };
+    assert!(bad_pass1.validate().is_err());
+    let bad_pass_all = RegressionThresholds {
+        max_pass_all_drop_pp: 150.0,
+        ..Default::default()
+    };
+    assert!(bad_pass_all.validate().is_err());
+
+    let mut pack = run_bench_pack_replay(&suites_dir, 1)
+        .await
+        .expect("run pack for sanitization test");
+    pack.pack_name = "evil|pack\x1b[31m<script>\u{202E}bad\nline`tick`".to_string();
+    pack.suites[0].suite_name = "suite|inject![img](http://x)".to_string();
+    let md = render_pack_markdown(&pack);
+    assert!(!md.contains('\x1b'));
+    assert!(!md.contains('\u{202E}'));
+    assert!(!md.contains("<script>"));
+    assert!(!md.contains("![img]"));
+    assert!(!md.contains("evil|pack"));
+    assert!(!md.contains("suite|inject"));
 }

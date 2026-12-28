@@ -161,7 +161,7 @@ fn main() -> ExitCode {
         let tasks = match load_external_bench_file(Path::new(&opts.suite_path)) {
             Ok(tasks) => tasks,
             Err(err) => {
-                eprintln!("bench-live failed: {err}");
+                eprintln!("bench-live failed: {}", sanitize_hud_text(&err.to_string()));
                 return ExitCode::FAILURE;
             }
         };
@@ -204,7 +204,7 @@ fn main() -> ExitCode {
                 )) {
                     Ok(report) => report,
                     Err(err) => {
-                        eprintln!("bench-live failed: {err}");
+                        eprintln!("bench-live failed: {}", sanitize_hud_text(&err));
                         return ExitCode::FAILURE;
                     }
                 }

@@ -475,26 +475,75 @@ pub fn load_external_bench_jsonl<R: BufRead>(
     load_external_bench_jsonl_with_byte_cap(reader, MAX_BENCH_FILE_BYTES)
 }
 
+#[cfg(unix)]
+pub(crate) const fn unix_no_follow_nonblock_flags() -> i32 {
+    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+    {
+        // O_NOFOLLOW (0o100_000 = 0x8000) | O_NONBLOCK (0o004_000 = 0x800)
+        0o100_000 | 0o004_000
+    }
+    #[cfg(all(
+        target_os = "linux",
+        not(any(target_arch = "aarch64", target_arch = "arm"))
+    ))]
+    {
+        // O_NOFOLLOW (0o400_000 = 0x20000) | O_NONBLOCK (0o004_000 = 0x800)
+        0o400_000 | 0o004_000
+    }
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    ))]
+    {
+        // O_NOFOLLOW (0x0100) | O_NONBLOCK (0x0004)
+        0x0100 | 0x0004
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd"
+    )))]
+    {
+        0
+    }
+}
+
 /// Load and validate external benchmark tasks from a regular JSONL file on disk.
 ///
 /// Rejects symlinks, FIFOs/named pipes, directories, and special devices before
-/// opening, re-validates `file.metadata()` on the open handle, and enforces
-/// cumulative [`MAX_BENCH_FILE_BYTES`] during streaming so post-open growth
-/// returns [`BenchLiveError::FileTooLarge`] rather than silently truncating.
+/// opening, opens with `O_NOFOLLOW | O_NONBLOCK` on Unix, verifies `(dev, ino)`
+/// and `file.metadata()` on the open handle, and enforces cumulative
+/// [`MAX_BENCH_FILE_BYTES`] during streaming so post-open growth returns
+/// [`BenchLiveError::FileTooLarge`] rather than silently truncating.
 pub fn load_external_bench_file(path: &Path) -> Result<Vec<ExternalBenchTask>, BenchLiveError> {
-    let symlink_meta =
+    let _pre_meta =
         std::fs::symlink_metadata(path).map_err(|err| BenchLiveError::Io(err.to_string()))?;
-    if symlink_meta.file_type().is_symlink() {
+    if _pre_meta.file_type().is_symlink() {
         return Err(BenchLiveError::Io(
             "symlinks are not allowed for benchmark suite files".to_string(),
         ));
     }
-    if !symlink_meta.file_type().is_file() {
+    if !_pre_meta.file_type().is_file() {
         return Err(BenchLiveError::Io(
             "benchmark suite path must be a regular file".to_string(),
         ));
     }
-    let file = File::open(path).map_err(|err| BenchLiveError::Io(err.to_string()))?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(unix_no_follow_nonblock_flags());
+    }
+    let file = open_opts
+        .open(path)
+        .map_err(|err| BenchLiveError::Io(err.to_string()))?;
     let open_meta = file
         .metadata()
         .map_err(|err| BenchLiveError::Io(err.to_string()))?;
@@ -502,6 +551,15 @@ pub fn load_external_bench_file(path: &Path) -> Result<Vec<ExternalBenchTask>, B
         return Err(BenchLiveError::Io(
             "opened benchmark suite descriptor is not a regular file".to_string(),
         ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if open_meta.dev() != _pre_meta.dev() || open_meta.ino() != _pre_meta.ino() {
+            return Err(BenchLiveError::Io(
+                "benchmark suite file changed during open".to_string(),
+            ));
+        }
     }
     if open_meta.len() > MAX_BENCH_FILE_BYTES {
         return Err(BenchLiveError::FileTooLarge {
@@ -846,12 +904,24 @@ pub async fn run_external_bench_suite(
     tasks: &[ExternalBenchTask],
     trials: u8,
 ) -> LiveBenchReport {
-    run_external_bench_suite_with_transport(
+    run_external_bench_suite_with_latencies(suite_name, tasks, trials)
+        .await
+        .0
+}
+
+pub(crate) async fn run_external_bench_suite_with_latencies(
+    suite_name: impl Into<String>,
+    tasks: &[ExternalBenchTask],
+    trials: u8,
+) -> (LiveBenchReport, Vec<u64>) {
+    run_external_bench_suite_with_planners_and_masks(
         suite_name,
         BenchExecutionMode::Replay,
         tasks,
         trials,
         || LiveBenchReplayTransport,
+        BenchPlanners::noop(),
+        &[],
     )
     .await
 }
@@ -889,6 +959,17 @@ pub async fn run_external_bench_suite_live_3layer(
     trials: u8,
     planner_cfg: &BenchLivePlannerConfig,
 ) -> Result<LiveBenchReport, String> {
+    run_external_bench_suite_live_3layer_with_latencies(suite_name, tasks, trials, planner_cfg)
+        .await
+        .map(|(report, _)| report)
+}
+
+pub(crate) async fn run_external_bench_suite_live_3layer_with_latencies(
+    suite_name: impl Into<String>,
+    tasks: &[ExternalBenchTask],
+    trials: u8,
+    planner_cfg: &BenchLivePlannerConfig,
+) -> Result<(LiveBenchReport, Vec<u64>), String> {
     let mcp_url = planner_cfg
         .endpoint
         .mcp_url
@@ -1007,7 +1088,7 @@ pub async fn run_external_bench_suite_live_3layer(
         (Arc::new(NoopL3BatchPlanner), false)
     };
 
-    let report = run_external_bench_suite_with_planners_and_masks(
+    let (report, latencies) = run_external_bench_suite_with_planners_and_masks(
         suite_name,
         BenchExecutionMode::LiveMcp,
         tasks,
@@ -1022,7 +1103,7 @@ pub async fn run_external_bench_suite_live_3layer(
         &merged_masks,
     )
     .await;
-    Ok(report)
+    Ok((report, latencies))
 }
 
 /// Execute all tasks in `tasks` for `trials` independent runs through
@@ -1075,6 +1156,7 @@ where
         &[],
     )
     .await
+    .0
 }
 
 async fn run_external_bench_suite_with_planners_and_masks<T, F>(
@@ -1085,7 +1167,7 @@ async fn run_external_bench_suite_with_planners_and_masks<T, F>(
     mut make_transport: F,
     planners: BenchPlanners,
     custom_mask_patterns: &[String],
-) -> LiveBenchReport
+) -> (LiveBenchReport, Vec<u64>)
 where
     T: McpTransport + Send + Sync + 'static,
     F: FnMut() -> T,
@@ -1189,7 +1271,7 @@ where
         (pass_all_count as f64 / total_tasks as f64) * 100.0
     };
 
-    LiveBenchReport {
+    let report = LiveBenchReport {
         suite_name: suite_name.into(),
         execution_mode,
         trials,
@@ -1214,7 +1296,8 @@ where
             pass_all_delta_vs_flashcua: pass_all_pct - FLASHCUA_BASELINE_PASS_3_PCT,
         },
         results,
-    }
+    };
+    (report, all_latencies)
 }
 
 fn build_breakdown_rows<F>(
