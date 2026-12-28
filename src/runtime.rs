@@ -946,7 +946,8 @@ fn try_parse_trend_common_flag(
                 return Err(CliError("duplicate --format flag".to_string()));
             }
             let raw = next_flag_value(args, idx, "--format")?;
-            let fmt = BenchReportFormat::parse(raw).map_err(CliError)?;
+            let fmt =
+                BenchReportFormat::parse(raw).map_err(|err| CliError(sanitize_hud_text(&err)))?;
             common.report_format = Some(fmt);
             Ok(true)
         }
@@ -1108,6 +1109,12 @@ fn parse_bench_trend_dir_flags(args: &[String]) -> Result<BenchTrendDirCliOption
 
     while idx < args.len() {
         let arg = args[idx].as_str();
+        if !arg.starts_with('-') {
+            return Err(CliError(format!(
+                "unexpected positional argument in --bench-trend-dir: {}",
+                sanitize_hud_text(arg)
+            )));
+        }
         if arg == "--last" {
             if last.is_some() {
                 return Err(CliError("duplicate --last flag".to_string()));

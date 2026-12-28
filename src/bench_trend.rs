@@ -13,7 +13,8 @@ use crate::bench_live::{
     write_atomic_export_file,
 };
 use crate::bench_pack::{
-    BenchArtifactKind, BenchPackReport, parse_and_classify_bench_artifact, validate_pack_invariants,
+    BenchArtifactKind, BenchPackReport, parse_and_classify_bench_artifact, validate_dir_path,
+    validate_pack_invariants,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -88,22 +89,11 @@ pub fn discover_trend_report_files(
             "--last must be between 2 and {MAX_TREND_REPORTS} (got {n})"
         )));
     }
-    let meta = std::fs::symlink_metadata(dir)
-        .map_err(|err| BenchDiffError::Io(format!("cannot stat trend dir: {err}")))?;
-    if meta.file_type().is_symlink() {
-        return Err(BenchDiffError::Io(
-            "trend report directory must not be a symlink".to_string(),
-        ));
-    }
-    if !meta.is_dir() {
-        return Err(BenchDiffError::Io(
-            "trend report path must be a directory".to_string(),
-        ));
-    }
+    validate_dir_path(dir, "trend").map_err(BenchDiffError::InvalidPath)?;
 
     let entries = std::fs::read_dir(dir)
         .map_err(|err| BenchDiffError::Io(format!("cannot read trend dir: {err}")))?;
-    let mut json_files: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    let mut json_files: Vec<(String, PathBuf)> = Vec::new();
     let mut scanned = 0usize;
     for entry_res in entries {
         scanned = scanned.saturating_add(1);
@@ -115,7 +105,7 @@ pub fn discover_trend_report_files(
         let entry = entry_res
             .map_err(|err| BenchDiffError::Io(format!("cannot read trend dir entry: {err}")))?;
         let path = entry.path();
-        let file_name = entry.file_name();
+        let file_name = entry.file_name().to_string_lossy().into_owned();
         let is_json = path
             .extension()
             .and_then(|ext| ext.to_str())
@@ -126,17 +116,24 @@ pub fn discover_trend_report_files(
         let entry_meta = std::fs::symlink_metadata(&path)
             .map_err(|err| BenchDiffError::Io(format!("cannot stat trend file: {err}")))?;
         if entry_meta.file_type().is_symlink() {
-            return Err(BenchDiffError::Io(
+            return Err(BenchDiffError::InvalidPath(
                 "trend report directory contains a symlinked .json file".to_string(),
             ));
         }
         if !entry_meta.is_file() {
-            continue;
+            return Err(BenchDiffError::InvalidPath(format!(
+                "trend report entry '{file_name}' is not a regular file"
+            )));
         }
         json_files.push((file_name, path));
     }
 
-    json_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    json_files.sort_by(|a, b| {
+        a.0.to_ascii_lowercase()
+            .cmp(&b.0.to_ascii_lowercase())
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     let mut paths: Vec<PathBuf> = json_files.into_iter().map(|(_, p)| p).collect();
     if let Some(n) = last
         && paths.len() > n
@@ -183,7 +180,7 @@ pub fn evaluate_bench_trend_gates(
         && report.pass_at_1_delta_pp < -(limit + TREND_FLOAT_EPS)
     {
         violations.push(format!(
-            "Pass@1 dropped {:+.1}pp across {} runs (max allowed drop -{limit:.1}pp)",
+            "Pass@1 dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
             report.pass_at_1_delta_pp, report.run_count
         ));
     }
@@ -191,7 +188,7 @@ pub fn evaluate_bench_trend_gates(
         && report.pass_all_delta_pp < -(limit + TREND_FLOAT_EPS)
     {
         violations.push(format!(
-            "Pass^{} dropped {:+.1}pp across {} runs (max allowed drop -{limit:.1}pp)",
+            "Pass^{} dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
             report.trials, report.pass_all_delta_pp, report.run_count
         ));
     }

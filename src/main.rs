@@ -223,7 +223,7 @@ fn run_bench_trend_command(
         }
     };
     if let Some(out) = out_path {
-        let out_fmt = infer_diff_export_format(out, report_format);
+        let out_fmt = infer_export_format(out, report_format);
         if let Err(err) = export_bench_trend_report(&trend, Path::new(out), out_fmt) {
             eprintln!(
                 "bench-trend export failed: {}",
