@@ -245,6 +245,7 @@ async fn compare_bench_pack_reports_tracks_regressions_suite_changes_and_sanitiz
     current.p95_latency_us = 250;
     current.total_vision_tokens = current.suites.iter().map(|s| s.total_vision_tokens).sum();
     current.total_transport_errors = current.suites.iter().map(|s| s.transport_errors).sum();
+    current.category_breakdown.clear();
     current.suites[1].suite_name = "new_suite|evil\x1b[31m<script>\u{202E}".to_string();
 
     let diff = compare_bench_pack_reports(
@@ -450,6 +451,7 @@ async fn pack_invariants_reject_inconsistent_counts_disjoint_packs_and_catch_mas
         (masked_base.overall_pass_at_1_count as f64 / masked_base.total_tasks as f64) * 100.0;
     masked_base.overall_pass_all_pct =
         (masked_base.overall_pass_all_count as f64 / masked_base.total_tasks as f64) * 100.0;
+    masked_base.category_breakdown.clear();
 
     let mut masked_curr = base.clone();
     masked_curr.suites[0].pass_at_1_count = masked_curr.suites[0].pass_at_1_count.saturating_sub(1);
@@ -469,6 +471,7 @@ async fn pack_invariants_reject_inconsistent_counts_disjoint_packs_and_catch_mas
         (masked_curr.overall_pass_at_1_count as f64 / masked_curr.total_tasks as f64) * 100.0;
     masked_curr.overall_pass_all_pct =
         (masked_curr.overall_pass_all_count as f64 / masked_curr.total_tasks as f64) * 100.0;
+    masked_curr.category_breakdown.clear();
 
     let masked_diff =
         compare_bench_pack_reports(&masked_base, &masked_curr, &RegressionThresholds::default())

@@ -87,17 +87,6 @@ impl BenchTaskFilter {
     /// Validate filter invariants fail-closed.
     pub fn validate(&self) -> Result<(), String> {
         if let Some(prefix) = self.task_id_prefix.as_deref() {
-            if prefix.trim().is_empty() {
-                return Err("--task-id prefix cannot be empty".to_string());
-            }
-            if prefix.len() > MAX_TASK_ID_FILTER_BYTES {
-                return Err(format!(
-                    "--task-id prefix exceeds maximum length of {MAX_TASK_ID_FILTER_BYTES} bytes"
-                ));
-            }
-            if prefix.starts_with('-') {
-                return Err(format!("invalid --task-id prefix: {prefix}"));
-            }
             if prefix
                 .chars()
                 .any(|c| c.is_control() || is_invisible_or_bidi(c))
@@ -105,6 +94,25 @@ impl BenchTaskFilter {
                 return Err(
                     "--task-id prefix cannot contain control or invisible characters".to_string(),
                 );
+            }
+            if prefix.trim().is_empty() {
+                return Err("--task-id prefix cannot be empty".to_string());
+            }
+            if prefix != prefix.trim() {
+                return Err(
+                    "--task-id prefix cannot contain leading or trailing whitespace".to_string(),
+                );
+            }
+            if prefix.len() > MAX_TASK_ID_FILTER_BYTES {
+                return Err(format!(
+                    "--task-id prefix exceeds maximum length of {MAX_TASK_ID_FILTER_BYTES} bytes"
+                ));
+            }
+            if prefix.starts_with('-') {
+                return Err(format!(
+                    "invalid --task-id prefix: {}",
+                    sanitize_hud_text(prefix)
+                ));
             }
         }
         Ok(())
@@ -1494,7 +1502,7 @@ where
     rows
 }
 
-fn is_invisible_or_bidi(ch: char) -> bool {
+pub(crate) fn is_invisible_or_bidi(ch: char) -> bool {
     matches!(
         ch,
         '\u{061C}'

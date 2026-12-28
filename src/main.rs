@@ -122,7 +122,7 @@ fn main() -> ExitCode {
     let command = match parse_cli_args(&args) {
         Ok(cmd) => cmd,
         Err(err) => {
-            eprintln!("invalid arguments: {err}");
+            eprintln!("invalid arguments: {}", sanitize_hud_text(&err.to_string()));
             return ExitCode::FAILURE;
         }
     };
@@ -442,7 +442,7 @@ fn main() -> ExitCode {
             print!("{}", render_pack_markdown(&pack));
         } else {
             println!(
-                "{} [{}]: suites={} tasks={} pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={}",
+                "{} [{}]: suites={} tasks={} pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={} l1={} l2={} l2_enabled={} l3={} l3_enabled={} l3_escalated={}",
                 sanitize_hud_text(&pack.pack_name),
                 pack.execution_mode.as_str(),
                 pack.suite_count,
@@ -460,6 +460,12 @@ fn main() -> ExitCode {
                 pack.total_safety_blocks,
                 pack.total_mid_task_steers,
                 pack.total_transport_errors,
+                pack.layer_telemetry.l1_reflex_executed,
+                pack.layer_telemetry.l2_ril_executed,
+                pack.layer_telemetry.l2_enabled,
+                pack.layer_telemetry.l3_batch_executed,
+                pack.layer_telemetry.l3_enabled,
+                pack.layer_telemetry.escalated_l3_unhandled,
             );
         }
         if let Some(diff) = baseline_diff.as_ref() {

@@ -14,9 +14,9 @@ use crate::bench_diff::{
 use crate::bench_live::{
     BenchBreakdownRow, BenchExecutionMode, BenchLayerTelemetry, BenchLivePlannerConfig,
     BenchReportFormat, BenchTaskFilter, ExternalBenchTask, Live3LayerBenchSession, LiveBenchReport,
-    LiveBenchTaskResult, MAX_BENCH_TRIALS, build_breakdown_rows, load_external_bench_file,
-    percentile_us, run_external_bench_suite_with_latencies, sanitize_markdown_cell,
-    write_atomic_export_file,
+    LiveBenchTaskResult, MAX_BENCH_TRIALS, build_breakdown_rows, is_invisible_or_bidi,
+    load_external_bench_file, percentile_us, run_external_bench_suite_with_latencies,
+    sanitize_markdown_cell, write_atomic_export_file,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -28,6 +28,9 @@ pub const MAX_PACK_SUITES: usize = 32;
 
 /// Hard cap on total directory entries scanned inside a pack directory.
 pub const MAX_PACK_DIR_ENTRIES: usize = 1_024;
+
+/// Hard cap on category breakdown rows accepted in a [`BenchPackReport`].
+pub const MAX_PACK_CATEGORY_BREAKDOWN: usize = 32;
 
 /// Floating-point comparison tolerance preventing IEEE-754 boundary false positives.
 const FLOAT_EPS: f64 = 1e-9;
@@ -521,6 +524,7 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
     let mut sum_safety = 0u64;
     let mut sum_steers = 0u64;
     let mut sum_transport = 0u64;
+    let mut expected_layer = BenchLayerTelemetry::default();
     for suite in &pack.suites {
         validate_report_invariants(suite, label)?;
         if suite.trials != pack.trials {
@@ -544,6 +548,20 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
         sum_safety = sum_safety.saturating_add(suite.safety_blocks);
         sum_steers = sum_steers.saturating_add(suite.mid_task_steers);
         sum_transport = sum_transport.saturating_add(suite.transport_errors);
+        expected_layer.l2_enabled |= suite.layer_telemetry.l2_enabled;
+        expected_layer.l3_enabled |= suite.layer_telemetry.l3_enabled;
+        expected_layer.l1_reflex_executed = expected_layer
+            .l1_reflex_executed
+            .saturating_add(suite.layer_telemetry.l1_reflex_executed);
+        expected_layer.l2_ril_executed = expected_layer
+            .l2_ril_executed
+            .saturating_add(suite.layer_telemetry.l2_ril_executed);
+        expected_layer.l3_batch_executed = expected_layer
+            .l3_batch_executed
+            .saturating_add(suite.layer_telemetry.l3_batch_executed);
+        expected_layer.escalated_l3_unhandled = expected_layer
+            .escalated_l3_unhandled
+            .saturating_add(suite.layer_telemetry.escalated_l3_unhandled);
     }
     if sum_tasks != pack.total_tasks {
         return Err(BenchDiffError::InvalidReport(format!(
@@ -607,13 +625,34 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
             pack.overall_pass_all_pct
         )));
     }
+    if pack.layer_telemetry != BenchLayerTelemetry::default()
+        && pack.layer_telemetry != expected_layer
+    {
+        return Err(BenchDiffError::InvalidReport(format!(
+            "{label} pack report layer_telemetry does not match sum of suite layer_telemetry"
+        )));
+    }
     if !pack.category_breakdown.is_empty() {
+        if pack.category_breakdown.len() > MAX_PACK_CATEGORY_BREAKDOWN {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown exceeds maximum limit of {MAX_PACK_CATEGORY_BREAKDOWN} rows"
+            )));
+        }
         let mut cat_sum_tasks = 0usize;
+        let mut cat_sum_pass_at_1 = 0usize;
+        let mut cat_sum_pass_all = 0usize;
+        let mut cat_sum_vision = 0u64;
         let mut seen_cats = HashSet::with_capacity(pack.category_breakdown.len());
         for row in &pack.category_breakdown {
-            if row.label.trim().is_empty() {
+            if row.label.trim().is_empty()
+                || row.label != row.label.trim()
+                || row
+                    .label
+                    .chars()
+                    .any(|c| c.is_control() || is_invisible_or_bidi(c))
+            {
                 return Err(BenchDiffError::InvalidReport(format!(
-                    "{label} pack category_breakdown row has empty label"
+                    "{label} pack category_breakdown row has invalid label"
                 )));
             }
             if !seen_cats.insert(row.label.as_str()) {
@@ -622,7 +661,8 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
                     sanitize_markdown_cell(&row.label)
                 )));
             }
-            if row.pass_at_1_count > row.total_tasks
+            if row.total_tasks == 0
+                || row.pass_at_1_count > row.total_tasks
                 || row.pass_all_count > row.pass_at_1_count
                 || row.p50_latency_us > row.p95_latency_us
                 || !row.pass_at_1_pct.is_finite()
@@ -635,12 +675,43 @@ fn validate_pack_invariants(pack: &BenchPackReport, label: &str) -> Result<(), B
                     sanitize_markdown_cell(&row.label)
                 )));
             }
+            let expected_row_p1 = (row.pass_at_1_count as f64 / row.total_tasks as f64) * 100.0;
+            let expected_row_pall = (row.pass_all_count as f64 / row.total_tasks as f64) * 100.0;
+            if (row.pass_at_1_pct - expected_row_p1).abs() > FLOAT_EPS
+                || (row.pass_all_pct - expected_row_pall).abs() > FLOAT_EPS
+            {
+                return Err(BenchDiffError::InvalidReport(format!(
+                    "{label} pack category_breakdown row '{}' percentage does not match count/total",
+                    sanitize_markdown_cell(&row.label)
+                )));
+            }
             cat_sum_tasks = cat_sum_tasks.saturating_add(row.total_tasks);
+            cat_sum_pass_at_1 = cat_sum_pass_at_1.saturating_add(row.pass_at_1_count);
+            cat_sum_pass_all = cat_sum_pass_all.saturating_add(row.pass_all_count);
+            cat_sum_vision = cat_sum_vision.saturating_add(row.vision_tokens);
         }
         if cat_sum_tasks != pack.total_tasks {
             return Err(BenchDiffError::InvalidReport(format!(
                 "{label} pack category_breakdown task sum ({cat_sum_tasks}) does not match total_tasks ({})",
                 pack.total_tasks
+            )));
+        }
+        if cat_sum_pass_at_1 != pack.overall_pass_at_1_count {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown pass_at_1 sum ({cat_sum_pass_at_1}) does not match overall_pass_at_1_count ({})",
+                pack.overall_pass_at_1_count
+            )));
+        }
+        if cat_sum_pass_all != pack.overall_pass_all_count {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown pass_all sum ({cat_sum_pass_all}) does not match overall_pass_all_count ({})",
+                pack.overall_pass_all_count
+            )));
+        }
+        if cat_sum_vision != pack.total_vision_tokens {
+            return Err(BenchDiffError::InvalidReport(format!(
+                "{label} pack category_breakdown vision_tokens sum ({cat_sum_vision}) does not match total_vision_tokens ({})",
+                pack.total_vision_tokens
             )));
         }
     }

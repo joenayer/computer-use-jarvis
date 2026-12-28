@@ -1,9 +1,11 @@
 use computer_use_jarvis::bench::BenchCategory;
 use computer_use_jarvis::bench_live::{
-    BenchTaskFilter, filter_external_bench_tasks, load_external_bench_file, parse_bench_category,
+    BenchBreakdownRow, BenchLivePlannerConfig, BenchReportFormat, BenchTaskFilter, LiveBenchReport,
+    filter_external_bench_tasks, load_external_bench_file, parse_bench_category,
 };
 use computer_use_jarvis::bench_pack::{
-    BenchPackReport, export_bench_pack_report, load_bench_pack_report_file, render_pack_markdown,
+    BenchPackReport, MAX_PACK_CATEGORY_BREAKDOWN, export_bench_pack_report,
+    load_bench_pack_report_file, render_pack_markdown, run_bench_pack_live_3layer_filtered,
     run_bench_pack_replay, run_bench_pack_replay_filtered,
 };
 use computer_use_jarvis::runtime::{CliCommand, parse_cli_args};
@@ -82,15 +84,32 @@ fn cli_parses_category_and_task_id_filters_and_rejects_invalid_or_duplicate() {
         ],
         vec!["--bench-pack", "suites", "--task-id", "a", "--task-id", "b"],
         vec!["--bench-pack", "suites", "--task-id", ""],
+        vec!["--bench-pack", "suites", "--task-id", "   "],
+        vec!["--bench-pack", "suites", "--task-id", " rb15-"],
+        vec!["--bench-pack", "suites", "--task-id", "rb15- "],
         vec!["--bench-pack", "suites", "--task-id", "--bad"],
+        vec!["--bench-pack", "suites", "--task-id", "-\x1b[31mFAKE"],
         vec!["--bench-pack", "suites", "--task-id", "bad\x1b[31m"],
+        vec!["--bench-pack", "suites", "--task-id", "bad\u{202E}id"],
         vec!["--bench-pack", "suites", "--task-id", &long_prefix],
+        vec!["--bench-pack", "suites", "--category"],
+        vec!["--bench-pack", "suites", "--task-id"],
     ] {
         assert!(
             parse_cli_args(&s(&bad)).is_err(),
             "invalid filter flag must fail: {bad:?}"
         );
     }
+    // Control/ANSI sequence combined with leading '-' must never leak raw ESC in error message.
+    let err = parse_cli_args(&s(&[
+        "--bench-pack",
+        "suites",
+        "--task-id",
+        "-\x1b[31mFAKE\u{202E}",
+    ]))
+    .expect_err("leading dash + ANSI must fail");
+    assert!(!err.to_string().contains('\x1b'));
+    assert!(!err.to_string().contains('\u{202E}'));
 }
 
 #[test]
@@ -121,6 +140,22 @@ fn filter_external_bench_tasks_filters_by_category_and_prefix_and_fails_closed_o
     .expect("filter prefix");
     assert_eq!(prefix_only.len(), 6);
     assert!(prefix_only.iter().all(|t| t.id.starts_with("rb15-work-")));
+
+    // Positive combined category + task_id_prefix match.
+    let combined = filter_external_bench_tasks(
+        &tasks,
+        &BenchTaskFilter {
+            category: Some(BenchCategory::Work),
+            task_id_prefix: Some("rb15-work-scroll".to_string()),
+        },
+    )
+    .expect("filter combined category + prefix");
+    assert_eq!(combined.len(), 2);
+    assert!(
+        combined
+            .iter()
+            .all(|t| t.category == BenchCategory::Work && t.id.starts_with("rb15-work-scroll"))
+    );
 
     // Empty match must fail closed.
     assert!(
@@ -171,20 +206,82 @@ async fn bench_pack_aggregates_layer_telemetry_category_breakdown_and_renders_ma
     assert_eq!(loaded.total_tasks, 24);
     assert!(loaded.category_breakdown.is_empty());
 
-    // Tampered category_breakdown with wrong task sum must fail closed.
-    let mut bad_pack = pack.clone();
-    bad_pack.category_breakdown[0].total_tasks += 1;
-    let bad_path = tmp.join("bad_cat.json");
-    export_bench_pack_report(
-        &bad_pack,
-        &bad_path,
-        computer_use_jarvis::bench_live::BenchReportFormat::Json,
-    )
-    .expect("export bad");
-    assert!(
-        load_bench_pack_report_file(&bad_path).is_err(),
-        "tampered category_breakdown task sum must fail closed"
-    );
+    // Tampered category_breakdown & layer_telemetry invariants must fail closed.
+    let check_rejected = |mutated: &BenchPackReport, tag: &str| {
+        let p = tmp.join(format!("bad-{tag}.json"));
+        export_bench_pack_report(mutated, &p, BenchReportFormat::Json).expect("export mutated");
+        assert!(
+            load_bench_pack_report_file(&p).is_err(),
+            "tampered pack ({tag}) must fail closed"
+        );
+    };
+
+    let mut bad_sum = pack.clone();
+    bad_sum.category_breakdown[0].total_tasks += 1;
+    check_rejected(&bad_sum, "task-sum");
+
+    let mut bad_pct = pack.clone();
+    bad_pct.category_breakdown[0].pass_at_1_pct = 50.0;
+    check_rejected(&bad_pct, "pct-mismatch");
+
+    let mut bad_empty_label = pack.clone();
+    bad_empty_label.category_breakdown[0].label = "   ".to_string();
+    check_rejected(&bad_empty_label, "empty-label");
+
+    let mut bad_bidi_label = pack.clone();
+    bad_bidi_label.category_breakdown[0].label = "Work\u{202E}".to_string();
+    check_rejected(&bad_bidi_label, "bidi-label");
+
+    let mut bad_dup_cat = pack.clone();
+    let dup_label = bad_dup_cat.category_breakdown[0].label.clone();
+    bad_dup_cat.category_breakdown[1].label = dup_label;
+    check_rejected(&bad_dup_cat, "dup-cat");
+
+    let mut bad_zero_row = pack.clone();
+    bad_zero_row.category_breakdown.push(BenchBreakdownRow {
+        label: "Phantom".to_string(),
+        total_tasks: 0,
+        pass_at_1_count: 0,
+        pass_at_1_pct: 0.0,
+        pass_all_count: 0,
+        pass_all_pct: 0.0,
+        p50_latency_us: 0,
+        p95_latency_us: 0,
+        vision_tokens: 0,
+    });
+    check_rejected(&bad_zero_row, "zero-tasks-row");
+
+    let mut bad_p50_gt_p95 = pack.clone();
+    bad_p50_gt_p95.category_breakdown[0].p50_latency_us =
+        bad_p50_gt_p95.category_breakdown[0].p95_latency_us + 10;
+    check_rejected(&bad_p50_gt_p95, "p50-gt-p95");
+
+    let mut bad_vision_sum = pack.clone();
+    bad_vision_sum.category_breakdown[0].vision_tokens += 5;
+    check_rejected(&bad_vision_sum, "vision-sum");
+
+    let mut bad_layer = pack.clone();
+    bad_layer.layer_telemetry.l1_reflex_executed += 1;
+    check_rejected(&bad_layer, "layer-telemetry-sum");
+
+    let mut bad_too_many_cats = pack.clone();
+    for i in 0..=MAX_PACK_CATEGORY_BREAKDOWN {
+        bad_too_many_cats
+            .category_breakdown
+            .push(BenchBreakdownRow {
+                label: format!("Extra{i}"),
+                total_tasks: 1,
+                pass_at_1_count: 1,
+                pass_at_1_pct: 100.0,
+                pass_all_count: 1,
+                pass_all_pct: 100.0,
+                p50_latency_us: 1,
+                p95_latency_us: 1,
+                vision_tokens: 0,
+            });
+    }
+    check_rejected(&bad_too_many_cats, "too-many-cats");
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -221,6 +318,23 @@ async fn run_bench_pack_replay_filtered_and_binary_cli_enforce_filters() {
         .is_err()
     );
 
+    // run_bench_pack_live_3layer_filtered must fail closed on unmatched filter BEFORE connecting.
+    let live_err = run_bench_pack_live_3layer_filtered(
+        &suites_dir,
+        1,
+        &BenchLivePlannerConfig::default(),
+        &BenchTaskFilter {
+            category: None,
+            task_id_prefix: Some("no-such-prefix-xyz".to_string()),
+        },
+    )
+    .await
+    .expect_err("live filtered pack must fail pre-connect on 0 matches");
+    assert!(
+        live_err.contains("matched 0 tasks"),
+        "expected pre-connect filter error, got: {live_err}"
+    );
+
     // Binary CLI E2E: filtered --bench-pack --json succeeds and contains only Safety tasks.
     let bin = env!("CARGO_BIN_EXE_computer-use-jarvis");
     let ok_out = Command::new(bin)
@@ -246,6 +360,85 @@ async fn run_bench_pack_replay_filtered_and_binary_cli_enforce_filters() {
     assert_eq!(parsed.category_breakdown.len(), 1);
     assert_eq!(parsed.category_breakdown[0].label, "Safety");
 
+    // Binary CLI E2E: default text summary includes layer_telemetry (l1=..., l2_enabled=...).
+    let text_out = Command::new(bin)
+        .args([
+            "--bench-pack",
+            suites_dir.to_str().expect("utf8"),
+            "--category",
+            "Safety",
+            "--trials",
+            "2",
+            "--replay",
+        ])
+        .output()
+        .expect("run filtered bench-pack text");
+    assert!(text_out.status.success());
+    let text_stdout = String::from_utf8_lossy(&text_out.stdout);
+    assert!(text_stdout.contains("l1="));
+    assert!(text_stdout.contains("l2_enabled="));
+    assert!(text_stdout.contains("l3_escalated="));
+
+    // Binary CLI E2E: filtered --bench-pack with --compare-baseline + --fail-on-regression passes.
+    let tmp = unique_temp_dir("filtered-baseline");
+    let baseline_path = tmp.join("safety_baseline.json");
+    export_bench_pack_report(&parsed, &baseline_path, BenchReportFormat::Json)
+        .expect("export filtered baseline");
+    let diff_out = Command::new(bin)
+        .args([
+            "--bench-pack",
+            suites_dir.to_str().expect("utf8"),
+            "--category",
+            "Safety",
+            "--trials",
+            "2",
+            "--replay",
+            "--compare-baseline",
+            baseline_path.to_str().expect("utf8"),
+            "--fail-on-regression",
+        ])
+        .output()
+        .expect("run filtered bench-pack baseline diff");
+    assert!(
+        diff_out.status.success(),
+        "filtered bench-pack baseline diff failed: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&diff_out.stdout).contains("pack-baseline-diff [PASS]"));
+    let _ = std::fs::remove_dir_all(&tmp);
+
+    // Binary CLI E2E: filtered --bench-live success path returns only matching tasks.
+    let rt15 = manifest_dir.join("suites/realtime_bench_15.jsonl");
+    let live_ok = Command::new(bin)
+        .args([
+            "--bench-live",
+            rt15.to_str().expect("utf8"),
+            "--category",
+            "Work",
+            "--task-id",
+            "rb15-work-scroll",
+            "--trials",
+            "1",
+            "--replay",
+            "--json",
+        ])
+        .output()
+        .expect("run filtered bench-live success");
+    assert!(
+        live_ok.status.success(),
+        "filtered bench-live failed: {}",
+        String::from_utf8_lossy(&live_ok.stderr)
+    );
+    let live_report: LiveBenchReport =
+        serde_json::from_slice(&live_ok.stdout).expect("parse filtered bench-live json");
+    assert_eq!(live_report.total_tasks, 2);
+    assert!(
+        live_report
+            .results
+            .iter()
+            .all(|r| r.id.starts_with("rb15-work-scroll"))
+    );
+
     // Binary CLI E2E: empty match on --bench-live fails closed.
     let skybench = manifest_dir.join("suites/skybench_core.jsonl");
     let bad_out = Command::new(bin)
@@ -264,4 +457,18 @@ async fn run_bench_pack_replay_filtered_and_binary_cli_enforce_filters() {
         !bad_out.status.success(),
         "unmatched filter must fail closed"
     );
+
+    // Binary CLI E2E: ANSI sequence in invalid CLI arg is sanitized on stderr.
+    let ansi_out = Command::new(bin)
+        .args([
+            "--bench-pack",
+            suites_dir.to_str().expect("utf8"),
+            "--task-id",
+            "-\x1b[31mBAD",
+        ])
+        .output()
+        .expect("run ansi bad arg");
+    assert!(!ansi_out.status.success());
+    let ansi_stderr = String::from_utf8_lossy(&ansi_out.stderr);
+    assert!(!ansi_stderr.contains('\x1b'));
 }
