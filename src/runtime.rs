@@ -211,6 +211,8 @@ fn parse_bench_common_flags(
     let mut pass_all_drop_set = false;
     let mut category_pass_at_1_drop_set = false;
     let mut category_pass_all_drop_set = false;
+    let mut category_p95_ratio_set = false;
+    let mut category_vision_increase_set = false;
     let mut fail_on_removed_category_set = false;
     let mut fail_on_removed_suite_set = false;
     let mut fail_on_removed_task_set = false;
@@ -390,6 +392,43 @@ fn parse_bench_common_flags(
                 opts.thresholds.max_category_pass_all_drop_pp = Some(val);
                 category_pass_all_drop_set = true;
             }
+            "--max-category-p95-ratio" => {
+                if category_p95_ratio_set {
+                    return Err(CliError(
+                        "duplicate --max-category-p95-ratio flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-category-p95-ratio")?;
+                let val: f64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-category-p95-ratio value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                if !val.is_finite() || val < 1.0 {
+                    return Err(CliError(
+                        "--max-category-p95-ratio must be finite and >= 1.0".to_string(),
+                    ));
+                }
+                opts.thresholds.max_category_p95_latency_ratio = Some(val);
+                category_p95_ratio_set = true;
+            }
+            "--max-category-vision-increase" => {
+                if category_vision_increase_set {
+                    return Err(CliError(
+                        "duplicate --max-category-vision-increase flag".to_string(),
+                    ));
+                }
+                let raw = next_flag_value(args, &mut idx, "--max-category-vision-increase")?;
+                let val: u64 = raw.parse().map_err(|_| {
+                    CliError(format!(
+                        "invalid --max-category-vision-increase value: {}",
+                        sanitize_hud_text(raw)
+                    ))
+                })?;
+                opts.thresholds.max_category_vision_token_increase = Some(val);
+                category_vision_increase_set = true;
+            }
             "--fail-on-removed-category" => {
                 if fail_on_removed_category_set {
                     return Err(CliError(
@@ -502,6 +541,8 @@ fn parse_bench_common_flags(
         || pass_all_drop_set
         || category_pass_at_1_drop_set
         || category_pass_all_drop_set
+        || category_p95_ratio_set
+        || category_vision_increase_set
         || fail_on_removed_category_set
         || fail_on_removed_suite_set
         || fail_on_removed_task_set
