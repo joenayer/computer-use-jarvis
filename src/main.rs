@@ -1,8 +1,11 @@
 use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
+use jarvis_audio_stt::capture::detect_default_input_backend;
 use jarvis_audio_stt::{ModelPaths, ModelProfile};
 use jarvis_context_router_mcp::{McpEndpointConfig, RouteDecision, route_input};
+use jarvis_hotkey_abort::global_hotkey::detect_hotkey_backend;
+use jarvis_hud_overlay::surface::detect_overlay_platform;
 use jarvis_hud_overlay::{ConsoleHudSink, HudSink, HudState, LatencyTelemetry};
 use std::process::ExitCode;
 use std::time::Instant;
@@ -102,6 +105,9 @@ fn main() -> ExitCode {
                 .map(|m| m.models_dir.display().to_string())
                 .unwrap_or_else(|| "<unset: JARVIS_MODELS_DIR>".to_string())
         );
+        println!("audio_backend={}", detect_default_input_backend().as_str());
+        println!("hotkey_backend={}", detect_hotkey_backend().as_str());
+        println!("hud_platform={}", detect_overlay_platform().as_str());
         return ExitCode::SUCCESS;
     }
 

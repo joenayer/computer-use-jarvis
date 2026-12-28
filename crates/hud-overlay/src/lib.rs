@@ -1,6 +1,7 @@
 //! Cross-platform HUD state machine, auto-dodge planner, visible stop-state receipts, and latency telemetry renderer.
 
 pub mod dodge;
+pub mod surface;
 
 use serde::{Deserialize, Serialize};
 

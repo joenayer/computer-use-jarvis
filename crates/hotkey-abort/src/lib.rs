@@ -1,5 +1,7 @@
 //! Push-to-talk lifecycle and double-Esc instant abort kill switch.
 
+pub mod global_hotkey;
+
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};

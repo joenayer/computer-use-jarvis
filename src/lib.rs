@@ -2,4 +2,5 @@
 //! Realtime-Bench 1.5 / SkyBench replay harness for `computer-use-jarvis`.
 
 pub mod bench;
+pub mod live_session;
 pub mod orchestrator;
