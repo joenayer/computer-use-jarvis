@@ -415,6 +415,7 @@ async fn live_bench_jsonl_loader_runs_official_tasks_and_enforces_security_caps(
             suite_path: "suites/skybench.jsonl".to_string(),
             trials: 5,
             json_output: true,
+            execution_mode: None,
         })
     );
 }

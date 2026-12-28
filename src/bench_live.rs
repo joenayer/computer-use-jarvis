@@ -18,7 +18,10 @@ use jarvis_audio_stt::streaming_stt::{StreamingSttConfig, StreamingSttSession};
 use jarvis_audio_stt::{ModelProfile, SttBackend, TranscriptEvent, VadEndpointer};
 use jarvis_context_router_mcp::McpToolCall;
 use jarvis_context_router_mcp::grounding::VisibleControl;
-use jarvis_context_router_mcp::mcp_client::{McpError, McpToolOutput, McpTransport};
+use jarvis_context_router_mcp::mcp_client::{
+    McpError, McpToolOutput, McpTransport, RmcpConnectOptions, RmcpStreamableClient,
+};
+use jarvis_context_router_mcp::url_resolver::validate_mcp_endpoint_url;
 use jarvis_context_router_mcp::verifier::UiFrameSnapshot;
 use jarvis_hotkey_abort::SharedAbortLatch;
 use jarvis_hotkey_abort::global_hotkey::{
@@ -33,6 +36,8 @@ use std::future::Future;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Hard cap on external benchmark JSONL file size (4 MiB).
@@ -185,6 +190,43 @@ pub struct SkydiveBaselineComparison {
     pub pass_all_delta_vs_flashcua: f64,
 }
 
+/// Execution backend used for `--bench-live`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchExecutionMode {
+    /// Deterministic offline replay transport (zero network I/O).
+    Replay,
+    /// Live `rmcp` Streamable HTTP transport connected to `JARVIS_MCP_URL`.
+    LiveMcp,
+}
+
+impl BenchExecutionMode {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Replay => "replay",
+            Self::LiveMcp => "live_mcp",
+        }
+    }
+}
+
+/// Resolve effective `--bench-live` execution mode from explicit CLI override
+/// and `JARVIS_MCP_URL` presence.
+#[must_use]
+pub fn resolve_bench_execution_mode(
+    cli_override: Option<BenchExecutionMode>,
+    mcp_url: Option<&str>,
+) -> BenchExecutionMode {
+    if let Some(mode) = cli_override {
+        return mode;
+    }
+    if mcp_url.is_some_and(|u| !u.trim().is_empty()) {
+        BenchExecutionMode::LiveMcp
+    } else {
+        BenchExecutionMode::Replay
+    }
+}
+
 /// Aggregate live benchmark suite report ready for Skydive Index submission.
 ///
 /// `total_vision_tokens`, `safety_blocks`, and `mid_task_steers` are all
@@ -192,6 +234,7 @@ pub struct SkydiveBaselineComparison {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LiveBenchReport {
     pub suite_name: String,
+    pub execution_mode: BenchExecutionMode,
     pub trials: u8,
     pub total_tasks: usize,
     pub pass_at_1_count: usize,
@@ -203,6 +246,8 @@ pub struct LiveBenchReport {
     pub total_vision_tokens: u64,
     pub safety_blocks: u64,
     pub mid_task_steers: u64,
+    #[serde(default)]
+    pub transport_errors: u64,
     pub skydive_index_baseline: SkydiveBaselineComparison,
     pub results: Vec<LiveBenchTaskResult>,
 }
@@ -429,7 +474,69 @@ fn resolve_task_snapshot(task: &ExternalBenchTask) -> String {
     lines.join("\n")
 }
 
-async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
+#[derive(Clone)]
+struct SharedBenchRmcpTransport(Arc<RmcpStreamableClient>);
+
+impl McpTransport for SharedBenchRmcpTransport {
+    fn list_tools(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, McpError>> + Send + '_>> {
+        self.0.list_tools()
+    }
+
+    fn call_tool_raw(
+        &self,
+        call: &McpToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<McpToolOutput, McpError>> + Send + '_>> {
+        self.0.call_tool_raw(call)
+    }
+}
+
+struct ObservingBenchTransport<T> {
+    inner: T,
+    transport_errors: Arc<AtomicU64>,
+}
+
+impl<T: McpTransport + Send + Sync> McpTransport for ObservingBenchTransport<T> {
+    fn list_tools(
+        &self,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<String>, McpError>> + Send + '_>> {
+        let counter = Arc::clone(&self.transport_errors);
+        let fut = self.inner.list_tools();
+        Box::pin(async move {
+            let res = fut.await;
+            if res.is_err() {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            res
+        })
+    }
+
+    fn call_tool_raw(
+        &self,
+        call: &McpToolCall,
+    ) -> Pin<Box<dyn Future<Output = Result<McpToolOutput, McpError>> + Send + '_>> {
+        let counter = Arc::clone(&self.transport_errors);
+        let fut = self.inner.call_tool_raw(call);
+        Box::pin(async move {
+            let res = fut.await;
+            if res.is_err() {
+                counter.fetch_add(1, Ordering::AcqRel);
+            }
+            res
+        })
+    }
+}
+
+async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
+    task: &ExternalBenchTask,
+    transport: T,
+) -> (bool, u64, u64, u64, u64) {
+    let transport_err_counter = Arc::new(AtomicU64::new(0));
+    let observed_transport = ObservingBenchTransport {
+        inner: transport,
+        transport_errors: Arc::clone(&transport_err_counter),
+    };
     let audio_cfg = AudioCaptureConfig::default();
     let speech_frame = PcmFrame::from_mono_i16(vec![14_000_i16; 320], 16_000);
     let silence_frame = PcmFrame::from_mono_i16(vec![0_i16; 320], 16_000);
@@ -487,7 +594,7 @@ async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
         hud.apply_dodge(planner.dodge_for_target(target_rect, 8));
     }
     let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
-        LiveBenchReplayTransport,
+        observed_transport,
         hud,
         OrchestratorConfig::default(),
         shared_latch,
@@ -505,7 +612,7 @@ async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
     if let Some(steer) = &task.mid_task_steer
         && daemon.steer_handle().push(steer).is_err()
     {
-        return (false, 0, 1, 0);
+        return (false, 0, 1, 0, 0);
     }
 
     let ctx = LiveContextSnapshot {
@@ -523,7 +630,7 @@ async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
     let active_tab_id = task.active_tab_id.clone();
 
     let start = Instant::now();
-    let outcome = daemon
+    let step_res = daemon
         .step_tick_with_context(&ctx, move || {
             post_seq = post_seq.saturating_add(1);
             UiFrameSnapshot {
@@ -535,38 +642,110 @@ async fn run_single_trial(task: &ExternalBenchTask) -> (bool, u64, u64, u64) {
                 captured_at_ms: 1_000_u64.saturating_add(post_seq.saturating_mul(10)),
             }
         })
-        .await
-        .unwrap_or_else(|err| DaemonTurnOutcome::Blocked { reason: err });
+        .await;
     let elapsed_us = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     let metrics = daemon.metrics();
+    let observed_transport_errs = transport_err_counter.load(Ordering::Acquire);
+    let (passed, safety_blocks, transport_errors) = match step_res {
+        Ok(outcome) if observed_transport_errs == 0 => (
+            outcome_matches(&outcome, &task.expected),
+            metrics.blocked,
+            0_u64,
+        ),
+        Ok(_) => (false, 0_u64, observed_transport_errs),
+        Err(_err) => (false, 0_u64, observed_transport_errs.max(1)),
+    };
     (
-        outcome_matches(&outcome, &task.expected),
+        passed,
         elapsed_us,
-        metrics.blocked,
+        safety_blocks,
         metrics.mid_task_steers,
+        transport_errors,
     )
 }
 
 /// Execute all tasks in `tasks` for `trials` independent runs through
-/// [`JarvisDaemon`] and return a structured [`LiveBenchReport`].
+/// [`JarvisDaemon`] using the deterministic offline replay transport.
 pub async fn run_external_bench_suite(
     suite_name: impl Into<String>,
     tasks: &[ExternalBenchTask],
     trials: u8,
 ) -> LiveBenchReport {
+    run_external_bench_suite_with_transport(
+        suite_name,
+        BenchExecutionMode::Replay,
+        tasks,
+        trials,
+        || LiveBenchReplayTransport,
+    )
+    .await
+}
+
+/// Connect to a live `rmcp` Streamable HTTP MCP endpoint (`JARVIS_MCP_URL`)
+/// with strict URL validation + DNS pinning and execute every task trial
+/// against that live server.
+pub async fn run_external_bench_suite_live_mcp(
+    suite_name: impl Into<String>,
+    tasks: &[ExternalBenchTask],
+    trials: u8,
+    mcp_url: &str,
+    auth_token: Option<&str>,
+) -> Result<LiveBenchReport, String> {
+    let trimmed = mcp_url.trim();
+    if trimmed.is_empty() {
+        return Err("JARVIS_MCP_URL must be set for --live-mcp benchmark execution".to_string());
+    }
+    validate_mcp_endpoint_url(trimmed)
+        .map_err(|err| format!("invalid JARVIS_MCP_URL for --bench-live: {err}"))?;
+    let connect_opts = RmcpConnectOptions {
+        auth_token: auth_token.map(String::from),
+        ..RmcpConnectOptions::default()
+    };
+    let client = Arc::new(
+        RmcpStreamableClient::connect_with_options(trimmed, connect_opts)
+            .await
+            .map_err(|err| format!("failed to connect live MCP benchmark server: {err}"))?,
+    );
+    let report = run_external_bench_suite_with_transport(
+        suite_name,
+        BenchExecutionMode::LiveMcp,
+        tasks,
+        trials,
+        || SharedBenchRmcpTransport(Arc::clone(&client)),
+    )
+    .await;
+    Ok(report)
+}
+
+/// Execute all tasks in `tasks` for `trials` independent runs through
+/// [`JarvisDaemon`] backed by `make_transport`, returning a structured
+/// [`LiveBenchReport`].
+pub async fn run_external_bench_suite_with_transport<T, F>(
+    suite_name: impl Into<String>,
+    execution_mode: BenchExecutionMode,
+    tasks: &[ExternalBenchTask],
+    trials: u8,
+    mut make_transport: F,
+) -> LiveBenchReport
+where
+    T: McpTransport + Send + Sync + 'static,
+    F: FnMut() -> T,
+{
     let trials = trials.clamp(1, MAX_BENCH_TRIALS);
     let mut results = Vec::with_capacity(tasks.len());
     let mut all_latencies = Vec::with_capacity(tasks.len().saturating_mul(usize::from(trials)));
     let mut total_vision_tokens = 0u64;
     let mut safety_blocks = 0u64;
     let mut mid_task_steers = 0u64;
+    let mut transport_errors = 0u64;
 
     for task in tasks {
         let mut passed_trials = 0u8;
         let mut first_trial_passed = false;
         let mut task_latencies = Vec::with_capacity(usize::from(trials));
         for trial_idx in 0..trials {
-            let (passed, elapsed_us, blocked, steers) = run_single_trial(task).await;
+            let (passed, elapsed_us, blocked, steers, trial_transport_errs) =
+                run_single_trial(task, make_transport()).await;
             if passed {
                 passed_trials = passed_trials.saturating_add(1);
                 if trial_idx == 0 {
@@ -579,6 +758,7 @@ pub async fn run_external_bench_suite(
                 total_vision_tokens.saturating_add(u64::from(task.vision_tokens_used));
             safety_blocks = safety_blocks.saturating_add(blocked);
             mid_task_steers = mid_task_steers.saturating_add(steers);
+            transport_errors = transport_errors.saturating_add(trial_transport_errs);
         }
         task_latencies.sort_unstable();
         results.push(LiveBenchTaskResult {
@@ -612,6 +792,7 @@ pub async fn run_external_bench_suite(
 
     LiveBenchReport {
         suite_name: suite_name.into(),
+        execution_mode,
         trials,
         total_tasks,
         pass_at_1_count,
@@ -623,6 +804,7 @@ pub async fn run_external_bench_suite(
         total_vision_tokens,
         safety_blocks,
         mid_task_steers,
+        transport_errors,
         skydive_index_baseline: SkydiveBaselineComparison {
             pass_at_1_delta_vs_skydive: pass_at_1_pct - SKYDIVE_BASELINE_PASS_AT_1_PCT,
             pass_all_delta_vs_skydive: pass_all_pct - SKYDIVE_BASELINE_PASS_3_PCT,
