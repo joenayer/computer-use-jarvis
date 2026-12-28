@@ -748,7 +748,7 @@ fn pack_has_shared_categories(
     false
 }
 
-fn derive_pack_category_rows(pack: &BenchPackReport) -> Vec<BenchBreakdownRow> {
+pub(crate) fn derive_pack_category_rows(pack: &BenchPackReport) -> Vec<BenchBreakdownRow> {
     if !pack.category_breakdown.is_empty() {
         return pack.category_breakdown.clone();
     }
