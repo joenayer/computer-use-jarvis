@@ -110,6 +110,8 @@ pub struct BenchLiveCliOptions {
     #[serde(default)]
     pub out_path: Option<String>,
     #[serde(default)]
+    pub diff_out_path: Option<String>,
+    #[serde(default)]
     pub report_format: Option<BenchReportFormat>,
     #[serde(default)]
     pub compare_baseline: Option<String>,
@@ -136,6 +138,8 @@ pub struct BenchPackCliOptions {
     pub no_l3: bool,
     #[serde(default)]
     pub out_path: Option<String>,
+    #[serde(default)]
+    pub diff_out_path: Option<String>,
     #[serde(default)]
     pub report_format: Option<BenchReportFormat>,
     #[serde(default)]
@@ -189,6 +193,7 @@ struct BenchCommonCliOptions {
     no_l2: bool,
     no_l3: bool,
     out_path: Option<String>,
+    diff_out_path: Option<String>,
     report_format: Option<BenchReportFormat>,
     compare_baseline: Option<String>,
     thresholds_file: Option<String>,
@@ -209,6 +214,7 @@ fn parse_bench_common_flags(
         no_l2: false,
         no_l3: false,
         out_path: None,
+        diff_out_path: None,
         report_format: None,
         compare_baseline: None,
         thresholds_file: None,
@@ -265,6 +271,19 @@ fn parse_bench_common_flags(
                     return Err(CliError(format!("invalid --out path: {raw}")));
                 }
                 opts.out_path = Some(raw.to_string());
+            }
+            "--diff-out" => {
+                if opts.diff_out_path.is_some() {
+                    return Err(CliError("duplicate --diff-out flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--diff-out")?;
+                if raw.trim().is_empty() || raw.starts_with('-') {
+                    return Err(CliError(format!(
+                        "invalid --diff-out path: {}",
+                        sanitize_hud_text(raw)
+                    )));
+                }
+                opts.diff_out_path = Some(raw.to_string());
             }
             "--format" => {
                 if opts.report_format.is_some() {
@@ -596,6 +615,27 @@ fn parse_bench_common_flags(
                 .to_string(),
         ));
     }
+    if opts.diff_out_path.is_some() && opts.compare_baseline.is_none() {
+        return Err(CliError(
+            "--diff-out requires --compare-baseline <path.json>".to_string(),
+        ));
+    }
+    if let Some(diff_out) = opts.diff_out_path.as_deref() {
+        let diff_path = std::path::Path::new(diff_out);
+        for (flag, other) in [
+            ("--out", opts.out_path.as_deref()),
+            ("--compare-baseline", opts.compare_baseline.as_deref()),
+            ("--thresholds-file", opts.thresholds_file.as_deref()),
+        ] {
+            if let Some(other_path) = other
+                && diff_path == std::path::Path::new(other_path)
+            {
+                return Err(CliError(format!(
+                    "--diff-out cannot use the same path as {flag}"
+                )));
+            }
+        }
+    }
     opts.thresholds
         .validate()
         .map_err(|err| CliError(err.to_string()))?;
@@ -623,6 +663,7 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         no_l2: common.no_l2,
         no_l3: common.no_l3,
         out_path: common.out_path,
+        diff_out_path: common.diff_out_path,
         report_format: common.report_format,
         compare_baseline: common.compare_baseline,
         thresholds_file: common.thresholds_file,
@@ -653,6 +694,7 @@ fn parse_bench_pack_flags(args: &[String]) -> Result<BenchPackCliOptions, CliErr
         no_l2: common.no_l2,
         no_l3: common.no_l3,
         out_path: common.out_path,
+        diff_out_path: common.diff_out_path,
         report_format: common.report_format,
         compare_baseline: common.compare_baseline,
         thresholds_file: common.thresholds_file,

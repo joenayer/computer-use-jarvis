@@ -1207,3 +1207,17 @@ pub fn export_bench_pack_report_with_diff(
     };
     write_atomic_export_file(path, payload.as_bytes())
 }
+
+/// Export a standalone [`BenchPackBaselineDiff`] atomically as JSON or Markdown.
+pub fn export_pack_baseline_diff(
+    diff: &BenchPackBaselineDiff,
+    path: &Path,
+    format: BenchReportFormat,
+) -> Result<(), String> {
+    let payload = match format {
+        BenchReportFormat::Json => serde_json::to_string_pretty(diff)
+            .map_err(|err| format!("failed to serialize pack baseline diff as JSON: {err}"))?,
+        BenchReportFormat::Markdown => render_pack_baseline_diff_markdown(diff),
+    };
+    write_atomic_export_file(path, payload.as_bytes())
+}
