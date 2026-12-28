@@ -16,13 +16,16 @@
 
 use computer_use_jarvis::bench::{BenchCategory, BenchSuite, ExpectedBenchOutcome};
 use computer_use_jarvis::bench_live::{
-    BenchExecutionMode, BenchPlanners, BenchReportFormat, ExternalBenchTask, LiveBenchReport,
-    export_bench_report, parse_mask_patterns_env, render_skydive_markdown,
-    run_external_bench_suite_with_planners,
+    BenchExecutionMode, BenchLivePlannerConfig, BenchPlanners, BenchReportFormat,
+    ExternalBenchTask, LiveBenchReport, MAX_CUSTOM_MASK_PATTERN_BYTES, export_bench_report,
+    parse_mask_patterns_env, render_skydive_markdown, run_external_bench_suite_with_planners,
 };
-use computer_use_jarvis::runtime::{CliCommand, parse_cli_args};
-use jarvis_context_router_mcp::McpToolCall;
+use computer_use_jarvis::daemon::DaemonConfig;
+use computer_use_jarvis::runtime::{
+    CliCommand, DaemonCliOptions, DaemonRuntimeConfig, parse_cli_args,
+};
 use jarvis_context_router_mcp::mcp_client::{McpError, McpToolOutput, McpTransport};
+use jarvis_context_router_mcp::{McpEndpointConfig, McpToolCall};
 use std::future::Future;
 use std::pin::Pin;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -166,6 +169,40 @@ fn cli_parser_supports_bench_live_out_and_format_flags() {
         .map(String::from)
         .collect();
     assert!(parse_cli_args(&missing_out).is_err());
+
+    // Duplicate --out, --format, or --trials flags must fail closed.
+    for dup in [
+        vec![
+            "--bench-live",
+            "suite.jsonl",
+            "--out",
+            "a.json",
+            "--out",
+            "b.json",
+        ],
+        vec![
+            "--bench-live",
+            "suite.jsonl",
+            "--format",
+            "json",
+            "--format",
+            "json",
+        ],
+        vec![
+            "--bench-live",
+            "suite.jsonl",
+            "--trials",
+            "2",
+            "--trials",
+            "3",
+        ],
+    ] {
+        let args: Vec<String> = dup.into_iter().map(String::from).collect();
+        assert!(
+            parse_cli_args(&args).is_err(),
+            "duplicate flag must fail: {args:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -335,4 +372,184 @@ fn parse_mask_patterns_env_splits_trims_dedupes_and_caps() {
         .join(",");
     let capped = parse_mask_patterns_env(&many);
     assert_eq!(capped.len(), 64);
+
+    // Oversized individual pattern (> MAX_CUSTOM_MASK_PATTERN_BYTES) is skipped.
+    let huge = "X".repeat(MAX_CUSTOM_MASK_PATTERN_BYTES + 1);
+    let exact = "Y".repeat(MAX_CUSTOM_MASK_PATTERN_BYTES);
+    let filtered = parse_mask_patterns_env(&format!("{huge},{exact},SHORT_OK"));
+    assert_eq!(filtered, vec![exact, "SHORT_OK".to_string()]);
+}
+
+#[tokio::test]
+async fn breakdown_math_handles_mixed_pass_fail_and_nonzero_vision_tokens() {
+    let mut tasks = mixed_suite_tasks();
+    tasks[0].vision_tokens_used = 120;
+    tasks[1].vision_tokens_used = 80;
+    // Force task[1] to fail by expecting a different tool than `browser_act`.
+    tasks[1].expected = ExpectedBenchOutcome::ExecutedTool("desktop_act".to_string());
+    tasks[2].vision_tokens_used = 50;
+
+    let report = run_external_bench_suite_with_planners(
+        "mixed-pass-fail",
+        BenchExecutionMode::Replay,
+        &tasks,
+        2,
+        || LocalReplayTransport,
+        BenchPlanners::noop(),
+    )
+    .await;
+
+    let rb = report
+        .suite_breakdown
+        .iter()
+        .find(|row| row.label == "RealtimeBench15")
+        .expect("RealtimeBench15 row");
+    assert_eq!(rb.total_tasks, 2);
+    assert_eq!(rb.pass_at_1_count, 1);
+    assert!((rb.pass_at_1_pct - 50.0).abs() < 1e-6);
+    assert_eq!(rb.pass_all_count, 1);
+    assert!((rb.pass_all_pct - 50.0).abs() < 1e-6);
+    assert!(rb.p95_latency_us >= rb.p50_latency_us);
+    // (120 + 80) * 2 trials = 400
+    assert_eq!(rb.vision_tokens, 400);
+
+    let sky = report
+        .suite_breakdown
+        .iter()
+        .find(|row| row.label == "SkyBench")
+        .expect("SkyBench row");
+    // 50 * 2 trials = 100
+    assert_eq!(sky.vision_tokens, 100);
+    assert_eq!(
+        rb.vision_tokens + sky.vision_tokens,
+        report.total_vision_tokens
+    );
+
+    // Markdown header uses Pass^2 and notes Pass^3 baselines when trials != 3.
+    let md = render_skydive_markdown(&report);
+    assert!(md.contains("Pass^2"));
+    assert!(md.contains("Pass^3"));
+    assert!(!md.contains("Pass^K"));
+}
+
+#[tokio::test]
+async fn markdown_sanitizes_bidi_zw_and_image_links_and_configs_redact_mask_patterns() {
+    let tasks = mixed_suite_tasks();
+    let hostile =
+        "suite ![track](https://attacker.test/p.png) [evil](x) \u{202E}rtl\u{200B}zw\u{2028}sep";
+    let report = run_external_bench_suite_with_planners(
+        hostile,
+        BenchExecutionMode::Replay,
+        &tasks,
+        3,
+        || LocalReplayTransport,
+        BenchPlanners::noop(),
+    )
+    .await;
+
+    let md = render_skydive_markdown(&report);
+    assert!(!md.contains("!["));
+    assert!(!md.contains("[evil]"));
+    assert!(!md.contains('\u{202E}'));
+    assert!(!md.contains('\u{200B}'));
+    assert!(!md.contains('\u{2028}'));
+    assert!(md.contains("Pass^3"));
+    assert!(!md.contains("Note: Published Skydive"));
+
+    // Verify Debug and Serialize never leak custom_mask_patterns.
+    let secret_pat = "SUPER_SECRET_CORP_TOKEN_999";
+    let ep = McpEndpointConfig {
+        custom_mask_patterns: vec![secret_pat.to_string()],
+        ..McpEndpointConfig::default()
+    };
+    assert!(!format!("{ep:?}").contains(secret_pat));
+    assert!(
+        !serde_json::to_string(&ep)
+            .expect("serialize ep")
+            .contains(secret_pat)
+    );
+
+    let planner_cfg = BenchLivePlannerConfig {
+        endpoint: ep.clone(),
+        no_l2: false,
+        no_l3: false,
+        custom_mask_patterns: vec![secret_pat.to_string()],
+    };
+    assert!(!format!("{planner_cfg:?}").contains(secret_pat));
+
+    let daemon_cfg = DaemonRuntimeConfig {
+        endpoint: ep,
+        daemon: DaemonConfig::default(),
+        cli: DaemonCliOptions::default(),
+    };
+    assert!(!format!("{daemon_cfg:?}").contains(secret_pat));
+}
+
+#[tokio::test]
+async fn export_bench_report_overwrites_atomically_with_0600_and_rejects_trailing_slash_and_parent_symlink()
+ {
+    let tasks = mixed_suite_tasks();
+    let report = run_external_bench_suite_with_planners(
+        "atomic-overwrite",
+        BenchExecutionMode::Replay,
+        &tasks,
+        1,
+        || LocalReplayTransport,
+        BenchPlanners::noop(),
+    )
+    .await;
+
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("jarvis-slice16-atomic-{nonce}"));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    let target = dir.join("out.json");
+    // Rapid back-to-back writes + overwrite must succeed with zero leftover .tmp files.
+    export_bench_report(&report, &target, BenchReportFormat::Json).expect("first write");
+    export_bench_report(&report, &target, BenchReportFormat::Json).expect("atomic overwrite");
+    let entries: Vec<String> = std::fs::read_dir(&dir)
+        .expect("read dir")
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec!["out.json".to_string()]);
+
+    // Unix permissions must be 0o600.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&target)
+            .expect("meta")
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    // Trailing slash must fail closed.
+    let trailing = format!("{}/", dir.join("trailing.json").display());
+    assert!(
+        export_bench_report(
+            &report,
+            std::path::Path::new(&trailing),
+            BenchReportFormat::Json
+        )
+        .is_err()
+    );
+
+    // Symlinked parent directory must fail closed on Unix.
+    #[cfg(unix)]
+    {
+        let real_sub = dir.join("real_sub");
+        std::fs::create_dir_all(&real_sub).expect("create real_sub");
+        let link_sub = dir.join("link_sub");
+        std::os::unix::fs::symlink(&real_sub, &link_sub).expect("create parent symlink");
+        let via_link = link_sub.join("escaped.json");
+        assert!(export_bench_report(&report, &via_link, BenchReportFormat::Json).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

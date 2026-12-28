@@ -3,8 +3,8 @@ use computer_use_jarvis::bench::{
 };
 use computer_use_jarvis::bench_live::{
     BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, export_bench_report,
-    load_external_bench_file, parse_mask_patterns_env, render_skydive_markdown,
-    resolve_bench_execution_mode, run_external_bench_suite, run_external_bench_suite_live_3layer,
+    load_external_bench_file, render_skydive_markdown, resolve_bench_execution_mode,
+    run_external_bench_suite, run_external_bench_suite_live_3layer,
 };
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
@@ -166,10 +166,7 @@ fn main() -> ExitCode {
                     eprintln!("bench-live failed: --live-mcp requires JARVIS_MCP_URL");
                     return ExitCode::FAILURE;
                 }
-                let custom_mask_patterns = std::env::var("JARVIS_MASK_PATTERNS")
-                    .ok()
-                    .map(|raw| parse_mask_patterns_env(&raw))
-                    .unwrap_or_default();
+                let custom_mask_patterns = env_cfg.custom_mask_patterns.clone();
                 let planner_cfg = BenchLivePlannerConfig {
                     endpoint: env_cfg,
                     no_l2: opts.no_l2,
@@ -192,7 +189,8 @@ fn main() -> ExitCode {
         };
         if let Some(out_path) = opts.out_path.as_deref() {
             let export_fmt = opts.report_format.unwrap_or_else(|| {
-                if out_path.to_ascii_lowercase().ends_with(".md") {
+                let lower = out_path.to_ascii_lowercase();
+                if lower.ends_with(".md") || lower.ends_with(".markdown") {
                     BenchReportFormat::Markdown
                 } else {
                     BenchReportFormat::Json
@@ -203,7 +201,9 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         }
-        if opts.json_output || opts.report_format == Some(BenchReportFormat::Json) {
+        if opts.json_output
+            || (opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Json))
+        {
             match serde_json::to_string_pretty(&report) {
                 Ok(json) => println!("{json}"),
                 Err(err) => {
@@ -211,7 +211,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
-        } else if opts.report_format == Some(BenchReportFormat::Markdown) {
+        } else if opts.out_path.is_none() && opts.report_format == Some(BenchReportFormat::Markdown)
+        {
             print!("{}", render_skydive_markdown(&report));
         } else {
             println!(

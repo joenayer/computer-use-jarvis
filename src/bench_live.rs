@@ -25,6 +25,9 @@ use jarvis_context_router_mcp::mcp_client::{
 };
 use jarvis_context_router_mcp::url_resolver::validate_mcp_endpoint_url;
 use jarvis_context_router_mcp::verifier::UiFrameSnapshot;
+pub use jarvis_context_router_mcp::{
+    MAX_CUSTOM_MASK_PATTERN_BYTES, MAX_CUSTOM_MASK_PATTERNS, parse_mask_patterns_env,
+};
 use jarvis_context_router_mcp::{McpEndpointConfig, McpToolCall};
 use jarvis_hotkey_abort::SharedAbortLatch;
 use jarvis_hotkey_abort::global_hotkey::{
@@ -60,8 +63,9 @@ pub const MAX_BENCH_TOTAL_LINES: usize = 5_000;
 /// Hard cap on trials per task.
 pub const MAX_BENCH_TRIALS: u8 = 10;
 
-/// Hard cap on custom secret-masking patterns parsed from `JARVIS_MASK_PATTERNS`.
-pub const MAX_CUSTOM_MASK_PATTERNS: usize = 64;
+/// Monotonic sequence counter preventing temp-file collisions during concurrent
+/// or same-nanosecond [`export_bench_report`] calls.
+static EXPORT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Published Skydive Index baseline: OpenAI Skydive (`pass@1 = 46.7%`, `pass^3 = 33.3%`).
 pub const SKYDIVE_BASELINE_PASS_AT_1_PCT: f64 = 46.7;
@@ -274,14 +278,29 @@ impl BenchPlanners {
 
 /// Configuration for full 3-layer live `--bench-live` execution.
 ///
-/// Secrets remain redacted via [`McpEndpointConfig`]'s custom `Debug` impl.
-#[derive(Debug, Clone, Default)]
+/// Secrets and `custom_mask_patterns` remain redacted via custom `fmt::Debug`.
+#[derive(Clone, Default)]
 pub struct BenchLivePlannerConfig {
     pub endpoint: McpEndpointConfig,
     pub no_l2: bool,
     pub no_l3: bool,
-    /// Additional literal secret patterns masked in outbound L2/L3 prompts and error snippets.
+    /// Additional literal secret patterns masked in outbound L2/L3 prompts,
+    /// error snippets, and orchestrator first-frame previews.
     pub custom_mask_patterns: Vec<String>,
+}
+
+impl fmt::Debug for BenchLivePlannerConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BenchLivePlannerConfig")
+            .field("endpoint", &self.endpoint)
+            .field("no_l2", &self.no_l2)
+            .field("no_l3", &self.no_l3)
+            .field(
+                "custom_mask_patterns",
+                &format!("[REDACTED: {} pattern(s)]", self.custom_mask_patterns.len()),
+            )
+            .finish()
+    }
 }
 
 /// Output serialization format for `--bench-live --format` and `--out`.
@@ -325,27 +344,6 @@ pub struct BenchBreakdownRow {
     pub p50_latency_us: u64,
     pub p95_latency_us: u64,
     pub vision_tokens: u64,
-}
-
-/// Parse `JARVIS_MASK_PATTERNS` (comma- or newline-delimited) into a trimmed,
-/// deduplicated, order-preserving list capped at [`MAX_CUSTOM_MASK_PATTERNS`].
-#[must_use]
-pub fn parse_mask_patterns_env(raw: &str) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for piece in raw.split([',', '\n', '\r']) {
-        let trimmed = piece.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if seen.insert(trimmed.to_string()) {
-            out.push(trimmed.to_string());
-            if out.len() >= MAX_CUSTOM_MASK_PATTERNS {
-                break;
-            }
-        }
-    }
-    out
 }
 
 /// Aggregate live benchmark suite report ready for Skydive Index submission.
@@ -676,6 +674,7 @@ async fn run_single_trial<T, F>(
     execution_mode: BenchExecutionMode,
     make_transport: &mut F,
     planners: &BenchPlanners,
+    custom_mask_patterns: &[String],
 ) -> TrialMetrics
 where
     T: McpTransport + Send + Sync + 'static,
@@ -745,7 +744,10 @@ where
     let orchestrator = JarvisOrchestrator::with_shared_abort_latch(
         observed_transport,
         hud,
-        OrchestratorConfig::default(),
+        OrchestratorConfig {
+            custom_mask_patterns: custom_mask_patterns.to_vec(),
+            ..OrchestratorConfig::default()
+        },
         shared_latch,
     );
     let pipeline = LiveVoicePipeline::new(
@@ -953,6 +955,26 @@ pub async fn run_external_bench_suite_live_3layer(
             .map_err(|err| format!("failed to connect live MCP benchmark server: {err}"))?,
     );
 
+    let mut merged_masks: Vec<String> = Vec::new();
+    let mut seen_masks: HashSet<&str> = HashSet::new();
+    for pat in planner_cfg
+        .endpoint
+        .custom_mask_patterns
+        .iter()
+        .chain(planner_cfg.custom_mask_patterns.iter())
+    {
+        let trimmed = pat.trim();
+        if !trimmed.is_empty()
+            && trimmed.len() <= MAX_CUSTOM_MASK_PATTERN_BYTES
+            && seen_masks.insert(trimmed)
+        {
+            merged_masks.push(trimmed.to_string());
+            if merged_masks.len() >= MAX_CUSTOM_MASK_PATTERNS {
+                break;
+            }
+        }
+    }
+
     let (l2_planner, l2_enabled): (Arc<dyn L2RilPlanner>, bool) = if let Some(cfg) = l2_cfg {
         let l2_client = L2LiveClient::connect(cfg)
             .await
@@ -960,7 +982,7 @@ pub async fn run_external_bench_suite_live_3layer(
         (
             Arc::new(LiveL2RilPlanner::with_mask_patterns(
                 l2_client,
-                planner_cfg.custom_mask_patterns.clone(),
+                merged_masks.clone(),
             )),
             true,
         )
@@ -975,7 +997,7 @@ pub async fn run_external_bench_suite_live_3layer(
         (
             Arc::new(LiveL3BatchPlanner::with_mask_patterns(
                 l3_client,
-                planner_cfg.custom_mask_patterns.clone(),
+                merged_masks.clone(),
             )),
             true,
         )
@@ -983,7 +1005,7 @@ pub async fn run_external_bench_suite_live_3layer(
         (Arc::new(NoopL3BatchPlanner), false)
     };
 
-    let report = run_external_bench_suite_with_planners(
+    let report = run_external_bench_suite_with_planners_and_masks(
         suite_name,
         BenchExecutionMode::LiveMcp,
         tasks,
@@ -995,6 +1017,7 @@ pub async fn run_external_bench_suite_live_3layer(
             l2_enabled,
             l3_enabled,
         },
+        &merged_masks,
     )
     .await;
     Ok(report)
@@ -1033,8 +1056,33 @@ pub async fn run_external_bench_suite_with_planners<T, F>(
     execution_mode: BenchExecutionMode,
     tasks: &[ExternalBenchTask],
     trials: u8,
+    make_transport: F,
+    planners: BenchPlanners,
+) -> LiveBenchReport
+where
+    T: McpTransport + Send + Sync + 'static,
+    F: FnMut() -> T,
+{
+    run_external_bench_suite_with_planners_and_masks(
+        suite_name,
+        execution_mode,
+        tasks,
+        trials,
+        make_transport,
+        planners,
+        &[],
+    )
+    .await
+}
+
+async fn run_external_bench_suite_with_planners_and_masks<T, F>(
+    suite_name: impl Into<String>,
+    execution_mode: BenchExecutionMode,
+    tasks: &[ExternalBenchTask],
+    trials: u8,
     mut make_transport: F,
     planners: BenchPlanners,
+    custom_mask_patterns: &[String],
 ) -> LiveBenchReport
 where
     T: McpTransport + Send + Sync + 'static,
@@ -1060,11 +1108,15 @@ where
         let mut passed_trials = 0u8;
         let mut first_trial_passed = false;
         let mut task_latencies = Vec::with_capacity(usize::from(trials));
-        let suite_label = format!("{:?}", task.suite);
-        let category_label = format!("{:?}", task.category);
         for trial_idx in 0..trials {
-            let trial =
-                run_single_trial(task, execution_mode, &mut make_transport, &planners).await;
+            let trial = run_single_trial(
+                task,
+                execution_mode,
+                &mut make_transport,
+                &planners,
+                custom_mask_patterns,
+            )
+            .await;
             if trial.passed {
                 passed_trials = passed_trials.saturating_add(1);
                 if trial_idx == 0 {
@@ -1073,14 +1125,6 @@ where
             }
             task_latencies.push(trial.elapsed_us);
             all_latencies.push(trial.elapsed_us);
-            suite_latencies
-                .entry(suite_label.clone())
-                .or_default()
-                .push(trial.elapsed_us);
-            category_latencies
-                .entry(category_label.clone())
-                .or_default()
-                .push(trial.elapsed_us);
             total_vision_tokens =
                 total_vision_tokens.saturating_add(u64::from(task.vision_tokens_used));
             safety_blocks = safety_blocks.saturating_add(trial.safety_blocks);
@@ -1099,6 +1143,14 @@ where
                 .escalated_l3_unhandled
                 .saturating_add(trial.escalated_l3_unhandled);
         }
+        suite_latencies
+            .entry(format!("{:?}", task.suite))
+            .or_default()
+            .extend_from_slice(&task_latencies);
+        category_latencies
+            .entry(format!("{:?}", task.category))
+            .or_default()
+            .extend_from_slice(&task_latencies);
         task_latencies.sort_unstable();
         results.push(LiveBenchTaskResult {
             id: task.id.clone(),
@@ -1215,17 +1267,30 @@ where
     rows
 }
 
+fn is_invisible_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
 fn sanitize_markdown_cell(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len().min(200));
+    let mut emitted = 0usize;
     let mut prev_space = false;
     for ch in raw.chars() {
         let mapped = match ch {
-            '\r' | '\n' | '\t' => ' ',
+            '\r' | '\n' | '\t' | '\u{2028}' | '\u{2029}' => ' ',
             '|' => '/',
-            '<' => '(',
-            '>' => ')',
+            '<' | '[' => '(',
+            '>' | ']' => ')',
             '`' => '\'',
-            c if c.is_control() => continue,
+            '!' => '.',
+            c if c.is_control() || is_invisible_or_bidi(c) => continue,
             c => c,
         };
         if mapped == ' ' {
@@ -1237,7 +1302,8 @@ fn sanitize_markdown_cell(raw: &str) -> String {
             prev_space = false;
         }
         out.push(mapped);
-        if out.chars().count() >= 200 {
+        emitted = emitted.saturating_add(1);
+        if emitted >= 200 {
             break;
         }
     }
@@ -1246,11 +1312,12 @@ fn sanitize_markdown_cell(raw: &str) -> String {
 
 /// Render a [`LiveBenchReport`] as a Skydive Index-ready Markdown scoreboard.
 ///
-/// Sanitizes untrusted suite/task labels against Markdown table, newline, and
-/// HTML angle-bracket injection.
+/// Sanitizes untrusted suite/task labels against Markdown table, link/image,
+/// BiDi/invisible-character, newline, and HTML angle-bracket injection.
 #[must_use]
 pub fn render_skydive_markdown(report: &LiveBenchReport) -> String {
     let suite_title = sanitize_markdown_cell(&report.suite_name);
+    let trials = report.trials;
     let mut md = String::with_capacity(1024);
     md.push_str(&format!(
         "# Skydive Index Benchmark Report: {suite_title}\n\n"
@@ -1259,14 +1326,16 @@ pub fn render_skydive_markdown(report: &LiveBenchReport) -> String {
         "- **Execution Mode:** `{}`\n- **Tasks:** {} ({} trials/task)\n- **Latency:** p50 = `{}us`, p95 = `{}us`\n- **Vision Tokens:** {}\n\n",
         report.execution_mode.as_str(),
         report.total_tasks,
-        report.trials,
+        trials,
         report.p50_latency_us,
         report.p95_latency_us,
         report.total_vision_tokens,
     ));
 
     md.push_str("## Scoreboard vs. Skydive Index Baselines\n\n");
-    md.push_str("| Agent | Pass@1 | Pass^K | Latency | Pass@1 Delta | Pass^K Delta |\n");
+    md.push_str(&format!(
+        "| Agent | Pass@1 | Pass^{trials} | Latency | Pass@1 Delta | Pass^{trials} Delta |\n"
+    ));
     md.push_str("| --- | ---: | ---: | ---: | ---: | ---: |\n");
     md.push_str(&format!(
         "| computer-use-jarvis | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {}us p50 / {}us p95 | baseline | baseline |\n",
@@ -1293,6 +1362,11 @@ pub fn render_skydive_markdown(report: &LiveBenchReport) -> String {
         report.skydive_index_baseline.pass_at_1_delta_vs_flashcua,
         report.skydive_index_baseline.pass_all_delta_vs_flashcua,
     ));
+    if trials != 3 {
+        md.push_str(&format!(
+            "> Note: Published Skydive (OpenAI) and FlashCUA baselines are measured at Pass^3; this run used Pass^{trials}.\n\n"
+        ));
+    }
 
     md.push_str("## 3-Layer Execution Telemetry\n\n");
     md.push_str("| Metric | Value |\n| --- | ---: |\n");
@@ -1328,7 +1402,9 @@ pub fn render_skydive_markdown(report: &LiveBenchReport) -> String {
 
     if !report.suite_breakdown.is_empty() {
         md.push_str("\n## Suite Breakdown\n\n");
-        md.push_str("| Suite | Tasks | Pass@1 | Pass^K | p50 (us) | p95 (us) | Vision Tokens |\n");
+        md.push_str(&format!(
+            "| Suite | Tasks | Pass@1 | Pass^{trials} | p50 (us) | p95 (us) | Vision Tokens |\n"
+        ));
         md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
         for row in &report.suite_breakdown {
             md.push_str(&format!(
@@ -1350,9 +1426,9 @@ pub fn render_skydive_markdown(report: &LiveBenchReport) -> String {
 
     if !report.category_breakdown.is_empty() {
         md.push_str("\n## Category Breakdown\n\n");
-        md.push_str(
-            "| Category | Tasks | Pass@1 | Pass^K | p50 (us) | p95 (us) | Vision Tokens |\n",
-        );
+        md.push_str(&format!(
+            "| Category | Tasks | Pass@1 | Pass^{trials} | p50 (us) | p95 (us) | Vision Tokens |\n"
+        ));
         md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
         for row in &report.category_breakdown {
             md.push_str(&format!(
@@ -1379,6 +1455,10 @@ fn validate_export_target(path: &Path) -> Result<(), String> {
     if path.as_os_str().is_empty() {
         return Err("export path cannot be empty".to_string());
     }
+    let raw = path.as_os_str().to_string_lossy();
+    if raw.ends_with('/') || raw.ends_with('\\') {
+        return Err("export path cannot end with a directory separator".to_string());
+    }
     if path.components().any(|c| matches!(c, Component::ParentDir)) {
         return Err("export path cannot contain parent directory traversal ('..')".to_string());
     }
@@ -1388,17 +1468,28 @@ fn validate_export_target(path: &Path) -> Result<(), String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        let parent_meta = std::fs::metadata(parent).map_err(|err| {
-            format!(
-                "export parent directory '{}' is not accessible: {err}",
-                parent.display()
-            )
-        })?;
-        if !parent_meta.is_dir() {
-            return Err(format!(
-                "export parent '{}' is not a directory",
-                parent.display()
-            ));
+        for ancestor in parent.ancestors() {
+            if ancestor.as_os_str().is_empty() || ancestor.parent().is_none() {
+                continue;
+            }
+            let anc_meta = std::fs::symlink_metadata(ancestor).map_err(|err| {
+                format!(
+                    "export parent directory '{}' is not accessible: {err}",
+                    ancestor.display()
+                )
+            })?;
+            if anc_meta.file_type().is_symlink() {
+                return Err(format!(
+                    "export path ancestor '{}' cannot be a symlink",
+                    ancestor.display()
+                ));
+            }
+            if !anc_meta.file_type().is_dir() {
+                return Err(format!(
+                    "export parent '{}' is not a directory",
+                    ancestor.display()
+                ));
+            }
         }
     }
     match std::fs::symlink_metadata(path) {
@@ -1422,8 +1513,8 @@ fn validate_export_target(path: &Path) -> Result<(), String> {
 
 /// Export a [`LiveBenchReport`] atomically to `path` as JSON or Markdown.
 ///
-/// Fails closed on empty paths, `..` traversal, missing parent directories,
-/// symlinks, directories, or non-regular files.
+/// Fails closed on empty paths, trailing slashes, `..` traversal, missing or
+/// symlinked parent directories, symlinks, directories, or non-regular files.
 pub fn export_bench_report(
     report: &LiveBenchReport,
     path: &Path,
@@ -1440,17 +1531,37 @@ pub fn export_bench_report(
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    let nonce = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
     let pid = std::process::id();
-    let tmp_path = parent.join(format!(".jarvis-bench-export-{pid}-{nonce}.tmp"));
 
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&tmp_path)
-        .map_err(|err| format!("failed to create temporary export file: {err}"))?;
+    let mut opened: Option<(std::path::PathBuf, File)> = None;
+    for _attempt in 0..16 {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let seq = EXPORT_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".jarvis-bench-export-{pid}-{nonce}-{seq}.tmp"));
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(file) => {
+                opened = Some((candidate, file));
+                break;
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(format!("failed to create temporary export file: {err}"));
+            }
+        }
+    }
+    let (tmp_path, mut file) = opened.ok_or_else(|| {
+        "failed to create unique temporary export file after 16 attempts".to_string()
+    })?;
+
     if let Err(err) = file
         .write_all(payload.as_bytes())
         .and_then(|()| file.sync_all())

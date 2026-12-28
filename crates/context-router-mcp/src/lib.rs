@@ -22,7 +22,10 @@ pub mod streaming;
 pub mod url_resolver;
 pub mod verifier;
 
-pub use config::{DEFAULT_L2_MODEL, DEFAULT_L3_MODEL, McpEndpointConfig};
+pub use config::{
+    DEFAULT_L2_MODEL, DEFAULT_L3_MODEL, MAX_CUSTOM_MASK_PATTERN_BYTES, MAX_CUSTOM_MASK_PATTERNS,
+    McpEndpointConfig, parse_mask_patterns_env,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
