@@ -378,8 +378,13 @@ fn cli_and_ci_enforce_category_vision_increase_gate() {
 
     let ci_yml = std::fs::read_to_string(manifest_dir.join(".github/workflows/ci.yml"))
         .expect("read ci.yml");
+    let policy = computer_use_jarvis::bench_diff::load_regression_thresholds_file(
+        &manifest_dir.join("baselines/replay_pack_policy.json"),
+    )
+    .expect("load checked-in CI replay pack policy");
     assert!(
-        ci_yml.contains("--max-category-vision-increase 0"),
-        "ci.yml must enforce --max-category-vision-increase 0"
+        ci_yml.contains("--thresholds-file baselines/replay_pack_policy.json")
+            && policy.max_category_vision_token_increase == Some(0),
+        "ci.yml policy must enforce max_category_vision_token_increase=0"
     );
 }

@@ -407,10 +407,15 @@ fn cli_and_ci_enforce_category_pass_all_drop_and_fail_on_removed_task() {
 
     let ci_yml = std::fs::read_to_string(manifest_dir.join(".github/workflows/ci.yml"))
         .expect("read ci.yml");
+    let policy = computer_use_jarvis::bench_diff::load_regression_thresholds_file(
+        &manifest_dir.join("baselines/replay_pack_policy.json"),
+    )
+    .expect("load checked-in CI replay pack policy");
     assert!(
-        ci_yml.contains("--max-category-pass-all-drop 0.0")
-            && ci_yml.contains("--fail-on-removed-task"),
-        "ci.yml must enforce --max-category-pass-all-drop 0.0 and --fail-on-removed-task"
+        ci_yml.contains("--thresholds-file baselines/replay_pack_policy.json")
+            && policy.max_category_pass_all_drop_pp == Some(0.0)
+            && policy.fail_on_removed_task,
+        "ci.yml policy must enforce max_category_pass_all_drop_pp=0.0 and fail_on_removed_task=true"
     );
 }
 

@@ -2,7 +2,7 @@
 //! HUD sink, and end-to-end `JarvisDaemon` runner wired to real `rmcp`
 //! Streamable HTTP and live L2 SSE streaming.
 
-use crate::bench_diff::RegressionThresholds;
+use crate::bench_diff::{RegressionThresholds, ThresholdOverrides};
 use crate::bench_live::{
     BenchExecutionMode, BenchReportFormat, BenchTaskFilter, parse_bench_category,
 };
@@ -114,9 +114,13 @@ pub struct BenchLiveCliOptions {
     #[serde(default)]
     pub compare_baseline: Option<String>,
     #[serde(default)]
+    pub thresholds_file: Option<String>,
+    #[serde(default)]
     pub fail_on_regression: bool,
     #[serde(default)]
     pub thresholds: RegressionThresholds,
+    #[serde(default)]
+    pub threshold_overrides: ThresholdOverrides,
     #[serde(default)]
     pub filter: BenchTaskFilter,
 }
@@ -137,9 +141,13 @@ pub struct BenchPackCliOptions {
     #[serde(default)]
     pub compare_baseline: Option<String>,
     #[serde(default)]
+    pub thresholds_file: Option<String>,
+    #[serde(default)]
     pub fail_on_regression: bool,
     #[serde(default)]
     pub thresholds: RegressionThresholds,
+    #[serde(default)]
+    pub threshold_overrides: ThresholdOverrides,
     #[serde(default)]
     pub filter: BenchTaskFilter,
 }
@@ -183,8 +191,10 @@ struct BenchCommonCliOptions {
     out_path: Option<String>,
     report_format: Option<BenchReportFormat>,
     compare_baseline: Option<String>,
+    thresholds_file: Option<String>,
     fail_on_regression: bool,
     thresholds: RegressionThresholds,
+    threshold_overrides: ThresholdOverrides,
     filter: BenchTaskFilter,
 }
 
@@ -201,8 +211,10 @@ fn parse_bench_common_flags(
         out_path: None,
         report_format: None,
         compare_baseline: None,
+        thresholds_file: None,
         fail_on_regression: false,
         thresholds: RegressionThresholds::default(),
+        threshold_overrides: ThresholdOverrides::default(),
         filter: BenchTaskFilter::default(),
     };
     let mut idx = 0usize;
@@ -302,9 +314,25 @@ fn parse_bench_common_flags(
                 }
                 let raw = next_flag_value(args, &mut idx, "--compare-baseline")?;
                 if raw.trim().is_empty() || raw.starts_with('-') {
-                    return Err(CliError(format!("invalid --compare-baseline path: {raw}")));
+                    return Err(CliError(format!(
+                        "invalid --compare-baseline path: {}",
+                        sanitize_hud_text(raw)
+                    )));
                 }
                 opts.compare_baseline = Some(raw.to_string());
+            }
+            "--thresholds-file" => {
+                if opts.thresholds_file.is_some() {
+                    return Err(CliError("duplicate --thresholds-file flag".to_string()));
+                }
+                let raw = next_flag_value(args, &mut idx, "--thresholds-file")?;
+                if raw.trim().is_empty() || raw.starts_with('-') {
+                    return Err(CliError(format!(
+                        "invalid --thresholds-file path: {}",
+                        sanitize_hud_text(raw)
+                    )));
+                }
+                opts.thresholds_file = Some(raw.to_string());
             }
             "--fail-on-regression" => {
                 if opts.fail_on_regression {
@@ -329,6 +357,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.max_pass_at_1_drop_pp = val;
+                opts.threshold_overrides.max_pass_at_1_drop_pp = Some(val);
                 pass_at_1_drop_set = true;
             }
             "--max-pass-all-drop" => {
@@ -348,6 +377,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.max_pass_all_drop_pp = val;
+                opts.threshold_overrides.max_pass_all_drop_pp = Some(val);
                 pass_all_drop_set = true;
             }
             "--max-category-pass-at-1-drop" => {
@@ -369,6 +399,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.max_category_pass_at_1_drop_pp = Some(val);
+                opts.threshold_overrides.max_category_pass_at_1_drop_pp = Some(val);
                 category_pass_at_1_drop_set = true;
             }
             "--max-category-pass-all-drop" => {
@@ -390,6 +421,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.max_category_pass_all_drop_pp = Some(val);
+                opts.threshold_overrides.max_category_pass_all_drop_pp = Some(val);
                 category_pass_all_drop_set = true;
             }
             "--max-category-p95-ratio" => {
@@ -411,6 +443,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.max_category_p95_latency_ratio = Some(val);
+                opts.threshold_overrides.max_category_p95_latency_ratio = Some(val);
                 category_p95_ratio_set = true;
             }
             "--max-category-vision-increase" => {
@@ -427,6 +460,7 @@ fn parse_bench_common_flags(
                     ))
                 })?;
                 opts.thresholds.max_category_vision_token_increase = Some(val);
+                opts.threshold_overrides.max_category_vision_token_increase = Some(val);
                 category_vision_increase_set = true;
             }
             "--fail-on-removed-category" => {
@@ -436,6 +470,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.fail_on_removed_category = true;
+                opts.threshold_overrides.fail_on_removed_category = Some(true);
                 fail_on_removed_category_set = true;
             }
             "--fail-on-removed-suite" => {
@@ -450,6 +485,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.fail_on_removed_suite = true;
+                opts.threshold_overrides.fail_on_removed_suite = Some(true);
                 fail_on_removed_suite_set = true;
             }
             "--fail-on-removed-task" => {
@@ -459,6 +495,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.fail_on_removed_task = true;
+                opts.threshold_overrides.fail_on_removed_task = Some(true);
                 fail_on_removed_task_set = true;
             }
             "--max-p95-ratio" => {
@@ -478,6 +515,7 @@ fn parse_bench_common_flags(
                     ));
                 }
                 opts.thresholds.max_p95_latency_ratio = Some(val);
+                opts.threshold_overrides.max_p95_latency_ratio = Some(val);
                 p95_ratio_set = true;
             }
             "--max-vision-increase" => {
@@ -492,6 +530,7 @@ fn parse_bench_common_flags(
                     ))
                 })?;
                 opts.thresholds.max_vision_token_increase = val;
+                opts.threshold_overrides.max_vision_token_increase = Some(val);
                 vision_increase_set = true;
             }
             "--max-transport-errors" => {
@@ -508,6 +547,7 @@ fn parse_bench_common_flags(
                     ))
                 })?;
                 opts.thresholds.max_transport_error_increase = val;
+                opts.threshold_overrides.max_transport_error_increase = Some(val);
                 transport_errors_set = true;
             }
             "--category" => {
@@ -537,7 +577,8 @@ fn parse_bench_common_flags(
             "cannot combine --json and --format markdown".to_string(),
         ));
     }
-    let any_threshold_set = pass_at_1_drop_set
+    let any_threshold_set = opts.thresholds_file.is_some()
+        || pass_at_1_drop_set
         || pass_all_drop_set
         || category_pass_at_1_drop_set
         || category_pass_all_drop_set
@@ -584,8 +625,10 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         out_path: common.out_path,
         report_format: common.report_format,
         compare_baseline: common.compare_baseline,
+        thresholds_file: common.thresholds_file,
         fail_on_regression: common.fail_on_regression,
         thresholds: common.thresholds,
+        threshold_overrides: common.threshold_overrides,
         filter: common.filter,
     })
 }
@@ -612,8 +655,10 @@ fn parse_bench_pack_flags(args: &[String]) -> Result<BenchPackCliOptions, CliErr
         out_path: common.out_path,
         report_format: common.report_format,
         compare_baseline: common.compare_baseline,
+        thresholds_file: common.thresholds_file,
         fail_on_regression: common.fail_on_regression,
         thresholds: common.thresholds,
+        threshold_overrides: common.threshold_overrides,
         filter: common.filter,
     })
 }
