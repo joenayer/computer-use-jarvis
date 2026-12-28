@@ -190,6 +190,8 @@ pub struct BenchTrendCliOptions {
     #[serde(default)]
     pub fail_on_flaky: bool,
     #[serde(default)]
+    pub trend_policy_path: Option<String>,
+    #[serde(default)]
     pub gates: crate::bench_trend::TrendGateThresholds,
 }
 
@@ -207,6 +209,8 @@ pub struct BenchTrendDirCliOptions {
     pub report_format: Option<BenchReportFormat>,
     #[serde(default)]
     pub fail_on_flaky: bool,
+    #[serde(default)]
+    pub trend_policy_path: Option<String>,
     #[serde(default)]
     pub gates: crate::bench_trend::TrendGateThresholds,
 }
@@ -910,6 +914,7 @@ struct TrendCommonFlags {
     out_path: Option<String>,
     report_format: Option<BenchReportFormat>,
     fail_on_flaky: bool,
+    trend_policy_path: Option<String>,
     gates: crate::bench_trend::TrendGateThresholds,
 }
 
@@ -1014,6 +1019,52 @@ fn try_parse_trend_common_flag(
             common.gates.max_p95_ratio = Some(val);
             Ok(true)
         }
+        "--trend-policy" => {
+            if common.trend_policy_path.is_some() {
+                return Err(CliError("duplicate --trend-policy flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--trend-policy")?;
+            if raw.trim().is_empty() || raw.starts_with('-') {
+                return Err(CliError(format!(
+                    "invalid --trend-policy path: {}",
+                    sanitize_hud_text(raw)
+                )));
+            }
+            common.trend_policy_path = Some(raw.to_string());
+            Ok(true)
+        }
+        "--max-category-pass-at-1-drop" => {
+            if common.gates.max_category_pass_at_1_drop_pp.is_some() {
+                return Err(CliError(
+                    "duplicate --max-category-pass-at-1-drop flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-category-pass-at-1-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-category-pass-at-1-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_category_pass_at_1_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-category-pass-all-drop" => {
+            if common.gates.max_category_pass_all_drop_pp.is_some() {
+                return Err(CliError(
+                    "duplicate --max-category-pass-all-drop flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-category-pass-all-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-category-pass-all-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_category_pass_all_drop_pp = Some(val);
+            Ok(true)
+        }
         _ => Ok(false),
     }
 }
@@ -1080,6 +1131,13 @@ fn parse_bench_trend_flags(args: &[String]) -> Result<BenchTrendCliOptions, CliE
                 )));
             }
         }
+        if let Some(tp) = common.trend_policy_path.as_deref()
+            && out_p == std::path::Path::new(tp)
+        {
+            return Err(CliError(
+                "--out cannot use the same path as --trend-policy".to_string(),
+            ));
+        }
     }
     Ok(BenchTrendCliOptions {
         report_paths,
@@ -1087,6 +1145,7 @@ fn parse_bench_trend_flags(args: &[String]) -> Result<BenchTrendCliOptions, CliE
         out_path: common.out_path,
         report_format: common.report_format,
         fail_on_flaky: common.fail_on_flaky,
+        trend_policy_path: common.trend_policy_path,
         gates: common.gates,
     })
 }
@@ -1148,6 +1207,15 @@ fn parse_bench_trend_dir_flags(args: &[String]) -> Result<BenchTrendDirCliOption
         .gates
         .validate()
         .map_err(|err| CliError(err.to_string()))?;
+    if let (Some(out_path), Some(tp)) = (
+        common.out_path.as_deref(),
+        common.trend_policy_path.as_deref(),
+    ) && std::path::Path::new(out_path) == std::path::Path::new(tp)
+    {
+        return Err(CliError(
+            "--out cannot use the same path as --trend-policy".to_string(),
+        ));
+    }
 
     Ok(BenchTrendDirCliOptions {
         reports_dir: dir_arg.clone(),
@@ -1156,6 +1224,7 @@ fn parse_bench_trend_dir_flags(args: &[String]) -> Result<BenchTrendDirCliOption
         out_path: common.out_path,
         report_format: common.report_format,
         fail_on_flaky: common.fail_on_flaky,
+        trend_policy_path: common.trend_policy_path,
         gates: common.gates,
     })
 }

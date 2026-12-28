@@ -1,0 +1,8 @@
+{
+  "max_flaky_tasks": 0,
+  "max_pass_at_1_drop_pp": 0.0,
+  "max_pass_all_drop_pp": 0.0,
+  "max_p95_ratio": 1.5,
+  "max_category_pass_at_1_drop_pp": 0.0,
+  "max_category_pass_all_drop_pp": 0.0
+}

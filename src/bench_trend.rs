@@ -7,7 +7,10 @@
 //! (first -> latest delta + min/max bounds), detects per-task flakiness (pass^k
 //! flips across runs), and renders sanitized JSON or Markdown reports.
 
-use crate::bench_diff::{BenchDiffError, read_bounded_report_bytes, validate_report_invariants};
+use crate::bench_diff::{
+    BenchDiffError, read_bounded_report_bytes, read_bounded_thresholds_bytes,
+    validate_report_invariants,
+};
 use crate::bench_live::{
     BenchLiveError, BenchReportFormat, LiveBenchReport, sanitize_markdown_cell,
     write_atomic_export_file,
@@ -16,6 +19,7 @@ use crate::bench_pack::{
     BenchArtifactKind, BenchPackReport, parse_and_classify_bench_artifact, validate_dir_path,
     validate_pack_invariants,
 };
+use jarvis_hud_overlay::surface::sanitize_hud_text;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -27,6 +31,9 @@ pub const MAX_TREND_REPORTS: usize = 64;
 /// Maximum number of unique tasks tracked across all reports in a trend analysis.
 pub const MAX_TREND_UNIQUE_TASKS: usize = 10_000;
 
+/// Maximum number of unique categories tracked across all reports in a trend analysis.
+pub const MAX_TREND_CATEGORIES: usize = 1_024;
+
 /// Maximum number of directory entries scanned when discovering trend reports.
 pub const MAX_TREND_DIR_SCAN: usize = 1_024;
 
@@ -35,6 +42,7 @@ pub const TREND_FLOAT_EPS: f64 = 1e-6;
 
 /// Optional trend-level drift and flake quality gates evaluated over a [`BenchTrendReport`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TrendGateThresholds {
     #[serde(default)]
     pub max_flaky_tasks: Option<usize>,
@@ -44,6 +52,10 @@ pub struct TrendGateThresholds {
     pub max_pass_all_drop_pp: Option<f64>,
     #[serde(default)]
     pub max_p95_ratio: Option<f64>,
+    #[serde(default)]
+    pub max_category_pass_at_1_drop_pp: Option<f64>,
+    #[serde(default)]
+    pub max_category_pass_all_drop_pp: Option<f64>,
 }
 
 impl TrendGateThresholds {
@@ -70,8 +82,62 @@ impl TrendGateThresholds {
                 "max_p95_ratio must be finite and >= 1.0 (got {ratio})"
             )));
         }
+        if let Some(pp) = self.max_category_pass_at_1_drop_pp
+            && (!pp.is_finite() || !(0.0..=100.0).contains(&pp))
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "max_category_pass_at_1_drop_pp must be finite within 0.0..=100.0 (got {pp})"
+            )));
+        }
+        if let Some(pp) = self.max_category_pass_all_drop_pp
+            && (!pp.is_finite() || !(0.0..=100.0).contains(&pp))
+        {
+            return Err(BenchDiffError::InvalidThreshold(format!(
+                "max_category_pass_all_drop_pp must be finite within 0.0..=100.0 (got {pp})"
+            )));
+        }
         Ok(())
     }
+}
+
+/// Load a [`TrendGateThresholds`] policy JSON file using bounded single-open I/O.
+///
+/// Rejects unknown JSON fields (`#[serde(deny_unknown_fields)]`), symlinks,
+/// traversal paths, oversized files, and out-of-range threshold values.
+pub fn load_trend_gate_thresholds_file(path: &Path) -> Result<TrendGateThresholds, BenchDiffError> {
+    let bytes = read_bounded_thresholds_bytes(path, "trend policy")?;
+    let gates: TrendGateThresholds = serde_json::from_slice(&bytes)
+        .map_err(|err| BenchDiffError::InvalidJson(format!("trend policy JSON: {err}")))?;
+    gates.validate()?;
+    Ok(gates)
+}
+
+/// Layer explicit CLI [`TrendGateThresholds`] overrides over an optional policy file.
+///
+/// Any `Some(...)` field in `cli_overrides` takes precedence over `policy`.
+pub fn resolve_effective_trend_gates(
+    policy: Option<&TrendGateThresholds>,
+    cli_overrides: &TrendGateThresholds,
+) -> Result<TrendGateThresholds, BenchDiffError> {
+    let base = policy.cloned().unwrap_or_default();
+    let effective = TrendGateThresholds {
+        max_flaky_tasks: cli_overrides.max_flaky_tasks.or(base.max_flaky_tasks),
+        max_pass_at_1_drop_pp: cli_overrides
+            .max_pass_at_1_drop_pp
+            .or(base.max_pass_at_1_drop_pp),
+        max_pass_all_drop_pp: cli_overrides
+            .max_pass_all_drop_pp
+            .or(base.max_pass_all_drop_pp),
+        max_p95_ratio: cli_overrides.max_p95_ratio.or(base.max_p95_ratio),
+        max_category_pass_at_1_drop_pp: cli_overrides
+            .max_category_pass_at_1_drop_pp
+            .or(base.max_category_pass_at_1_drop_pp),
+        max_category_pass_all_drop_pp: cli_overrides
+            .max_category_pass_all_drop_pp
+            .or(base.max_category_pass_all_drop_pp),
+    };
+    effective.validate()?;
+    Ok(effective)
 }
 
 /// Discover `.json` benchmark report files inside `dir` in deterministic ascending
@@ -210,6 +276,31 @@ pub fn evaluate_bench_trend_gates(
             }
         }
     }
+    if let Some(limit) = gates.max_category_pass_at_1_drop_pp {
+        for ct in &report.category_trends {
+            if ct.runs_observed >= 2 && ct.pass_at_1_delta_pp < -(limit + TREND_FLOAT_EPS) {
+                violations.push(format!(
+                    "category '{}' Pass@1 dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
+                    sanitize_hud_text(&ct.category),
+                    ct.pass_at_1_delta_pp,
+                    ct.runs_observed
+                ));
+            }
+        }
+    }
+    if let Some(limit) = gates.max_category_pass_all_drop_pp {
+        for ct in &report.category_trends {
+            if ct.runs_observed >= 2 && ct.pass_all_delta_pp < -(limit + TREND_FLOAT_EPS) {
+                violations.push(format!(
+                    "category '{}' Pass^{} dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
+                    sanitize_hud_text(&ct.category),
+                    report.trials,
+                    ct.pass_all_delta_pp,
+                    ct.runs_observed
+                ));
+            }
+        }
+    }
     Ok(violations)
 }
 
@@ -256,6 +347,21 @@ pub struct FlakyTaskSummary {
     pub flips: usize,
 }
 
+/// Per-category trend progression across a multi-run benchmark series.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TrendCategorySummary {
+    pub category: String,
+    pub runs_observed: usize,
+    pub first_pass_at_1_pct: f64,
+    pub latest_pass_at_1_pct: f64,
+    pub pass_at_1_delta_pp: f64,
+    pub first_pass_all_pct: f64,
+    pub latest_pass_all_pct: f64,
+    pub pass_all_delta_pp: f64,
+    pub min_pass_at_1_pct: f64,
+    pub max_pass_at_1_pct: f64,
+}
+
 /// Aggregated multi-run benchmark trend and flakiness report.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BenchTrendReport {
@@ -274,6 +380,68 @@ pub struct BenchTrendReport {
     pub min_p95_latency_us: u64,
     pub max_p95_latency_us: u64,
     pub flaky_tasks: Vec<FlakyTaskSummary>,
+    #[serde(default)]
+    pub category_trends: Vec<TrendCategorySummary>,
+}
+
+struct CategoryTrendAcc {
+    runs_observed: usize,
+    first_pass_at_1_pct: f64,
+    latest_pass_at_1_pct: f64,
+    first_pass_all_pct: f64,
+    latest_pass_all_pct: f64,
+    min_pass_at_1_pct: f64,
+    max_pass_at_1_pct: f64,
+}
+
+impl CategoryTrendAcc {
+    fn new(pass_at_1_pct: f64, pass_all_pct: f64) -> Self {
+        Self {
+            runs_observed: 1,
+            first_pass_at_1_pct: pass_at_1_pct,
+            latest_pass_at_1_pct: pass_at_1_pct,
+            first_pass_all_pct: pass_all_pct,
+            latest_pass_all_pct: pass_all_pct,
+            min_pass_at_1_pct: pass_at_1_pct,
+            max_pass_at_1_pct: pass_at_1_pct,
+        }
+    }
+
+    fn record(&mut self, pass_at_1_pct: f64, pass_all_pct: f64) {
+        self.runs_observed = self.runs_observed.saturating_add(1);
+        self.latest_pass_at_1_pct = pass_at_1_pct;
+        self.latest_pass_all_pct = pass_all_pct;
+        if pass_at_1_pct < self.min_pass_at_1_pct {
+            self.min_pass_at_1_pct = pass_at_1_pct;
+        }
+        if pass_at_1_pct > self.max_pass_at_1_pct {
+            self.max_pass_at_1_pct = pass_at_1_pct;
+        }
+    }
+}
+
+fn record_run_category_counts(
+    run_cats: BTreeMap<String, (usize, usize, usize)>,
+    category_history: &mut BTreeMap<String, CategoryTrendAcc>,
+) -> Result<(), BenchDiffError> {
+    for (cat, (total, p1, pall)) in run_cats {
+        if total == 0 {
+            continue;
+        }
+        let p1_pct = (p1 as f64 / total as f64) * 100.0;
+        let pall_pct = (pall as f64 / total as f64) * 100.0;
+        if let Some(acc) = category_history.get_mut(&cat) {
+            acc.record(p1_pct, pall_pct);
+        } else {
+            if category_history.len() >= MAX_TREND_CATEGORIES {
+                return Err(BenchDiffError::IncompatibleReports(format!(
+                    "benchmark trend exceeds maximum unique category cap ({MAX_TREND_CATEGORIES})"
+                )));
+            }
+            category_history.insert(cat, CategoryTrendAcc::new(p1_pct, pall_pct));
+        }
+    }
+    Ok(())
 }
 
 struct TaskFlakeAcc {
@@ -339,6 +507,7 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
     let mut expected_trials: Option<u8> = None;
     let mut points = Vec::with_capacity(paths.len());
     let mut task_history: BTreeMap<(Option<String>, String), TaskFlakeAcc> = BTreeMap::new();
+    let mut category_history: BTreeMap<String, CategoryTrendAcc> = BTreeMap::new();
 
     for (idx, path) in paths.iter().enumerate() {
         let label = format!("trend[{idx}]");
@@ -374,7 +543,18 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                     }
                     Some(_) => {}
                 }
+                let mut run_cats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
                 for r in &report.results {
+                    let cat_entry = run_cats
+                        .entry(format!("{:?}", r.category))
+                        .or_insert((0, 0, 0));
+                    cat_entry.0 = cat_entry.0.saturating_add(1);
+                    if r.pass_at_1 {
+                        cat_entry.1 = cat_entry.1.saturating_add(1);
+                    }
+                    if r.pass_all {
+                        cat_entry.2 = cat_entry.2.saturating_add(1);
+                    }
                     let key = (None, r.id.clone());
                     if !task_history.contains_key(&key)
                         && task_history.len() >= MAX_TREND_UNIQUE_TASKS
@@ -394,6 +574,7 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                         })
                         .record(r.pass_at_1, r.pass_all);
                 }
+                record_run_category_counts(run_cats, &mut category_history)?;
                 points.push(BenchTrendPoint {
                     index: idx,
                     label: point_label,
@@ -421,8 +602,19 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                     }
                     Some(_) => {}
                 }
+                let mut run_cats: BTreeMap<String, (usize, usize, usize)> = BTreeMap::new();
                 for suite in &pack.suites {
                     for r in &suite.results {
+                        let cat_entry = run_cats
+                            .entry(format!("{:?}", r.category))
+                            .or_insert((0, 0, 0));
+                        cat_entry.0 = cat_entry.0.saturating_add(1);
+                        if r.pass_at_1 {
+                            cat_entry.1 = cat_entry.1.saturating_add(1);
+                        }
+                        if r.pass_all {
+                            cat_entry.2 = cat_entry.2.saturating_add(1);
+                        }
                         let key = (Some(suite.suite_name.clone()), r.id.clone());
                         if !task_history.contains_key(&key)
                             && task_history.len() >= MAX_TREND_UNIQUE_TASKS
@@ -443,6 +635,7 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                             .record(r.pass_at_1, r.pass_all);
                     }
                 }
+                record_run_category_counts(run_cats, &mut category_history)?;
                 points.push(BenchTrendPoint {
                     index: idx,
                     label: point_label,
@@ -516,6 +709,22 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         BenchArtifactKind::Pack => TrendArtifactKind::Pack,
     };
 
+    let category_trends: Vec<TrendCategorySummary> = category_history
+        .into_iter()
+        .map(|(category, acc)| TrendCategorySummary {
+            category,
+            runs_observed: acc.runs_observed,
+            first_pass_at_1_pct: acc.first_pass_at_1_pct,
+            latest_pass_at_1_pct: acc.latest_pass_at_1_pct,
+            pass_at_1_delta_pp: acc.latest_pass_at_1_pct - acc.first_pass_at_1_pct,
+            first_pass_all_pct: acc.first_pass_all_pct,
+            latest_pass_all_pct: acc.latest_pass_all_pct,
+            pass_all_delta_pp: acc.latest_pass_all_pct - acc.first_pass_all_pct,
+            min_pass_at_1_pct: acc.min_pass_at_1_pct,
+            max_pass_at_1_pct: acc.max_pass_at_1_pct,
+        })
+        .collect();
+
     Ok(BenchTrendReport {
         artifact_kind,
         run_count: points.len(),
@@ -532,6 +741,7 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         min_p95_latency_us,
         max_p95_latency_us,
         flaky_tasks,
+        category_trends,
     })
 }
 
@@ -593,6 +803,31 @@ pub fn render_bench_trend_markdown(report: &BenchTrendReport) -> String {
         report.min_p95_latency_us,
         report.max_p95_latency_us
     );
+    if !report.category_trends.is_empty() {
+        let _ = writeln!(md);
+        let _ = writeln!(md, "### Category Trends");
+        let _ = writeln!(md);
+        let _ = writeln!(
+            md,
+            "| Category | Runs | First Pass@1 | Latest Pass@1 | Pass@1 Δ | First Pass^{} | Latest Pass^{} | Pass^{} Δ |",
+            report.trials, report.trials, report.trials
+        );
+        let _ = writeln!(md, "|---|---:|---:|---:|---:|---:|---:|---:|");
+        for ct in &report.category_trends {
+            let _ = writeln!(
+                md,
+                "| {} | {} | {:.1}% | {:.1}% | {:+.1}pp | {:.1}% | {:.1}% | {:+.1}pp |",
+                sanitize_markdown_cell(&ct.category),
+                ct.runs_observed,
+                ct.first_pass_at_1_pct,
+                ct.latest_pass_at_1_pct,
+                ct.pass_at_1_delta_pp,
+                ct.first_pass_all_pct,
+                ct.latest_pass_all_pct,
+                ct.pass_all_delta_pp
+            );
+        }
+    }
     if !report.flaky_tasks.is_empty() {
         let _ = writeln!(md);
         let _ = writeln!(md, "### Flaky Tasks ({})", report.flaky_tasks.len());
