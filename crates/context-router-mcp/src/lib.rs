@@ -5,9 +5,12 @@
 //!
 //! Every tool call passes through [`safety::guard_tool_call`] before dispatch.
 
+pub mod captcha;
 pub mod config;
 pub mod grounding;
+pub mod l2_stream;
 pub mod mcp_client;
+pub mod privacy;
 pub mod reflex;
 pub mod ril;
 pub mod safety;

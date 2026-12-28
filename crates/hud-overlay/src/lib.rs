@@ -1,4 +1,6 @@
-//! Cross-platform HUD state machine, visible stop-state receipts, and latency telemetry renderer.
+//! Cross-platform HUD state machine, auto-dodge planner, visible stop-state receipts, and latency telemetry renderer.
+
+pub mod dodge;
 
 use serde::{Deserialize, Serialize};
 
@@ -25,11 +27,27 @@ impl StopReceipt {
 pub enum HudState {
     Idle,
     Listening,
-    Routing { transcript: String },
-    Executing { layer: String, summary: String },
+    Routing {
+        transcript: String,
+    },
+    Executing {
+        layer: String,
+        summary: String,
+    },
     Aborted,
-    Stopped { receipt: StopReceipt },
-    Blocked { reason: String },
+    Stopped {
+        receipt: StopReceipt,
+    },
+    CaptchaHandoff {
+        challenge: String,
+    },
+    FirstFramePreview {
+        target_window: String,
+        masked_regions: usize,
+    },
+    Blocked {
+        reason: String,
+    },
 }
 
 /// Per-command latency breakdown (milliseconds).
@@ -89,6 +107,15 @@ impl ConsoleHudSink {
                 format_bucket(&receipt.done),
                 format_bucket(&receipt.queued),
                 format_bucket(&receipt.uncertain),
+            ),
+            HudState::CaptchaHandoff { challenge } => {
+                format!("[jarvis] CAPTCHA HANDOFF: paused for human ({challenge})")
+            }
+            HudState::FirstFramePreview {
+                target_window,
+                masked_regions,
+            } => format!(
+                "[jarvis] PREVIEW ({target_window}) | masked={masked_regions} | awaiting approval"
             ),
             HudState::Blocked { reason } => format!("[jarvis] BLOCKED: {reason}"),
         };
