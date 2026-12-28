@@ -166,6 +166,22 @@ fn main() -> ExitCode {
         );
         println!("l2_model={}", cfg.l2_model);
         println!(
+            "l2_planner={}",
+            if cfg.l2_endpoint.is_some() {
+                "live"
+            } else {
+                "disabled"
+            }
+        );
+        println!(
+            "confirmation_ttl_ms={}",
+            computer_use_jarvis::daemon::DEFAULT_CONFIRMATION_TTL_MS
+        );
+        println!(
+            "max_l2_actions_per_turn={}",
+            computer_use_jarvis::daemon::DEFAULT_MAX_L2_ACTIONS_PER_TURN
+        );
+        println!(
             "models_dir={}",
             models
                 .as_ref()

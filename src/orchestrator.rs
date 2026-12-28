@@ -758,6 +758,81 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
         }
     }
 
+    /// Record a queued action (redacted) into the stop-receipt log.
+    pub fn record_queued_action(&mut self, summary: &str) {
+        self.record_redacted_queued(summary);
+    }
+
+    /// Execute a single L2-planned [`McpToolCall`] through the exact same abort,
+    /// CAPTCHA, safety/confirmation, HUD auto-dodge, and post-action verification
+    /// pipeline used for L1 actions.
+    pub async fn dispatch_planned_l2_call<F>(
+        &mut self,
+        tool_call: &McpToolCall,
+        ui_ctx: Option<&TargetUiContext>,
+        input: &TurnInput<'_>,
+        mut post_capture_fn: F,
+    ) -> OrchestratorOutcome
+    where
+        F: FnMut() -> UiFrameSnapshot,
+    {
+        let turn_start = Instant::now();
+        if self.abort_latch.signal().is_aborted() {
+            self.record_redacted_queued(&tool_call.tool);
+            let receipt = self.build_stop_receipt("aborted before L2 dispatch");
+            self.hud_sink.render(
+                &HudState::Stopped {
+                    receipt: receipt.clone(),
+                },
+                None,
+            );
+            return OrchestratorOutcome::Aborted { receipt };
+        }
+
+        if let Some(challenge) = self
+            .captcha
+            .inspect(input.before_frame.url.as_deref(), input.raw_snapshot)
+        {
+            self.hud_sink.render(
+                &HudState::CaptchaHandoff {
+                    challenge: challenge.indicator.clone(),
+                },
+                None,
+            );
+            return OrchestratorOutcome::CaptchaPaused {
+                challenge: challenge.indicator,
+            };
+        }
+
+        let strict_confirmation = match evaluate_tool_call(tool_call, ui_ctx) {
+            SafetyVerdict::Block { reason } => {
+                self.hud_sink.render(
+                    &HudState::Blocked {
+                        reason: reason.clone(),
+                    },
+                    None,
+                );
+                return OrchestratorOutcome::Blocked { reason };
+            }
+            SafetyVerdict::RequireConfirmation { .. } => true,
+            SafetyVerdict::Allow => false,
+        };
+
+        let mut wrapped_post = || (post_capture_fn(), None);
+        self.dispatch_and_verify(
+            DispatchRequest {
+                layer: "L2",
+                tool_call,
+                ui_ctx,
+                input,
+                turn_start,
+                strict_confirmation,
+            },
+            &mut wrapped_post,
+        )
+        .await
+    }
+
     /// Transcribe raw PCM audio via `audio-stt` and immediately run [`Self::step_turn`].
     pub async fn step_audio_pcm<B, F>(
         &mut self,
