@@ -435,16 +435,14 @@ impl SttBackend for SherpaCliSttBackend {
                 Ok(Some(status)) => break status,
                 Ok(None) => {
                     if Instant::now() >= deadline {
-                        let _ = child.kill();
-                        let _ = child.wait();
+                        kill_child_tree(&mut child);
                         let _ = reader_handle.join();
                         return Err("sherpa-onnx-cli timed out".to_string());
                     }
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 Err(err) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_child_tree(&mut child);
                     let _ = reader_handle.join();
                     return Err(format!("failed waiting on sherpa-onnx-cli: {err}"));
                 }
@@ -471,4 +469,19 @@ impl SttBackend for SherpaCliSttBackend {
             Ok(TranscriptEvent::Final(text))
         }
     }
+}
+
+fn kill_child_tree(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    {
+        let pid = child.id().to_string();
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid, "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }

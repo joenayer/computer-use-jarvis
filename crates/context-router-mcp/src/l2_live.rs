@@ -26,6 +26,9 @@ pub const DEFAULT_L2_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Default per-chunk / response read timeout for live L2 SSE streams.
 pub const DEFAULT_L2_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default overall wall-clock duration cap for a single L2 SSE turn.
+pub const DEFAULT_MAX_STREAM_DURATION: Duration = Duration::from_secs(60);
+
 /// Default maximum total SSE response bytes accepted per L2 turn (256 KiB).
 pub const DEFAULT_MAX_SSE_BYTES: usize = 256 * 1024;
 
@@ -41,6 +44,7 @@ pub struct L2ClientConfig {
     pub api_key: Option<String>,
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
+    pub max_stream_duration: Duration,
     pub max_sse_bytes: usize,
 }
 
@@ -52,6 +56,7 @@ impl fmt::Debug for L2ClientConfig {
             .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
+            .field("max_stream_duration", &self.max_stream_duration)
             .field("max_sse_bytes", &self.max_sse_bytes)
             .finish()
     }
@@ -130,6 +135,7 @@ impl L2ClientConfig {
             api_key: None,
             connect_timeout: DEFAULT_L2_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_L2_READ_TIMEOUT,
+            max_stream_duration: DEFAULT_MAX_STREAM_DURATION,
             max_sse_bytes: DEFAULT_MAX_SSE_BYTES,
         })
     }
@@ -158,14 +164,19 @@ impl fmt::Debug for L2LiveClient {
 impl L2LiveClient {
     /// Validate the endpoint URL, resolve and pin its DNS addresses against
     /// SSRF/DNS-rebinding, and construct a redirect-free pinned HTTP client.
-    pub async fn connect(config: L2ClientConfig) -> Result<Self, L2LiveError> {
+    pub async fn connect(mut config: L2ClientConfig) -> Result<Self, L2LiveError> {
         if config.max_sse_bytes == 0 {
             return Err(L2LiveError::InvalidConfig(
                 "max_sse_bytes must be >= 1".to_string(),
             ));
         }
+        if config.max_stream_duration.is_zero() {
+            return Err(L2LiveError::InvalidConfig(
+                "max_stream_duration must be > 0".to_string(),
+            ));
+        }
         if let Some(ref key) = config.api_key {
-            let _ = validate_api_key(key)?;
+            config.api_key = Some(validate_api_key(key)?);
         }
         let pinned =
             resolve_and_pin_endpoint_with_timeout(&config.endpoint_url, config.connect_timeout)
@@ -238,10 +249,27 @@ impl L2LiveClient {
             req = req.bearer_auth(key);
         }
 
-        let mut response = tokio::time::timeout(self.config.read_timeout, req.send())
-            .await
-            .map_err(|_| L2LiveError::Transport("L2 request timed out".to_string()))?
-            .map_err(|e| L2LiveError::Transport(format!("L2 request failed: {e}")))?;
+        let deadline = tokio::time::Instant::now() + self.config.max_stream_duration;
+        let step_budget = |read_timeout: Duration| -> Option<Duration> {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                None
+            } else {
+                Some(read_timeout.min(remaining))
+            }
+        };
+
+        let send_budget = step_budget(self.config.read_timeout).ok_or_else(|| {
+            L2LiveError::Transport("L2 stream exceeded max_stream_duration".to_string())
+        })?;
+        let mut response = tokio::select! {
+            biased;
+            () = wait_for_abort(abort_signal) => return Err(L2LiveError::Aborted),
+            res = tokio::time::timeout(send_budget, req.send()) => {
+                res.map_err(|_| L2LiveError::Transport("L2 request timed out".to_string()))?
+                    .map_err(|e| L2LiveError::Transport(format!("L2 request failed: {e}")))?
+            }
+        };
 
         if abort_signal.is_aborted() {
             return Err(L2LiveError::Aborted);
@@ -254,7 +282,7 @@ impl L2LiveClient {
                 tokio::time::timeout(Duration::from_secs(2), response.chunk()).await
             {
                 let capped = &chunk[..chunk.len().min(256)];
-                err_snippet = String::from_utf8_lossy(capped).trim().to_string();
+                err_snippet = sanitize_error_snippet(capped);
             }
             return Err(L2LiveError::HttpStatus(status.as_u16(), err_snippet));
         }
@@ -265,11 +293,23 @@ impl L2LiveClient {
         let mut total_bytes: usize = 0;
         let mut reached_done = false;
 
-        while let Some(chunk) = tokio::time::timeout(self.config.read_timeout, response.chunk())
-            .await
-            .map_err(|_| L2LiveError::Transport("L2 SSE stream read timed out".to_string()))?
-            .map_err(|e| L2LiveError::Transport(format!("L2 SSE read error: {e}")))?
-        {
+        loop {
+            let Some(chunk_budget) = step_budget(self.config.read_timeout) else {
+                return Err(L2LiveError::Transport(
+                    "L2 stream exceeded max_stream_duration".to_string(),
+                ));
+            };
+            let next_chunk = tokio::select! {
+                biased;
+                () = wait_for_abort(abort_signal) => return Err(L2LiveError::Aborted),
+                res = tokio::time::timeout(chunk_budget, response.chunk()) => {
+                    res.map_err(|_| L2LiveError::Transport("L2 SSE stream read timed out".to_string()))?
+                        .map_err(|e| L2LiveError::Transport(format!("L2 SSE read error: {e}")))?
+                }
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
             if abort_signal.is_aborted() {
                 return Err(L2LiveError::Aborted);
             }
@@ -321,27 +361,26 @@ impl L2LiveClient {
         }
 
         if !reached_done {
-            if !line_buf.is_empty() {
-                if line_buf.last() == Some(&b'\r') {
-                    line_buf.pop();
-                }
-                let line = String::from_utf8_lossy(&line_buf);
-                for ev in acc.push_sse_line(&line) {
-                    if matches!(ev, L2StreamEvent::Done) {
-                        reached_done = true;
-                    }
-                    on_event(&ev);
-                    collected.push(ev);
-                }
-            }
-            if !reached_done {
-                for ev in acc.push_sse_line("data: [DONE]") {
-                    on_event(&ev);
-                    collected.push(ev);
-                }
-            }
+            return Err(L2LiveError::Transport(
+                "L2 SSE stream ended before [DONE]".to_string(),
+            ));
         }
 
         Ok(collected)
     }
+}
+
+async fn wait_for_abort(abort_signal: &AbortSignal) {
+    while !abort_signal.is_aborted() {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn sanitize_error_snippet(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .trim()
+        .to_string()
 }

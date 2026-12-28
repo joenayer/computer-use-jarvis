@@ -223,6 +223,92 @@ async fn l2_live_client_rejects_ssrf_redirects_bad_keys_oversized_streams_and_ho
         .await
         .expect_err("aborted signal must short-circuit");
     assert!(matches!(err, L2LiveError::Aborted));
+
+    // Premature EOF before [DONE] must fail closed instead of compiling a truncated RIL line.
+    let truncated_resp = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"c 1\"}}]}\n\n".to_vec();
+    let (trunc_url, _rx_trunc) = spawn_mock_http_server(truncated_resp, 32, 0).await;
+    let trunc_client = L2LiveClient::connect(L2ClientConfig::new(&trunc_url, "m").unwrap())
+        .await
+        .expect("connect loopback");
+    let fresh_abort = AbortSignal::new();
+    let err = trunc_client
+        .stream_ril_events("click 12", "", &[], &[], &fresh_abort)
+        .await
+        .expect_err("premature EOF must fail closed");
+    assert!(
+        matches!(err, L2LiveError::Transport(ref msg) if msg.contains("[DONE]")),
+        "expected premature EOF transport error, got {err:?}"
+    );
+
+    // Non-2xx HttpStatus error body must strip control/ANSI characters, and untrimmed api_key must normalize.
+    let err_resp = b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 24\r\n\r\nbad\x1b[31merror\r\nline2   ".to_vec();
+    let (err_url, _rx_err) = spawn_mock_http_server(err_resp, 64, 0).await;
+    let mut untrimmed_cfg = L2ClientConfig::new(&err_url, "m").unwrap();
+    untrimmed_cfg.api_key = Some("  padded-valid-token \n".to_string());
+    let err_client = L2LiveClient::connect(untrimmed_cfg)
+        .await
+        .expect("trimmed api_key should connect");
+    assert_eq!(
+        err_client.config().api_key.as_deref(),
+        Some("padded-valid-token")
+    );
+    let err = err_client
+        .stream_ril_events("scroll down", "", &[], &[], &fresh_abort)
+        .await
+        .expect_err("500 must return HttpStatus");
+    match err {
+        L2LiveError::HttpStatus(500, body) => {
+            assert!(
+                !body.chars().any(char::is_control),
+                "control chars leaked: {body:?}"
+            );
+        }
+        other => panic!("expected HttpStatus(500, ..), got {other:?}"),
+    }
+
+    // Active AbortSignal must interrupt an in-flight slow-drip stream immediately (well before 15s read_timeout).
+    let slow_sse = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n".repeat(40)
+    );
+    let (slow_url, _rx_slow) = spawn_mock_http_server(slow_sse.into_bytes(), 16, 150).await;
+    let slow_client = L2LiveClient::connect(L2ClientConfig::new(&slow_url, "m").unwrap())
+        .await
+        .expect("connect slow loopback");
+    let mid_abort = AbortSignal::new();
+    let trigger_handle = mid_abort.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        trigger_handle.trigger();
+    });
+    let start = Instant::now();
+    let err = slow_client
+        .stream_ril_events("scroll down", "", &[], &[], &mid_abort)
+        .await
+        .expect_err("mid-stream abort must cancel promptly");
+    assert!(matches!(err, L2LiveError::Aborted));
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "mid-stream abort took too long: {:?}",
+        start.elapsed()
+    );
+
+    // Overall max_stream_duration must bound slow-drip streams even when per-chunk reads succeed.
+    let drip_sse = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"\"}}]}\n\n".repeat(40)
+    );
+    let (drip_url, _rx_drip) = spawn_mock_http_server(drip_sse.into_bytes(), 16, 80).await;
+    let mut capped_cfg = L2ClientConfig::new(&drip_url, "m").unwrap();
+    capped_cfg.max_stream_duration = Duration::from_millis(180);
+    let capped_client = L2LiveClient::connect(capped_cfg)
+        .await
+        .expect("connect capped loopback");
+    let err = capped_client
+        .stream_ril_events("scroll down", "", &[], &[], &fresh_abort)
+        .await
+        .expect_err("slow-drip must trip max_stream_duration");
+    assert!(matches!(err, L2LiveError::Transport(_)));
 }
 
 #[test]
@@ -289,6 +375,12 @@ fn shared_abort_latch_keeps_hotkey_router_and_orchestrator_in_sync() {
         Some(HotkeyEvent::AbortTriggered)
     );
     assert!(orchestrator.abort_signal().is_aborted());
+
+    // External SharedAbortLatch::clear() must immediately clear router.is_ptt_held().
+    shared.handle_event(HotkeyEvent::PushToTalkDown, t0 + Duration::from_millis(200));
+    assert!(router.is_ptt_held());
+    shared.clear();
+    assert!(!router.is_ptt_held());
 
     // Wiring LiveVoicePipeline with a SharedAbortLatch keeps both ends synchronized
     // without double-counting a single Esc press as double-Esc.
@@ -398,39 +490,44 @@ fn sherpa_cli_backend_drains_large_stdout_without_deadlock_and_kills_on_timeout(
         vad_model: vad_file,
     };
 
-    #[cfg(unix)]
-    let (flood_bin, slow_bin) = {
-        use std::os::unix::fs::PermissionsExt;
-        let flood = temp_root.join("mock-flood.sh");
-        std::fs::write(
-            &flood,
-            "#!/bin/sh\nawk 'BEGIN { for (i=0; i<1200; i++) printf \"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\" }'\n",
-        )
-        .expect("write flood script");
-        std::fs::set_permissions(&flood, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Compile tiny zero-grandchild cross-platform mock executables with `rustc`
+    // so both `ubuntu-latest` and `windows-latest` execute cleanly without shell/PowerShell grandchildren.
+    let ext = if cfg!(windows) { ".exe" } else { "" };
+    let flood_src = temp_root.join("mock_flood.rs");
+    let flood_bin = temp_root.join(format!("mock_flood{ext}"));
+    std::fs::write(
+        &flood_src,
+        "use std::io::{self, Write};\nfn main() { let _ = io::stdout().write_all(&vec![b'A'; 75_000]); }\n",
+    )
+    .expect("write flood rs");
+    let flood_status = std::process::Command::new("rustc")
+        .args([
+            "--edition=2024",
+            flood_src.to_str().unwrap(),
+            "-o",
+            flood_bin.to_str().unwrap(),
+        ])
+        .status()
+        .expect("invoke rustc for mock_flood");
+    assert!(flood_status.success(), "rustc mock_flood failed");
 
-        let slow = temp_root.join("mock-slow.sh");
-        std::fs::write(&slow, "#!/bin/sh\nexec sleep 5\n").expect("write slow script");
-        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
-        (flood, slow)
-    };
-
-    #[cfg(windows)]
-    let (flood_bin, slow_bin) = {
-        let flood = temp_root.join("mock-flood.cmd");
-        std::fs::write(
-            &flood,
-            "@echo off\r\npowershell -NoProfile -Command \"[Console]::Out.Write(('A' * 75000))\"\r\n",
-        )
-        .expect("write flood cmd");
-        let slow = temp_root.join("mock-slow.cmd");
-        std::fs::write(
-            &slow,
-            "@echo off\r\npowershell -NoProfile -Command \"Start-Sleep -Seconds 5\"\r\n",
-        )
-        .expect("write slow cmd");
-        (flood, slow)
-    };
+    let slow_src = temp_root.join("mock_slow.rs");
+    let slow_bin = temp_root.join(format!("mock_slow{ext}"));
+    std::fs::write(
+        &slow_src,
+        "fn main() { std::thread::sleep(std::time::Duration::from_secs(5)); }\n",
+    )
+    .expect("write slow rs");
+    let slow_status = std::process::Command::new("rustc")
+        .args([
+            "--edition=2024",
+            slow_src.to_str().unwrap(),
+            "-o",
+            slow_bin.to_str().unwrap(),
+        ])
+        .status()
+        .expect("invoke rustc for mock_slow");
+    assert!(slow_status.success(), "rustc mock_slow failed");
 
     let pcm = vec![1200i16; 320];
 

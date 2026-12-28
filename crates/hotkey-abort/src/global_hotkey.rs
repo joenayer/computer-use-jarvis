@@ -265,7 +265,6 @@ impl OsHotkeyDriver for VirtualHotkeyDriver {
 pub struct GlobalHotkeyRouter {
     ptt_binding: HotkeyBinding,
     latch: SharedAbortLatch,
-    ptt_held: bool,
 }
 
 impl GlobalHotkeyRouter {
@@ -276,11 +275,7 @@ impl GlobalHotkeyRouter {
 
     #[must_use]
     pub fn with_shared_latch(ptt_binding: HotkeyBinding, latch: SharedAbortLatch) -> Self {
-        Self {
-            ptt_binding,
-            latch,
-            ptt_held: false,
-        }
+        Self { ptt_binding, latch }
     }
 
     #[must_use]
@@ -294,8 +289,8 @@ impl GlobalHotkeyRouter {
     }
 
     #[must_use]
-    pub const fn is_ptt_held(&self) -> bool {
-        self.ptt_held
+    pub fn is_ptt_held(&self) -> bool {
+        self.latch.is_ptt_active()
     }
 
     /// Process a single [`RawKeyEvent`].
@@ -312,23 +307,19 @@ impl GlobalHotkeyRouter {
             if !event.pressed {
                 return None;
             }
-            let out = self.latch.handle_event(HotkeyEvent::EscPressed, event.at);
-            if matches!(out, Some(HotkeyEvent::AbortTriggered)) {
-                self.ptt_held = false;
-            }
-            return out;
+            return self.latch.handle_event(HotkeyEvent::EscPressed, event.at);
         }
 
         if event.pressed {
-            if !self.ptt_held && self.ptt_binding.matches_press(event.key, &event.modifiers) {
-                self.ptt_held = true;
+            if !self.latch.is_ptt_active()
+                && self.ptt_binding.matches_press(event.key, &event.modifiers)
+            {
                 return self
                     .latch
                     .handle_event(HotkeyEvent::PushToTalkDown, event.at);
             }
             None
-        } else if self.ptt_held && event.key == self.ptt_binding.key {
-            self.ptt_held = false;
+        } else if self.latch.is_ptt_active() && event.key == self.ptt_binding.key {
             self.latch.handle_event(HotkeyEvent::PushToTalkUp, event.at)
         } else {
             None
