@@ -2,7 +2,8 @@ use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
 use computer_use_jarvis::bench_live::{
-    BenchExecutionMode, BenchLivePlannerConfig, load_external_bench_file,
+    BenchExecutionMode, BenchLivePlannerConfig, BenchReportFormat, export_bench_report,
+    load_external_bench_file, parse_mask_patterns_env, render_skydive_markdown,
     resolve_bench_execution_mode, run_external_bench_suite, run_external_bench_suite_live_3layer,
 };
 use computer_use_jarvis::runtime::{
@@ -128,7 +129,7 @@ fn main() -> ExitCode {
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         println!(
-            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--live-mcp | --replay] [--no-l2] [--no-l3]"
+            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--out PATH] [--format json|markdown] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
@@ -165,11 +166,15 @@ fn main() -> ExitCode {
                     eprintln!("bench-live failed: --live-mcp requires JARVIS_MCP_URL");
                     return ExitCode::FAILURE;
                 }
+                let custom_mask_patterns = std::env::var("JARVIS_MASK_PATTERNS")
+                    .ok()
+                    .map(|raw| parse_mask_patterns_env(&raw))
+                    .unwrap_or_default();
                 let planner_cfg = BenchLivePlannerConfig {
                     endpoint: env_cfg,
                     no_l2: opts.no_l2,
                     no_l3: opts.no_l3,
-                    custom_mask_patterns: Vec::new(),
+                    custom_mask_patterns,
                 };
                 match rt.block_on(run_external_bench_suite_live_3layer(
                     &opts.suite_path,
@@ -185,7 +190,20 @@ fn main() -> ExitCode {
                 }
             }
         };
-        if opts.json_output {
+        if let Some(out_path) = opts.out_path.as_deref() {
+            let export_fmt = opts.report_format.unwrap_or_else(|| {
+                if out_path.to_ascii_lowercase().ends_with(".md") {
+                    BenchReportFormat::Markdown
+                } else {
+                    BenchReportFormat::Json
+                }
+            });
+            if let Err(err) = export_bench_report(&report, Path::new(out_path), export_fmt) {
+                eprintln!("bench-live export failed: {err}");
+                return ExitCode::FAILURE;
+            }
+        }
+        if opts.json_output || opts.report_format == Some(BenchReportFormat::Json) {
             match serde_json::to_string_pretty(&report) {
                 Ok(json) => println!("{json}"),
                 Err(err) => {
@@ -193,6 +211,8 @@ fn main() -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+        } else if opts.report_format == Some(BenchReportFormat::Markdown) {
+            print!("{}", render_skydive_markdown(&report));
         } else {
             println!(
                 "{} [{}]: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={} l1={} l2={} l2_enabled={} l3={} l3_enabled={} l3_escalated={}",

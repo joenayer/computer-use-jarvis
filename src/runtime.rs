@@ -2,7 +2,7 @@
 //! HUD sink, and end-to-end `JarvisDaemon` runner wired to real `rmcp`
 //! Streamable HTTP and live L2 SSE streaming.
 
-use crate::bench_live::BenchExecutionMode;
+use crate::bench_live::{BenchExecutionMode, BenchReportFormat};
 use crate::daemon::{
     DEFAULT_CONFIRMATION_TTL_MS, DEFAULT_MAX_L2_ACTIONS_PER_TURN, DaemonConfig, DaemonMetrics,
     DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, L3BatchPlanner, LiveL2RilPlanner,
@@ -104,6 +104,10 @@ pub struct BenchLiveCliOptions {
     pub execution_mode: Option<BenchExecutionMode>,
     pub no_l2: bool,
     pub no_l3: bool,
+    #[serde(default)]
+    pub out_path: Option<String>,
+    #[serde(default)]
+    pub report_format: Option<BenchReportFormat>,
 }
 
 /// Top-level CLI command parsed from process arguments.
@@ -152,6 +156,8 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
         execution_mode: None,
         no_l2: false,
         no_l3: false,
+        out_path: None,
+        report_format: None,
     };
     let mut idx = 1usize;
     while idx < args.len() {
@@ -171,6 +177,18 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
             }
             "--json" => {
                 opts.json_output = true;
+            }
+            "--out" => {
+                let raw = next_flag_value(args, &mut idx, "--out")?;
+                if raw.trim().is_empty() || raw.starts_with('-') {
+                    return Err(CliError(format!("invalid --out path: {raw}")));
+                }
+                opts.out_path = Some(raw.to_string());
+            }
+            "--format" => {
+                let raw = next_flag_value(args, &mut idx, "--format")?;
+                let fmt = BenchReportFormat::parse(raw).map_err(CliError)?;
+                opts.report_format = Some(fmt);
             }
             "--live-mcp" => {
                 if opts.execution_mode == Some(BenchExecutionMode::Replay) {
@@ -199,6 +217,11 @@ fn parse_bench_live_flags(args: &[String]) -> Result<BenchLiveCliOptions, CliErr
             }
         }
         idx = idx.saturating_add(1);
+    }
+    if opts.json_output && opts.report_format == Some(BenchReportFormat::Markdown) {
+        return Err(CliError(
+            "cannot combine --json and --format markdown".to_string(),
+        ));
     }
     Ok(opts)
 }

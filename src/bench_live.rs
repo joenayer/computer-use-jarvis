@@ -33,15 +33,16 @@ use jarvis_hotkey_abort::global_hotkey::{
 use jarvis_hud_overlay::dodge::{HudAnchor, HudDodgePlanner, HudLayout, ScreenRect};
 use jarvis_hud_overlay::surface::{DpiScale, HudOverlaySurface, ManagedHudOverlay};
 use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::future::Future;
-use std::io::{BufRead, BufReader, Read};
-use std::path::Path;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Component, Path};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Hard cap on external benchmark JSONL file size (4 MiB).
 pub const MAX_BENCH_FILE_BYTES: u64 = 4 * 1024 * 1024;
@@ -58,6 +59,9 @@ pub const MAX_BENCH_TOTAL_LINES: usize = 5_000;
 
 /// Hard cap on trials per task.
 pub const MAX_BENCH_TRIALS: u8 = 10;
+
+/// Hard cap on custom secret-masking patterns parsed from `JARVIS_MASK_PATTERNS`.
+pub const MAX_CUSTOM_MASK_PATTERNS: usize = 64;
 
 /// Published Skydive Index baseline: OpenAI Skydive (`pass@1 = 46.7%`, `pass^3 = 33.3%`).
 pub const SKYDIVE_BASELINE_PASS_AT_1_PCT: f64 = 46.7;
@@ -280,6 +284,70 @@ pub struct BenchLivePlannerConfig {
     pub custom_mask_patterns: Vec<String>,
 }
 
+/// Output serialization format for `--bench-live --format` and `--out`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BenchReportFormat {
+    Json,
+    Markdown,
+}
+
+impl BenchReportFormat {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Json => "json",
+            Self::Markdown => "markdown",
+        }
+    }
+
+    /// Parse a CLI `--format` value (`json` or `markdown`).
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "json" => Ok(Self::Json),
+            "markdown" => Ok(Self::Markdown),
+            _ => Err(format!(
+                "invalid --format value '{raw}': expected 'json' or 'markdown'"
+            )),
+        }
+    }
+}
+
+/// Per-suite or per-category aggregate breakdown row in [`LiveBenchReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchBreakdownRow {
+    pub label: String,
+    pub total_tasks: usize,
+    pub pass_at_1_count: usize,
+    pub pass_at_1_pct: f64,
+    pub pass_all_count: usize,
+    pub pass_all_pct: f64,
+    pub p50_latency_us: u64,
+    pub p95_latency_us: u64,
+    pub vision_tokens: u64,
+}
+
+/// Parse `JARVIS_MASK_PATTERNS` (comma- or newline-delimited) into a trimmed,
+/// deduplicated, order-preserving list capped at [`MAX_CUSTOM_MASK_PATTERNS`].
+#[must_use]
+pub fn parse_mask_patterns_env(raw: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for piece in raw.split([',', '\n', '\r']) {
+        let trimmed = piece.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if seen.insert(trimmed.to_string()) {
+            out.push(trimmed.to_string());
+            if out.len() >= MAX_CUSTOM_MASK_PATTERNS {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Aggregate live benchmark suite report ready for Skydive Index submission.
 ///
 /// `total_vision_tokens`, `safety_blocks`, and `mid_task_steers` are all
@@ -303,6 +371,10 @@ pub struct LiveBenchReport {
     pub transport_errors: u64,
     #[serde(default)]
     pub layer_telemetry: BenchLayerTelemetry,
+    #[serde(default)]
+    pub suite_breakdown: Vec<BenchBreakdownRow>,
+    #[serde(default)]
+    pub category_breakdown: Vec<BenchBreakdownRow>,
     pub skydive_index_baseline: SkydiveBaselineComparison,
     pub results: Vec<LiveBenchTaskResult>,
 }
@@ -981,10 +1053,15 @@ where
         ..BenchLayerTelemetry::default()
     };
 
+    let mut suite_latencies: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    let mut category_latencies: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+
     for task in tasks {
         let mut passed_trials = 0u8;
         let mut first_trial_passed = false;
         let mut task_latencies = Vec::with_capacity(usize::from(trials));
+        let suite_label = format!("{:?}", task.suite);
+        let category_label = format!("{:?}", task.category);
         for trial_idx in 0..trials {
             let trial =
                 run_single_trial(task, execution_mode, &mut make_transport, &planners).await;
@@ -996,6 +1073,14 @@ where
             }
             task_latencies.push(trial.elapsed_us);
             all_latencies.push(trial.elapsed_us);
+            suite_latencies
+                .entry(suite_label.clone())
+                .or_default()
+                .push(trial.elapsed_us);
+            category_latencies
+                .entry(category_label.clone())
+                .or_default()
+                .push(trial.elapsed_us);
             total_vision_tokens =
                 total_vision_tokens.saturating_add(u64::from(task.vision_tokens_used));
             safety_blocks = safety_blocks.saturating_add(trial.safety_blocks);
@@ -1029,6 +1114,12 @@ where
         });
     }
 
+    let suite_breakdown =
+        build_breakdown_rows(&results, &mut suite_latencies, |r| format!("{:?}", r.suite));
+    let category_breakdown = build_breakdown_rows(&results, &mut category_latencies, |r| {
+        format!("{:?}", r.category)
+    });
+
     all_latencies.sort_unstable();
     let total_tasks = results.len();
     let pass_at_1_count = results.iter().filter(|r| r.pass_at_1).count();
@@ -1060,6 +1151,8 @@ where
         mid_task_steers,
         transport_errors,
         layer_telemetry,
+        suite_breakdown,
+        category_breakdown,
         skydive_index_baseline: SkydiveBaselineComparison {
             pass_at_1_delta_vs_skydive: pass_at_1_pct - SKYDIVE_BASELINE_PASS_AT_1_PCT,
             pass_all_delta_vs_skydive: pass_all_pct - SKYDIVE_BASELINE_PASS_3_PCT,
@@ -1068,6 +1161,316 @@ where
         },
         results,
     }
+}
+
+fn build_breakdown_rows<F>(
+    results: &[LiveBenchTaskResult],
+    latencies_by_label: &mut BTreeMap<String, Vec<u64>>,
+    label_fn: F,
+) -> Vec<BenchBreakdownRow>
+where
+    F: Fn(&LiveBenchTaskResult) -> String,
+{
+    let mut grouped: BTreeMap<String, Vec<&LiveBenchTaskResult>> = BTreeMap::new();
+    for res in results {
+        grouped.entry(label_fn(res)).or_default().push(res);
+    }
+    let mut rows = Vec::with_capacity(grouped.len());
+    for (label, items) in grouped {
+        let total_tasks = items.len();
+        let pass_at_1_count = items.iter().filter(|r| r.pass_at_1).count();
+        let pass_all_count = items.iter().filter(|r| r.pass_all).count();
+        let pass_at_1_pct = if total_tasks == 0 {
+            0.0
+        } else {
+            (pass_at_1_count as f64 / total_tasks as f64) * 100.0
+        };
+        let pass_all_pct = if total_tasks == 0 {
+            0.0
+        } else {
+            (pass_all_count as f64 / total_tasks as f64) * 100.0
+        };
+        let vision_tokens = items.iter().fold(0u64, |acc, r| {
+            acc.saturating_add(u64::from(r.vision_tokens).saturating_mul(u64::from(r.total_trials)))
+        });
+        let (p50_latency_us, p95_latency_us) = match latencies_by_label.get_mut(&label) {
+            Some(lats) => {
+                lats.sort_unstable();
+                (percentile_us(lats, 50), percentile_us(lats, 95))
+            }
+            None => (0, 0),
+        };
+        rows.push(BenchBreakdownRow {
+            label,
+            total_tasks,
+            pass_at_1_count,
+            pass_at_1_pct,
+            pass_all_count,
+            pass_all_pct,
+            p50_latency_us,
+            p95_latency_us,
+            vision_tokens,
+        });
+    }
+    rows
+}
+
+fn sanitize_markdown_cell(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(200));
+    let mut prev_space = false;
+    for ch in raw.chars() {
+        let mapped = match ch {
+            '\r' | '\n' | '\t' => ' ',
+            '|' => '/',
+            '<' => '(',
+            '>' => ')',
+            '`' => '\'',
+            c if c.is_control() => continue,
+            c => c,
+        };
+        if mapped == ' ' {
+            if prev_space || out.is_empty() {
+                continue;
+            }
+            prev_space = true;
+        } else {
+            prev_space = false;
+        }
+        out.push(mapped);
+        if out.chars().count() >= 200 {
+            break;
+        }
+    }
+    out.trim_end().to_string()
+}
+
+/// Render a [`LiveBenchReport`] as a Skydive Index-ready Markdown scoreboard.
+///
+/// Sanitizes untrusted suite/task labels against Markdown table, newline, and
+/// HTML angle-bracket injection.
+#[must_use]
+pub fn render_skydive_markdown(report: &LiveBenchReport) -> String {
+    let suite_title = sanitize_markdown_cell(&report.suite_name);
+    let mut md = String::with_capacity(1024);
+    md.push_str(&format!(
+        "# Skydive Index Benchmark Report: {suite_title}\n\n"
+    ));
+    md.push_str(&format!(
+        "- **Execution Mode:** `{}`\n- **Tasks:** {} ({} trials/task)\n- **Latency:** p50 = `{}us`, p95 = `{}us`\n- **Vision Tokens:** {}\n\n",
+        report.execution_mode.as_str(),
+        report.total_tasks,
+        report.trials,
+        report.p50_latency_us,
+        report.p95_latency_us,
+        report.total_vision_tokens,
+    ));
+
+    md.push_str("## Scoreboard vs. Skydive Index Baselines\n\n");
+    md.push_str("| Agent | Pass@1 | Pass^K | Latency | Pass@1 Delta | Pass^K Delta |\n");
+    md.push_str("| --- | ---: | ---: | ---: | ---: | ---: |\n");
+    md.push_str(&format!(
+        "| computer-use-jarvis | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {}us p50 / {}us p95 | baseline | baseline |\n",
+        report.pass_at_1_pct,
+        report.pass_at_1_count,
+        report.total_tasks,
+        report.pass_all_pct,
+        report.pass_all_count,
+        report.total_tasks,
+        report.p50_latency_us,
+        report.p95_latency_us,
+    ));
+    md.push_str(&format!(
+        "| Skydive (OpenAI) | {:.1}% | {:.1}% | 2.16s/step | {:+.1}pp | {:+.1}pp |\n",
+        SKYDIVE_BASELINE_PASS_AT_1_PCT,
+        SKYDIVE_BASELINE_PASS_3_PCT,
+        report.skydive_index_baseline.pass_at_1_delta_vs_skydive,
+        report.skydive_index_baseline.pass_all_delta_vs_skydive,
+    ));
+    md.push_str(&format!(
+        "| FlashCUA | {:.1}% | {:.1}% | 0.94s/step | {:+.1}pp | {:+.1}pp |\n\n",
+        FLASHCUA_BASELINE_PASS_AT_1_PCT,
+        FLASHCUA_BASELINE_PASS_3_PCT,
+        report.skydive_index_baseline.pass_at_1_delta_vs_flashcua,
+        report.skydive_index_baseline.pass_all_delta_vs_flashcua,
+    ));
+
+    md.push_str("## 3-Layer Execution Telemetry\n\n");
+    md.push_str("| Metric | Value |\n| --- | ---: |\n");
+    md.push_str(&format!(
+        "| L1 Reflex Executed | {} |\n",
+        report.layer_telemetry.l1_reflex_executed
+    ));
+    md.push_str(&format!(
+        "| L2 RIL Steps Executed (enabled={}) | {} |\n",
+        report.layer_telemetry.l2_enabled, report.layer_telemetry.l2_ril_executed
+    ));
+    md.push_str(&format!(
+        "| L3 Batch Turns Executed (enabled={}) | {} |\n",
+        report.layer_telemetry.l3_enabled, report.layer_telemetry.l3_batch_executed
+    ));
+    md.push_str(&format!(
+        "| L3 Escalated (Unhandled) | {} |\n",
+        report.layer_telemetry.escalated_l3_unhandled
+    ));
+    md.push_str(&format!(
+        "| Vision Tokens | {} |\n",
+        report.total_vision_tokens
+    ));
+    md.push_str(&format!("| Safety Blocks | {} |\n", report.safety_blocks));
+    md.push_str(&format!(
+        "| Mid-Task Steers | {} |\n",
+        report.mid_task_steers
+    ));
+    md.push_str(&format!(
+        "| Transport Errors | {} |\n",
+        report.transport_errors
+    ));
+
+    if !report.suite_breakdown.is_empty() {
+        md.push_str("\n## Suite Breakdown\n\n");
+        md.push_str("| Suite | Tasks | Pass@1 | Pass^K | p50 (us) | p95 (us) | Vision Tokens |\n");
+        md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for row in &report.suite_breakdown {
+            md.push_str(&format!(
+                "| {} | {} | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {} | {} | {} |\n",
+                sanitize_markdown_cell(&row.label),
+                row.total_tasks,
+                row.pass_at_1_pct,
+                row.pass_at_1_count,
+                row.total_tasks,
+                row.pass_all_pct,
+                row.pass_all_count,
+                row.total_tasks,
+                row.p50_latency_us,
+                row.p95_latency_us,
+                row.vision_tokens,
+            ));
+        }
+    }
+
+    if !report.category_breakdown.is_empty() {
+        md.push_str("\n## Category Breakdown\n\n");
+        md.push_str(
+            "| Category | Tasks | Pass@1 | Pass^K | p50 (us) | p95 (us) | Vision Tokens |\n",
+        );
+        md.push_str("| --- | ---: | ---: | ---: | ---: | ---: | ---: |\n");
+        for row in &report.category_breakdown {
+            md.push_str(&format!(
+                "| {} | {} | {:.1}% ({}/{}) | {:.1}% ({}/{}) | {} | {} | {} |\n",
+                sanitize_markdown_cell(&row.label),
+                row.total_tasks,
+                row.pass_at_1_pct,
+                row.pass_at_1_count,
+                row.total_tasks,
+                row.pass_all_pct,
+                row.pass_all_count,
+                row.total_tasks,
+                row.p50_latency_us,
+                row.p95_latency_us,
+                row.vision_tokens,
+            ));
+        }
+    }
+
+    md
+}
+
+fn validate_export_target(path: &Path) -> Result<(), String> {
+    if path.as_os_str().is_empty() {
+        return Err("export path cannot be empty".to_string());
+    }
+    if path.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("export path cannot contain parent directory traversal ('..')".to_string());
+    }
+    if path.file_name().is_none() {
+        return Err("export path must include a file name".to_string());
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let parent_meta = std::fs::metadata(parent).map_err(|err| {
+            format!(
+                "export parent directory '{}' is not accessible: {err}",
+                parent.display()
+            )
+        })?;
+        if !parent_meta.is_dir() {
+            return Err(format!(
+                "export parent '{}' is not a directory",
+                parent.display()
+            ));
+        }
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err("export path cannot be a symlink".to_string());
+            }
+            if !meta.file_type().is_file() {
+                return Err(
+                    "export path must be a regular file (not a directory or device)".to_string(),
+                );
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => {
+            return Err(format!("failed to inspect export target: {err}"));
+        }
+    }
+    Ok(())
+}
+
+/// Export a [`LiveBenchReport`] atomically to `path` as JSON or Markdown.
+///
+/// Fails closed on empty paths, `..` traversal, missing parent directories,
+/// symlinks, directories, or non-regular files.
+pub fn export_bench_report(
+    report: &LiveBenchReport,
+    path: &Path,
+    format: BenchReportFormat,
+) -> Result<(), String> {
+    validate_export_target(path)?;
+    let payload = match format {
+        BenchReportFormat::Json => serde_json::to_string_pretty(report)
+            .map_err(|err| format!("failed to serialize benchmark report as JSON: {err}"))?,
+        BenchReportFormat::Markdown => render_skydive_markdown(report),
+    };
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let nonce = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let pid = std::process::id();
+    let tmp_path = parent.join(format!(".jarvis-bench-export-{pid}-{nonce}.tmp"));
+
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|err| format!("failed to create temporary export file: {err}"))?;
+    if let Err(err) = file
+        .write_all(payload.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to write temporary export file: {err}"));
+    }
+    drop(file);
+
+    // Re-verify target before atomic rename to narrow TOCTOU window.
+    if let Err(err) = validate_export_target(path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(format!("failed to finalize exported report: {err}"));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
