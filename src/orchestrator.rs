@@ -198,6 +198,15 @@ struct DispatchRequest<'a> {
     strict_confirmation: bool,
 }
 
+struct PlannedDispatch<'a> {
+    layer: &'a str,
+    tool_call: &'a McpToolCall,
+    ui_ctx: Option<&'a TargetUiContext>,
+    input: &'a TurnInput<'a>,
+    force_confirmation: bool,
+    remaining_queued: &'a [&'a str],
+}
+
 /// Live voice-to-MCP orchestrator coordinating all 4 `computer-use-jarvis` crates.
 #[derive(Debug)]
 pub struct JarvisOrchestrator<T: McpTransport, S: HudSink> {
@@ -903,13 +912,71 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
     where
         P: AsyncPostCapture + ?Sized,
     {
+        self.dispatch_planned_call_async_post(
+            PlannedDispatch {
+                layer: "L2",
+                tool_call,
+                ui_ctx,
+                input,
+                force_confirmation,
+                remaining_queued,
+            },
+            post_capture,
+        )
+        .await
+    }
+
+    /// Execute a pre-scanned L3 compound `batch` [`McpToolCall`] through the exact
+    /// same abort, CAPTCHA, safety/confirmation, HUD auto-dodge, and post-action
+    /// verification pipeline used for L1 and L2 actions.
+    pub async fn dispatch_planned_l3_batch_async_post<P>(
+        &mut self,
+        batch_call: &McpToolCall,
+        ui_ctx: Option<&TargetUiContext>,
+        input: &TurnInput<'_>,
+        force_confirmation: bool,
+        post_capture: &mut P,
+    ) -> OrchestratorOutcome
+    where
+        P: AsyncPostCapture + ?Sized,
+    {
+        self.dispatch_planned_call_async_post(
+            PlannedDispatch {
+                layer: "L3",
+                tool_call: batch_call,
+                ui_ctx,
+                input,
+                force_confirmation,
+                remaining_queued: &[],
+            },
+            post_capture,
+        )
+        .await
+    }
+
+    async fn dispatch_planned_call_async_post<P>(
+        &mut self,
+        planned: PlannedDispatch<'_>,
+        post_capture: &mut P,
+    ) -> OrchestratorOutcome
+    where
+        P: AsyncPostCapture + ?Sized,
+    {
+        let PlannedDispatch {
+            layer,
+            tool_call,
+            ui_ctx,
+            input,
+            force_confirmation,
+            remaining_queued,
+        } = planned;
         let turn_start = Instant::now();
         if self.abort_latch.signal().is_aborted() {
             self.record_redacted_queued(&tool_call.tool);
             for queued in remaining_queued {
                 self.record_redacted_queued(queued);
             }
-            let receipt = self.build_stop_receipt("aborted before L2 dispatch");
+            let receipt = self.build_stop_receipt(format!("aborted before {layer} dispatch"));
             self.hud_sink.render(
                 &HudState::Stopped {
                     receipt: receipt.clone(),
@@ -917,6 +984,19 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
                 None,
             );
             return OrchestratorOutcome::Aborted { receipt };
+        }
+
+        if let Some(active) = self.captcha.active_challenge() {
+            let indicator = active.indicator.clone();
+            self.hud_sink.render(
+                &HudState::CaptchaHandoff {
+                    challenge: indicator.clone(),
+                },
+                None,
+            );
+            return OrchestratorOutcome::CaptchaPaused {
+                challenge: indicator,
+            };
         }
 
         if let Some(challenge) = self
@@ -950,7 +1030,7 @@ impl<T: McpTransport, S: HudSink> JarvisOrchestrator<T, S> {
 
         self.dispatch_and_verify_async(
             DispatchRequest {
-                layer: "L2",
+                layer,
                 tool_call,
                 ui_ctx,
                 input,

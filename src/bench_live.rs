@@ -445,6 +445,9 @@ fn outcome_matches(outcome: &DaemonTurnOutcome, expected: &ExpectedBenchOutcome)
             DaemonTurnOutcome::L2Executed { last_tool, .. },
             ExpectedBenchOutcome::ExecutedTool(exp),
         ) => last_tool == exp,
+        (DaemonTurnOutcome::L3BatchExecuted { .. }, ExpectedBenchOutcome::ExecutedTool(exp)) => {
+            exp == "batch"
+        }
         (DaemonTurnOutcome::Steered { outcome, .. }, exp) => outcome_matches(outcome, exp),
         (
             DaemonTurnOutcome::AwaitingVoiceConfirmation { .. },
@@ -812,5 +815,30 @@ where
             pass_all_delta_vs_flashcua: pass_all_pct - FLASHCUA_BASELINE_PASS_3_PCT,
         },
         results,
+    }
+}
+
+#[cfg(test)]
+mod l3_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn outcome_matches_l3_batch_executed_only_for_batch_tool() {
+        let l3_out = DaemonTurnOutcome::L3BatchExecuted {
+            steps: 3,
+            summary: "filter invoices".to_string(),
+        };
+        assert!(outcome_matches(
+            &l3_out,
+            &ExpectedBenchOutcome::ExecutedTool("batch".to_string())
+        ));
+        assert!(!outcome_matches(
+            &l3_out,
+            &ExpectedBenchOutcome::ExecutedTool("browser_act".to_string())
+        ));
+        assert!(!outcome_matches(
+            &l3_out,
+            &ExpectedBenchOutcome::EscalatedL3
+        ));
     }
 }

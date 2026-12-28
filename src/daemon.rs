@@ -8,17 +8,18 @@ use crate::live_session::{LiveVoicePipeline, VoicePollResult};
 use crate::orchestrator::{AsyncPostCapture, OrchestratorOutcome, PostCaptureFuture, TurnInput};
 use jarvis_audio_stt::SttBackend;
 use jarvis_audio_stt::capture::AudioCaptureSource;
-use jarvis_context_router_mcp::McpToolCall;
 use jarvis_context_router_mcp::grounding::{VisibleControl, parse_snapshot_controls};
 use jarvis_context_router_mcp::l2_live::L2LiveClient;
 use jarvis_context_router_mcp::l2_stream::L2StreamEvent;
+use jarvis_context_router_mcp::l3_batch::{L3BatchPlan, L3BatchPreScan, compile_verified_l3_batch};
 use jarvis_context_router_mcp::mcp_client::{McpToolOutput, McpTransport};
-use jarvis_context_router_mcp::privacy::FirstFramePreview;
+use jarvis_context_router_mcp::privacy::{FirstFramePreview, redact_sensitive_snapshot};
 use jarvis_context_router_mcp::safety::{
     ConfirmationChallenge, SafetyVerdict, TargetUiContext, evaluate_tool_call,
 };
 use jarvis_context_router_mcp::streaming::{TranscriptChunk, contains_barge_in};
 use jarvis_context_router_mcp::verifier::{FocusExpectation, UiFrameSnapshot};
+use jarvis_context_router_mcp::{DeltaContext, McpToolCall};
 use jarvis_hotkey_abort::AbortSignal;
 use jarvis_hotkey_abort::global_hotkey::OsHotkeyDriver;
 use jarvis_hud_overlay::StopReceipt;
@@ -184,7 +185,10 @@ pub struct DaemonMetrics {
     pub ticks: u64,
     pub l1_executed: u64,
     pub l2_executed: u64,
+    /// Unhandled L3 escalations returning `DaemonTurnOutcome::EscalatedL3` (e.g. `NoopL3BatchPlanner`).
     pub l3_escalated: u64,
+    /// L3 escalations compiled and executed via a single compound `batch` MCP call.
+    pub l3_batch_executed: u64,
     pub aborts: u64,
     pub confirmations_requested: u64,
     pub confirmations_approved: u64,
@@ -285,6 +289,13 @@ enum PendingActionKind {
         confirm_step_idx: usize,
         prompt: String,
     },
+    L3Batch {
+        batch_call: McpToolCall,
+        step_count: usize,
+        ui_ctx: Option<TargetUiContext>,
+        summary: String,
+        prompt: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -321,6 +332,33 @@ impl L2RilPlanner for NoopL2RilPlanner {
         _abort_signal: &'a AbortSignal,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PlannedL2Step>, String>> + Send + 'a>> {
         Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+/// Async L3 compound `batch` planner interface invoked when both L1 and L2 escalate.
+pub trait L3BatchPlanner: Send + Sync {
+    fn plan_batch<'a>(
+        &'a self,
+        utterance: &'a str,
+        redacted_snapshot: &'a str,
+        delta: &'a DeltaContext,
+        abort_signal: &'a AbortSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<L3BatchPlan>, String>> + Send + 'a>>;
+}
+
+/// Default L3 planner that returns `Ok(None)`, preserving `DaemonTurnOutcome::EscalatedL3`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct NoopL3BatchPlanner;
+
+impl L3BatchPlanner for NoopL3BatchPlanner {
+    fn plan_batch<'a>(
+        &'a self,
+        _utterance: &'a str,
+        _redacted_snapshot: &'a str,
+        _delta: &'a DeltaContext,
+        _abort_signal: &'a AbortSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<Option<L3BatchPlan>, String>> + Send + 'a>> {
+        Box::pin(async { Ok(None) })
     }
 }
 
@@ -712,11 +750,49 @@ pub enum DaemonTurnOutcome {
         steps: usize,
         last_tool: String,
     },
+    L3BatchExecuted {
+        steps: usize,
+        summary: String,
+    },
     Steered {
         steps_completed_before_steer: usize,
         steer_utterance: String,
         outcome: Box<DaemonTurnOutcome>,
     },
+}
+
+/// Build a secret-redacted [`DeltaContext`] from the active [`LiveContextSnapshot`]
+/// and already-redacted semantic snapshot so L3 planners receive live window, tab,
+/// and DOM delta context with zero vision tokens.
+fn build_live_delta_context(ctx: &LiveContextSnapshot, redacted_snapshot: &str) -> DeltaContext {
+    let tabs_summary = match (ctx.active_tab_id.as_deref(), ctx.url.as_deref()) {
+        (Some(tab), Some(url)) => {
+            let (redacted_url, _) = redact_sensitive_snapshot(url, &[]);
+            Some(format!("tab={tab} url={redacted_url}"))
+        }
+        (Some(tab), None) => Some(format!("tab={tab}")),
+        (None, Some(url)) => {
+            let (redacted_url, _) = redact_sensitive_snapshot(url, &[]);
+            Some(format!("url={redacted_url}"))
+        }
+        (None, None) => None,
+    };
+    let desktop_summary = if ctx.window_title.trim().is_empty() {
+        None
+    } else {
+        let (redacted_title, _) = redact_sensitive_snapshot(ctx.window_title.trim(), &[]);
+        Some(format!("window={redacted_title}"))
+    };
+    let snapshot_diff = if redacted_snapshot.trim().is_empty() {
+        None
+    } else {
+        Some(redacted_snapshot.to_string())
+    };
+    DeltaContext {
+        tabs_summary,
+        desktop_summary,
+        snapshot_diff,
+    }
 }
 
 /// Resolve and validate `TargetUiContext` for an L2-planned tool call.
@@ -767,8 +843,7 @@ fn resolve_l2_ui_context(
 }
 
 /// Live Jarvis daemon coordinating voice pipeline, multi-turn confirmation
-/// challenges, live L2 RIL fallback, and telemetry.
-#[derive(Debug)]
+/// challenges, live L2 RIL fallback, L3 compound batch execution, and telemetry.
 pub struct JarvisDaemon<
     D: OsHotkeyDriver,
     M: AudioCaptureSource,
@@ -778,10 +853,31 @@ pub struct JarvisDaemon<
 > {
     pipeline: LiveVoicePipeline<D, M, B, T>,
     l2_planner: P,
+    l3_planner: Arc<dyn L3BatchPlanner>,
     config: DaemonConfig,
     metrics: DaemonMetrics,
     pending_confirmation: Option<PendingConfirmation>,
     steer_queue: VoiceSteerQueue,
+}
+
+impl<
+    D: OsHotkeyDriver + std::fmt::Debug,
+    M: AudioCaptureSource + std::fmt::Debug,
+    B: SttBackend + std::fmt::Debug,
+    T: McpTransport + std::fmt::Debug,
+    P: L2RilPlanner + std::fmt::Debug,
+> std::fmt::Debug for JarvisDaemon<D, M, B, T, P>
+{
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("JarvisDaemon")
+            .field("pipeline", &self.pipeline)
+            .field("l2_planner", &self.l2_planner)
+            .field("config", &self.config)
+            .field("metrics", &self.metrics)
+            .field("pending_confirmation", &self.pending_confirmation)
+            .field("steer_queue", &self.steer_queue)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P: L2RilPlanner>
@@ -796,11 +892,19 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
         Self {
             pipeline,
             l2_planner,
+            l3_planner: Arc::new(NoopL3BatchPlanner),
             config,
             metrics: DaemonMetrics::default(),
             pending_confirmation: None,
             steer_queue: VoiceSteerQueue::new(),
         }
+    }
+
+    /// Attach a custom L3 compound `batch` planner for escalations that fall through L1 and L2.
+    #[must_use]
+    pub fn with_l3_planner(mut self, planner: Arc<dyn L3BatchPlanner>) -> Self {
+        self.l3_planner = planner;
+        self
     }
 
     /// Return a cloneable handle to this daemon's live mid-task voice steering queue.
@@ -1212,6 +1316,58 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
                                 )
                                 .await;
                         }
+                        PendingActionKind::L3Batch {
+                            batch_call,
+                            step_count,
+                            ui_ctx,
+                            summary,
+                            prompt,
+                        } => {
+                            let before = self.build_before_frame(
+                                window_title,
+                                raw_snapshot,
+                                url,
+                                active_tab_id,
+                                now_ms,
+                            );
+                            let input = TurnInput {
+                                chunk: TranscriptChunk {
+                                    text: prompt,
+                                    is_final: true,
+                                    stability_ms: u32::MAX,
+                                },
+                                raw_snapshot,
+                                controls: &controls,
+                                target_rect: None,
+                                expected_focus: &focus,
+                                before_frame: &before,
+                                now_ms,
+                                approval_token: Some(approval_token.as_str()),
+                            };
+                            let outcome = self
+                                .pipeline
+                                .orchestrator_mut()
+                                .dispatch_planned_l3_batch_async_post(
+                                    &batch_call,
+                                    ui_ctx.as_ref(),
+                                    &input,
+                                    true,
+                                    post_capture,
+                                )
+                                .await;
+                            self.steer_queue.clear();
+                            if matches!(outcome, OrchestratorOutcome::Executed { .. }) {
+                                self.metrics.confirmations_approved =
+                                    self.metrics.confirmations_approved.saturating_add(1);
+                                self.metrics.l3_batch_executed =
+                                    self.metrics.l3_batch_executed.saturating_add(1);
+                                return Ok(DaemonTurnOutcome::L3BatchExecuted {
+                                    steps: step_count,
+                                    summary,
+                                });
+                            }
+                            return Ok(self.record_outcome_and_map(outcome, None, ctx));
+                        }
                     }
                 }
             }
@@ -1455,11 +1611,110 @@ impl<D: OsHotkeyDriver, M: AudioCaptureSource, B: SttBackend, T: McpTransport, P
             };
 
             if plan.is_empty() {
-                self.metrics.l3_escalated = self.metrics.l3_escalated.saturating_add(1);
-                break DaemonTurnOutcome::EscalatedL3 {
-                    prompt,
-                    redacted_snapshot,
+                if abort_signal.is_aborted() {
+                    let aborted = self
+                        .pipeline
+                        .emit_aborted(window_title, raw_snapshot, now_ms)
+                        .await;
+                    break self.record_outcome_and_map(aborted, None, &active_ctx);
+                }
+
+                let live_delta = build_live_delta_context(&active_ctx, &redacted_snapshot);
+                let l3_plan = match self
+                    .l3_planner
+                    .plan_batch(&prompt, &redacted_snapshot, &live_delta, &abort_signal)
+                    .await
+                {
+                    Ok(Some(l3_plan)) => l3_plan,
+                    Ok(None) => {
+                        self.metrics.l3_escalated = self.metrics.l3_escalated.saturating_add(1);
+                        break DaemonTurnOutcome::EscalatedL3 {
+                            prompt,
+                            redacted_snapshot,
+                        };
+                    }
+                    Err(err) => {
+                        if abort_signal.is_aborted() {
+                            let aborted = self
+                                .pipeline
+                                .emit_aborted(window_title, raw_snapshot, now_ms)
+                                .await;
+                            break self.record_outcome_and_map(aborted, None, &active_ctx);
+                        }
+                        self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                        break DaemonTurnOutcome::Blocked {
+                            reason: format!("L3 planner error: {err}"),
+                        };
+                    }
                 };
+
+                let (batch_call, step_count, ui_ctx, summary, force_confirmation) =
+                    match compile_verified_l3_batch(&l3_plan, &controls) {
+                        L3BatchPreScan::Blocked { reason } => {
+                            self.metrics.blocked = self.metrics.blocked.saturating_add(1);
+                            break DaemonTurnOutcome::Blocked { reason };
+                        }
+                        L3BatchPreScan::Ready {
+                            batch_call,
+                            step_count,
+                            ui_ctx,
+                            summary,
+                        } => (batch_call, step_count, ui_ctx, summary, false),
+                        L3BatchPreScan::RequireConfirmation {
+                            batch_call,
+                            step_count,
+                            ui_ctx,
+                            summary,
+                            ..
+                        } => (batch_call, step_count, ui_ctx, summary, true),
+                    };
+
+                let batch_before =
+                    self.build_before_frame(window_title, raw_snapshot, url, active_tab_id, now_ms);
+                let batch_input = TurnInput {
+                    chunk: TranscriptChunk {
+                        text: prompt.clone(),
+                        is_final: true,
+                        stability_ms: u32::MAX,
+                    },
+                    raw_snapshot,
+                    controls: &controls,
+                    target_rect: None,
+                    expected_focus: &focus,
+                    before_frame: &batch_before,
+                    now_ms,
+                    approval_token: None,
+                };
+                let batch_out = self
+                    .pipeline
+                    .orchestrator_mut()
+                    .dispatch_planned_l3_batch_async_post(
+                        &batch_call,
+                        ui_ctx.as_ref(),
+                        &batch_input,
+                        force_confirmation,
+                        post_capture,
+                    )
+                    .await;
+
+                if matches!(batch_out, OrchestratorOutcome::Executed { .. }) {
+                    self.metrics.l3_batch_executed =
+                        self.metrics.l3_batch_executed.saturating_add(1);
+                    break DaemonTurnOutcome::L3BatchExecuted {
+                        steps: step_count,
+                        summary,
+                    };
+                }
+
+                let pending = matches!(batch_out, OrchestratorOutcome::ConfirmationRequired { .. })
+                    .then_some(PendingActionKind::L3Batch {
+                        batch_call,
+                        step_count,
+                        ui_ctx,
+                        summary,
+                        prompt,
+                    });
+                break self.record_outcome_and_map(batch_out, pending, &active_ctx);
             }
 
             if plan.len() > self.config.max_l2_actions_per_turn {
