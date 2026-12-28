@@ -189,6 +189,26 @@ pub struct BenchTrendCliOptions {
     pub report_format: Option<BenchReportFormat>,
     #[serde(default)]
     pub fail_on_flaky: bool,
+    #[serde(default)]
+    pub gates: crate::bench_trend::TrendGateThresholds,
+}
+
+/// CLI options for directory-backed `--bench-trend-dir <dir>` multi-run analysis.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct BenchTrendDirCliOptions {
+    pub reports_dir: String,
+    #[serde(default)]
+    pub last: Option<usize>,
+    #[serde(default)]
+    pub json_output: bool,
+    #[serde(default)]
+    pub out_path: Option<String>,
+    #[serde(default)]
+    pub report_format: Option<BenchReportFormat>,
+    #[serde(default)]
+    pub fail_on_flaky: bool,
+    #[serde(default)]
+    pub gates: crate::bench_trend::TrendGateThresholds,
 }
 
 /// Top-level CLI command parsed from process arguments.
@@ -202,6 +222,7 @@ pub enum CliCommand {
     BenchPack(BenchPackCliOptions),
     BenchDiff(BenchDiffCliOptions),
     BenchTrend(BenchTrendCliOptions),
+    BenchTrendDir(BenchTrendDirCliOptions),
     Demo(String),
     Daemon(DaemonCliOptions),
 }
@@ -219,6 +240,9 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliCommand, CliError> {
         "--bench-pack" => parse_bench_pack_flags(&args[1..]).map(CliCommand::BenchPack),
         "--bench-diff" => parse_bench_diff_flags(&args[1..]).map(CliCommand::BenchDiff),
         "--bench-trend" => parse_bench_trend_flags(&args[1..]).map(CliCommand::BenchTrend),
+        "--bench-trend-dir" => {
+            parse_bench_trend_dir_flags(&args[1..]).map(CliCommand::BenchTrendDir)
+        }
         "--demo" => Ok(CliCommand::Demo(args[1..].join(" "))),
         "--daemon" => parse_daemon_flags(&args[1..]).map(CliCommand::Daemon),
         _ => Ok(CliCommand::Demo(args.join(" "))),
@@ -880,14 +904,122 @@ fn parse_bench_diff_flags(args: &[String]) -> Result<BenchDiffCliOptions, CliErr
     Ok(opts)
 }
 
+#[derive(Default)]
+struct TrendCommonFlags {
+    json_output: bool,
+    out_path: Option<String>,
+    report_format: Option<BenchReportFormat>,
+    fail_on_flaky: bool,
+    gates: crate::bench_trend::TrendGateThresholds,
+}
+
+fn try_parse_trend_common_flag(
+    arg: &str,
+    args: &[String],
+    idx: &mut usize,
+    common: &mut TrendCommonFlags,
+) -> Result<bool, CliError> {
+    match arg {
+        "--json" => {
+            if common.json_output {
+                return Err(CliError("duplicate --json flag".to_string()));
+            }
+            common.json_output = true;
+            Ok(true)
+        }
+        "--out" => {
+            if common.out_path.is_some() {
+                return Err(CliError("duplicate --out flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--out")?;
+            if raw.trim().is_empty() || raw.starts_with('-') {
+                return Err(CliError(format!(
+                    "invalid --out path: {}",
+                    sanitize_hud_text(raw)
+                )));
+            }
+            common.out_path = Some(raw.to_string());
+            Ok(true)
+        }
+        "--format" => {
+            if common.report_format.is_some() {
+                return Err(CliError("duplicate --format flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--format")?;
+            let fmt = BenchReportFormat::parse(raw).map_err(CliError)?;
+            common.report_format = Some(fmt);
+            Ok(true)
+        }
+        "--fail-on-flaky" => {
+            if common.fail_on_flaky {
+                return Err(CliError("duplicate --fail-on-flaky flag".to_string()));
+            }
+            common.fail_on_flaky = true;
+            Ok(true)
+        }
+        "--max-flaky-tasks" => {
+            if common.gates.max_flaky_tasks.is_some() {
+                return Err(CliError("duplicate --max-flaky-tasks flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-flaky-tasks")?;
+            let val: usize = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-flaky-tasks value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_flaky_tasks = Some(val);
+            Ok(true)
+        }
+        "--max-pass-at-1-drop" => {
+            if common.gates.max_pass_at_1_drop_pp.is_some() {
+                return Err(CliError("duplicate --max-pass-at-1-drop flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-pass-at-1-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-pass-at-1-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_pass_at_1_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-pass-all-drop" => {
+            if common.gates.max_pass_all_drop_pp.is_some() {
+                return Err(CliError("duplicate --max-pass-all-drop flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-pass-all-drop")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-pass-all-drop value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_pass_all_drop_pp = Some(val);
+            Ok(true)
+        }
+        "--max-p95-ratio" => {
+            if common.gates.max_p95_ratio.is_some() {
+                return Err(CliError("duplicate --max-p95-ratio flag".to_string()));
+            }
+            let raw = next_flag_value(args, idx, "--max-p95-ratio")?;
+            let val: f64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-p95-ratio value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_p95_ratio = Some(val);
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
 fn parse_bench_trend_flags(args: &[String]) -> Result<BenchTrendCliOptions, CliError> {
-    let mut opts = BenchTrendCliOptions {
-        report_paths: Vec::new(),
-        json_output: false,
-        out_path: None,
-        report_format: None,
-        fail_on_flaky: false,
-    };
+    let mut report_paths = Vec::new();
+    let mut common = TrendCommonFlags::default();
     let mut idx = 0usize;
     let mut seen_flag = false;
 
@@ -903,75 +1035,44 @@ fn parse_bench_trend_flags(args: &[String]) -> Result<BenchTrendCliOptions, CliE
             if arg.trim().is_empty() {
                 return Err(CliError("empty report path in --bench-trend".to_string()));
             }
-            opts.report_paths.push(arg.to_string());
+            report_paths.push(arg.to_string());
             idx = idx.saturating_add(1);
             continue;
         }
         seen_flag = true;
-        match arg {
-            "--json" => {
-                if opts.json_output {
-                    return Err(CliError("duplicate --json flag".to_string()));
-                }
-                opts.json_output = true;
-            }
-            "--out" => {
-                if opts.out_path.is_some() {
-                    return Err(CliError("duplicate --out flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--out")?;
-                if raw.trim().is_empty() || raw.starts_with('-') {
-                    return Err(CliError(format!(
-                        "invalid --out path: {}",
-                        sanitize_hud_text(raw)
-                    )));
-                }
-                opts.out_path = Some(raw.to_string());
-            }
-            "--format" => {
-                if opts.report_format.is_some() {
-                    return Err(CliError("duplicate --format flag".to_string()));
-                }
-                let raw = next_flag_value(args, &mut idx, "--format")?;
-                let fmt = BenchReportFormat::parse(raw).map_err(CliError)?;
-                opts.report_format = Some(fmt);
-            }
-            "--fail-on-flaky" => {
-                if opts.fail_on_flaky {
-                    return Err(CliError("duplicate --fail-on-flaky flag".to_string()));
-                }
-                opts.fail_on_flaky = true;
-            }
-            unknown => {
-                return Err(CliError(format!(
-                    "unknown --bench-trend flag: {}",
-                    sanitize_hud_text(unknown)
-                )));
-            }
+        if !try_parse_trend_common_flag(arg, args, &mut idx, &mut common)? {
+            return Err(CliError(format!(
+                "unknown --bench-trend flag: {}",
+                sanitize_hud_text(arg)
+            )));
         }
         idx = idx.saturating_add(1);
     }
 
-    if opts.report_paths.len() < 2 {
+    if report_paths.len() < 2 {
         return Err(CliError(
             "--bench-trend requires at least 2 report JSON paths".to_string(),
         ));
     }
-    if opts.report_paths.len() > crate::bench_trend::MAX_TREND_REPORTS {
+    if report_paths.len() > crate::bench_trend::MAX_TREND_REPORTS {
         return Err(CliError(format!(
             "--bench-trend accepts at most {} report paths (got {})",
             crate::bench_trend::MAX_TREND_REPORTS,
-            opts.report_paths.len()
+            report_paths.len()
         )));
     }
-    if opts.json_output && opts.report_format == Some(BenchReportFormat::Markdown) {
+    if common.json_output && common.report_format == Some(BenchReportFormat::Markdown) {
         return Err(CliError(
             "cannot combine --json and --format markdown".to_string(),
         ));
     }
-    if let Some(out_path) = opts.out_path.as_deref() {
+    common
+        .gates
+        .validate()
+        .map_err(|err| CliError(err.to_string()))?;
+    if let Some(out_path) = common.out_path.as_deref() {
         let out_p = std::path::Path::new(out_path);
-        for (i, rp) in opts.report_paths.iter().enumerate() {
+        for (i, rp) in report_paths.iter().enumerate() {
             if out_p == std::path::Path::new(rp) {
                 return Err(CliError(format!(
                     "--out cannot use the same path as input report[{i}]"
@@ -979,7 +1080,77 @@ fn parse_bench_trend_flags(args: &[String]) -> Result<BenchTrendCliOptions, CliE
             }
         }
     }
-    Ok(opts)
+    Ok(BenchTrendCliOptions {
+        report_paths,
+        json_output: common.json_output,
+        out_path: common.out_path,
+        report_format: common.report_format,
+        fail_on_flaky: common.fail_on_flaky,
+        gates: common.gates,
+    })
+}
+
+fn parse_bench_trend_dir_flags(args: &[String]) -> Result<BenchTrendDirCliOptions, CliError> {
+    let Some(dir_arg) = args.first() else {
+        return Err(CliError(
+            "--bench-trend-dir requires a directory path".to_string(),
+        ));
+    };
+    if dir_arg.trim().is_empty() || dir_arg.starts_with('-') {
+        return Err(CliError(format!(
+            "invalid --bench-trend-dir path: {}",
+            sanitize_hud_text(dir_arg)
+        )));
+    }
+    let mut last: Option<usize> = None;
+    let mut common = TrendCommonFlags::default();
+    let mut idx = 1usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if arg == "--last" {
+            if last.is_some() {
+                return Err(CliError("duplicate --last flag".to_string()));
+            }
+            let raw = next_flag_value(args, &mut idx, "--last")?;
+            let val: usize = raw.parse().map_err(|_| {
+                CliError(format!("invalid --last value: {}", sanitize_hud_text(raw)))
+            })?;
+            if !(2..=crate::bench_trend::MAX_TREND_REPORTS).contains(&val) {
+                return Err(CliError(format!(
+                    "--last must be between 2 and {} (got {val})",
+                    crate::bench_trend::MAX_TREND_REPORTS
+                )));
+            }
+            last = Some(val);
+        } else if !try_parse_trend_common_flag(arg, args, &mut idx, &mut common)? {
+            return Err(CliError(format!(
+                "unknown --bench-trend-dir flag: {}",
+                sanitize_hud_text(arg)
+            )));
+        }
+        idx = idx.saturating_add(1);
+    }
+
+    if common.json_output && common.report_format == Some(BenchReportFormat::Markdown) {
+        return Err(CliError(
+            "cannot combine --json and --format markdown".to_string(),
+        ));
+    }
+    common
+        .gates
+        .validate()
+        .map_err(|err| CliError(err.to_string()))?;
+
+    Ok(BenchTrendDirCliOptions {
+        reports_dir: dir_arg.clone(),
+        last,
+        json_output: common.json_output,
+        out_path: common.out_path,
+        report_format: common.report_format,
+        fail_on_flaky: common.fail_on_flaky,
+        gates: common.gates,
+    })
 }
 
 fn next_flag_value<'a>(
