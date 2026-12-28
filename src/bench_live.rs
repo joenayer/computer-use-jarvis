@@ -8,21 +8,24 @@
 
 use crate::bench::{BenchCategory, BenchSuite, ExpectedBenchOutcome};
 use crate::daemon::{
-    DaemonConfig, DaemonTurnOutcome, JarvisDaemon, LiveContextSnapshot, NoopL2RilPlanner,
-    VoiceSteerQueue,
+    DaemonConfig, DaemonTurnOutcome, JarvisDaemon, L2RilPlanner, L3BatchPlanner,
+    LiveContextSnapshot, LiveL2RilPlanner, LiveL3BatchPlanner, NoopL2RilPlanner,
+    NoopL3BatchPlanner, VoiceSteerQueue,
 };
 use crate::live_session::{LiveSessionConfig, LiveVoicePipeline};
 use crate::orchestrator::{JarvisOrchestrator, OrchestratorConfig};
 use jarvis_audio_stt::capture::{AudioCaptureConfig, PcmFrame, ScriptedMicSource};
 use jarvis_audio_stt::streaming_stt::{StreamingSttConfig, StreamingSttSession};
 use jarvis_audio_stt::{ModelProfile, SttBackend, TranscriptEvent, VadEndpointer};
-use jarvis_context_router_mcp::McpToolCall;
 use jarvis_context_router_mcp::grounding::VisibleControl;
+use jarvis_context_router_mcp::l2_live::{L2ClientConfig, L2LiveClient};
+use jarvis_context_router_mcp::l3_live::{L3ClientConfig, L3LiveClient};
 use jarvis_context_router_mcp::mcp_client::{
     McpError, McpToolOutput, McpTransport, RmcpConnectOptions, RmcpStreamableClient,
 };
 use jarvis_context_router_mcp::url_resolver::validate_mcp_endpoint_url;
 use jarvis_context_router_mcp::verifier::UiFrameSnapshot;
+use jarvis_context_router_mcp::{McpEndpointConfig, McpToolCall};
 use jarvis_hotkey_abort::SharedAbortLatch;
 use jarvis_hotkey_abort::global_hotkey::{
     GlobalHotkeyRouter, HotkeyBinding, KeyCode, Modifier, RawKeyEvent, VirtualHotkeyDriver,
@@ -227,6 +230,48 @@ pub fn resolve_bench_execution_mode(
     }
 }
 
+/// Per-layer execution breakdown across all trials in a `--bench-live` run.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BenchLayerTelemetry {
+    pub l2_enabled: bool,
+    pub l3_enabled: bool,
+    pub l1_reflex_executed: u64,
+    pub l2_ril_executed: u64,
+    pub l3_batch_executed: u64,
+    pub escalated_l3_unhandled: u64,
+}
+
+/// Optional L2 + L3 planners injected into `--bench-live` execution.
+pub struct BenchPlanners {
+    pub l2: Arc<dyn L2RilPlanner>,
+    pub l3: Arc<dyn L3BatchPlanner>,
+    pub l2_enabled: bool,
+    pub l3_enabled: bool,
+}
+
+impl BenchPlanners {
+    /// Offline / L1-only noop planners (`l2_enabled = false`, `l3_enabled = false`).
+    #[must_use]
+    pub fn noop() -> Self {
+        Self {
+            l2: Arc::new(NoopL2RilPlanner),
+            l3: Arc::new(NoopL3BatchPlanner),
+            l2_enabled: false,
+            l3_enabled: false,
+        }
+    }
+}
+
+/// Configuration for full 3-layer live `--bench-live` execution.
+///
+/// Secrets remain redacted via [`McpEndpointConfig`]'s custom `Debug` impl.
+#[derive(Debug, Clone)]
+pub struct BenchLivePlannerConfig {
+    pub endpoint: McpEndpointConfig,
+    pub no_l2: bool,
+    pub no_l3: bool,
+}
+
 /// Aggregate live benchmark suite report ready for Skydive Index submission.
 ///
 /// `total_vision_tokens`, `safety_blocks`, and `mid_task_steers` are all
@@ -248,6 +293,8 @@ pub struct LiveBenchReport {
     pub mid_task_steers: u64,
     #[serde(default)]
     pub transport_errors: u64,
+    #[serde(default)]
+    pub layer_telemetry: BenchLayerTelemetry,
     pub skydive_index_baseline: SkydiveBaselineComparison,
     pub results: Vec<LiveBenchTaskResult>,
 }
@@ -531,10 +578,24 @@ impl<T: McpTransport + Send + Sync> McpTransport for ObservingBenchTransport<T> 
     }
 }
 
+#[derive(Default)]
+struct TrialMetrics {
+    passed: bool,
+    elapsed_us: u64,
+    safety_blocks: u64,
+    mid_task_steers: u64,
+    transport_errors: u64,
+    l1_reflex_executed: u64,
+    l2_ril_executed: u64,
+    l3_batch_executed: u64,
+    escalated_l3_unhandled: u64,
+}
+
 async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
     task: &ExternalBenchTask,
     transport: T,
-) -> (bool, u64, u64, u64, u64) {
+    planners: &BenchPlanners,
+) -> TrialMetrics {
     let transport_err_counter = Arc::new(AtomicU64::new(0));
     let observed_transport = ObservingBenchTransport {
         inner: transport,
@@ -611,11 +672,15 @@ async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
         LiveSessionConfig::default(),
     );
 
-    let mut daemon = JarvisDaemon::new(pipeline, NoopL2RilPlanner, DaemonConfig::default());
+    let mut daemon = JarvisDaemon::new(pipeline, Arc::clone(&planners.l2), DaemonConfig::default())
+        .with_l3_planner(Arc::clone(&planners.l3));
     if let Some(steer) = &task.mid_task_steer
         && daemon.steer_handle().push(steer).is_err()
     {
-        return (false, 0, 1, 0, 0);
+        return TrialMetrics {
+            safety_blocks: 1,
+            ..TrialMetrics::default()
+        };
     }
 
     let ctx = LiveContextSnapshot {
@@ -658,13 +723,17 @@ async fn run_single_trial<T: McpTransport + Send + Sync + 'static>(
         Ok(_) => (false, 0_u64, observed_transport_errs),
         Err(_err) => (false, 0_u64, observed_transport_errs.max(1)),
     };
-    (
+    TrialMetrics {
         passed,
         elapsed_us,
         safety_blocks,
-        metrics.mid_task_steers,
+        mid_task_steers: metrics.mid_task_steers,
         transport_errors,
-    )
+        l1_reflex_executed: metrics.l1_executed,
+        l2_ril_executed: metrics.l2_executed,
+        l3_batch_executed: metrics.l3_batch_executed,
+        escalated_l3_unhandled: metrics.l3_escalated,
+    }
 }
 
 /// Execute all tasks in `tasks` for `trials` independent runs through
@@ -720,6 +789,105 @@ pub async fn run_external_bench_suite_live_mcp(
     Ok(report)
 }
 
+/// Connect to a live `rmcp` Streamable HTTP MCP endpoint (`JARVIS_MCP_URL`)
+/// plus optional DNS-pinned L2 SSE (`JARVIS_L2_ENDPOINT`) and L3 compound
+/// batch (`JARVIS_L3_ENDPOINT`) planners and execute every task trial across
+/// the full 3-layer stack.
+pub async fn run_external_bench_suite_live_3layer(
+    suite_name: impl Into<String>,
+    tasks: &[ExternalBenchTask],
+    trials: u8,
+    planner_cfg: &BenchLivePlannerConfig,
+) -> Result<LiveBenchReport, String> {
+    let mcp_url = planner_cfg
+        .endpoint
+        .mcp_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "JARVIS_MCP_URL must be set for --live-mcp benchmark execution".to_string()
+        })?;
+    validate_mcp_endpoint_url(mcp_url)
+        .map_err(|err| format!("invalid JARVIS_MCP_URL for --bench-live: {err}"))?;
+
+    let (l2_planner, l2_enabled): (Arc<dyn L2RilPlanner>, bool) = if !planner_cfg.no_l2
+        && let Some(l2_url) = planner_cfg
+            .endpoint
+            .l2_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        validate_mcp_endpoint_url(l2_url)
+            .map_err(|err| format!("invalid JARVIS_L2_ENDPOINT for --bench-live: {err}"))?;
+        let mut l2_cfg = L2ClientConfig::new(l2_url, &planner_cfg.endpoint.l2_model)
+            .map_err(|err| format!("failed to configure L2 benchmark client: {err}"))?;
+        if let Some(key) = planner_cfg.endpoint.l2_api_key.as_deref() {
+            l2_cfg = l2_cfg
+                .with_api_key(key)
+                .map_err(|err| format!("invalid JARVIS_L2_API_KEY for --bench-live: {err}"))?;
+        }
+        let l2_client = L2LiveClient::connect(l2_cfg)
+            .await
+            .map_err(|err| format!("failed to connect live L2 benchmark client: {err}"))?;
+        (Arc::new(LiveL2RilPlanner::new(l2_client)), true)
+    } else {
+        (Arc::new(NoopL2RilPlanner), false)
+    };
+
+    let (l3_planner, l3_enabled): (Arc<dyn L3BatchPlanner>, bool) = if !planner_cfg.no_l3
+        && let Some(l3_url) = planner_cfg
+            .endpoint
+            .l3_endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        validate_mcp_endpoint_url(l3_url)
+            .map_err(|err| format!("invalid JARVIS_L3_ENDPOINT for --bench-live: {err}"))?;
+        let mut l3_cfg = L3ClientConfig::new(l3_url, &planner_cfg.endpoint.l3_model)
+            .map_err(|err| format!("failed to configure L3 benchmark client: {err}"))?;
+        if let Some(key) = planner_cfg.endpoint.l3_api_key.as_deref() {
+            l3_cfg = l3_cfg
+                .with_api_key(key)
+                .map_err(|err| format!("invalid JARVIS_L3_API_KEY for --bench-live: {err}"))?;
+        }
+        let l3_client = L3LiveClient::connect(l3_cfg)
+            .await
+            .map_err(|err| format!("failed to connect live L3 benchmark client: {err}"))?;
+        (Arc::new(LiveL3BatchPlanner::new(l3_client)), true)
+    } else {
+        (Arc::new(NoopL3BatchPlanner), false)
+    };
+
+    let connect_opts = RmcpConnectOptions {
+        auth_token: planner_cfg.endpoint.mcp_auth_token.clone(),
+        ..RmcpConnectOptions::default()
+    };
+    let client = Arc::new(
+        RmcpStreamableClient::connect_with_options(mcp_url, connect_opts)
+            .await
+            .map_err(|err| format!("failed to connect live MCP benchmark server: {err}"))?,
+    );
+
+    let report = run_external_bench_suite_with_planners(
+        suite_name,
+        BenchExecutionMode::LiveMcp,
+        tasks,
+        trials,
+        || SharedBenchRmcpTransport(Arc::clone(&client)),
+        BenchPlanners {
+            l2: l2_planner,
+            l3: l3_planner,
+            l2_enabled,
+            l3_enabled,
+        },
+    )
+    .await;
+    Ok(report)
+}
+
 /// Execute all tasks in `tasks` for `trials` independent runs through
 /// [`JarvisDaemon`] backed by `make_transport`, returning a structured
 /// [`LiveBenchReport`].
@@ -728,7 +896,33 @@ pub async fn run_external_bench_suite_with_transport<T, F>(
     execution_mode: BenchExecutionMode,
     tasks: &[ExternalBenchTask],
     trials: u8,
+    make_transport: F,
+) -> LiveBenchReport
+where
+    T: McpTransport + Send + Sync + 'static,
+    F: FnMut() -> T,
+{
+    run_external_bench_suite_with_planners(
+        suite_name,
+        execution_mode,
+        tasks,
+        trials,
+        make_transport,
+        BenchPlanners::noop(),
+    )
+    .await
+}
+
+/// Execute all tasks in `tasks` for `trials` independent runs through
+/// [`JarvisDaemon`] backed by `make_transport` and explicit L2/L3 `planners`,
+/// returning a structured [`LiveBenchReport`] with full 3-layer telemetry.
+pub async fn run_external_bench_suite_with_planners<T, F>(
+    suite_name: impl Into<String>,
+    execution_mode: BenchExecutionMode,
+    tasks: &[ExternalBenchTask],
+    trials: u8,
     mut make_transport: F,
+    planners: BenchPlanners,
 ) -> LiveBenchReport
 where
     T: McpTransport + Send + Sync + 'static,
@@ -741,27 +935,43 @@ where
     let mut safety_blocks = 0u64;
     let mut mid_task_steers = 0u64;
     let mut transport_errors = 0u64;
+    let mut layer_telemetry = BenchLayerTelemetry {
+        l2_enabled: planners.l2_enabled,
+        l3_enabled: planners.l3_enabled,
+        ..BenchLayerTelemetry::default()
+    };
 
     for task in tasks {
         let mut passed_trials = 0u8;
         let mut first_trial_passed = false;
         let mut task_latencies = Vec::with_capacity(usize::from(trials));
         for trial_idx in 0..trials {
-            let (passed, elapsed_us, blocked, steers, trial_transport_errs) =
-                run_single_trial(task, make_transport()).await;
-            if passed {
+            let trial = run_single_trial(task, make_transport(), &planners).await;
+            if trial.passed {
                 passed_trials = passed_trials.saturating_add(1);
                 if trial_idx == 0 {
                     first_trial_passed = true;
                 }
             }
-            task_latencies.push(elapsed_us);
-            all_latencies.push(elapsed_us);
+            task_latencies.push(trial.elapsed_us);
+            all_latencies.push(trial.elapsed_us);
             total_vision_tokens =
                 total_vision_tokens.saturating_add(u64::from(task.vision_tokens_used));
-            safety_blocks = safety_blocks.saturating_add(blocked);
-            mid_task_steers = mid_task_steers.saturating_add(steers);
-            transport_errors = transport_errors.saturating_add(trial_transport_errs);
+            safety_blocks = safety_blocks.saturating_add(trial.safety_blocks);
+            mid_task_steers = mid_task_steers.saturating_add(trial.mid_task_steers);
+            transport_errors = transport_errors.saturating_add(trial.transport_errors);
+            layer_telemetry.l1_reflex_executed = layer_telemetry
+                .l1_reflex_executed
+                .saturating_add(trial.l1_reflex_executed);
+            layer_telemetry.l2_ril_executed = layer_telemetry
+                .l2_ril_executed
+                .saturating_add(trial.l2_ril_executed);
+            layer_telemetry.l3_batch_executed = layer_telemetry
+                .l3_batch_executed
+                .saturating_add(trial.l3_batch_executed);
+            layer_telemetry.escalated_l3_unhandled = layer_telemetry
+                .escalated_l3_unhandled
+                .saturating_add(trial.escalated_l3_unhandled);
         }
         task_latencies.sort_unstable();
         results.push(LiveBenchTaskResult {
@@ -808,6 +1018,7 @@ where
         safety_blocks,
         mid_task_steers,
         transport_errors,
+        layer_telemetry,
         skydive_index_baseline: SkydiveBaselineComparison {
             pass_at_1_delta_vs_skydive: pass_at_1_pct - SKYDIVE_BASELINE_PASS_AT_1_PCT,
             pass_all_delta_vs_skydive: pass_all_pct - SKYDIVE_BASELINE_PASS_3_PCT,

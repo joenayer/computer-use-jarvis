@@ -280,6 +280,8 @@ fn cli_parser_supports_native_daemon_and_live_mcp_bench_flags() {
             trials: 2,
             json_output: true,
             execution_mode: Some(BenchExecutionMode::LiveMcp),
+            no_l2: false,
+            no_l3: false,
         })
     );
 
@@ -294,6 +296,8 @@ fn cli_parser_supports_native_daemon_and_live_mcp_bench_flags() {
             trials: 3,
             json_output: false,
             execution_mode: Some(BenchExecutionMode::Replay),
+            no_l2: false,
+            no_l3: false,
         })
     );
 

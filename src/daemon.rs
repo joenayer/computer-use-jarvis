@@ -321,6 +321,17 @@ pub trait L2RilPlanner: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<PlannedL2Step>, String>> + Send + 'a>>;
 }
 
+impl L2RilPlanner for Arc<dyn L2RilPlanner> {
+    fn plan_ril<'a>(
+        &'a self,
+        utterance: &'a str,
+        redacted_snapshot: &'a str,
+        abort_signal: &'a AbortSignal,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<PlannedL2Step>, String>> + Send + 'a>> {
+        (**self).plan_ril(utterance, redacted_snapshot, abort_signal)
+    }
+}
+
 /// Offline / L1-only planner that always returns an empty plan (falls through to L3).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoopL2RilPlanner;

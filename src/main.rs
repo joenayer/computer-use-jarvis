@@ -2,8 +2,8 @@ use computer_use_jarvis::bench::{
     builtin_realtime_bench_15, builtin_skybench, run_benchmark_suite,
 };
 use computer_use_jarvis::bench_live::{
-    BenchExecutionMode, load_external_bench_file, resolve_bench_execution_mode,
-    run_external_bench_suite, run_external_bench_suite_live_mcp,
+    BenchExecutionMode, BenchLivePlannerConfig, load_external_bench_file,
+    resolve_bench_execution_mode, run_external_bench_suite, run_external_bench_suite_live_3layer,
 };
 use computer_use_jarvis::runtime::{
     CliCommand, DaemonRuntimeConfig, NativeHotkeyEventStream, parse_cli_args,
@@ -128,7 +128,7 @@ fn main() -> ExitCode {
         println!("       computer-use-jarvis --live-check");
         println!("       computer-use-jarvis --bench");
         println!(
-            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--live-mcp | --replay]"
+            "       computer-use-jarvis --bench-live <suite.jsonl> [--trials N] [--json] [--live-mcp | --replay] [--no-l2] [--no-l3]"
         );
         return ExitCode::SUCCESS;
     }
@@ -157,16 +157,24 @@ fn main() -> ExitCode {
                 opts.trials,
             )),
             BenchExecutionMode::LiveMcp => {
-                let Some(mcp_url) = env_cfg.mcp_url.as_deref() else {
+                if env_cfg
+                    .mcp_url
+                    .as_deref()
+                    .is_none_or(|u| u.trim().is_empty())
+                {
                     eprintln!("bench-live failed: --live-mcp requires JARVIS_MCP_URL");
                     return ExitCode::FAILURE;
+                }
+                let planner_cfg = BenchLivePlannerConfig {
+                    endpoint: env_cfg,
+                    no_l2: opts.no_l2,
+                    no_l3: opts.no_l3,
                 };
-                match rt.block_on(run_external_bench_suite_live_mcp(
+                match rt.block_on(run_external_bench_suite_live_3layer(
                     &opts.suite_path,
                     &tasks,
                     opts.trials,
-                    mcp_url,
-                    env_cfg.mcp_auth_token.as_deref(),
+                    &planner_cfg,
                 )) {
                     Ok(report) => report,
                     Err(err) => {
@@ -186,7 +194,7 @@ fn main() -> ExitCode {
             }
         } else {
             println!(
-                "{} [{}]: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={}",
+                "{} [{}]: pass@1={:.1}% ({}/{}) pass^{}={:.1}% ({}/{}) p50={}us p95={}us vision_tokens={} safety_blocks={} steers={} transport_errors={} l1={} l2={} l3={}",
                 sanitize_hud_text(&report.suite_name),
                 report.execution_mode.as_str(),
                 report.pass_at_1_pct,
@@ -202,6 +210,9 @@ fn main() -> ExitCode {
                 report.safety_blocks,
                 report.mid_task_steers,
                 report.transport_errors,
+                report.layer_telemetry.l1_reflex_executed,
+                report.layer_telemetry.l2_ril_executed,
+                report.layer_telemetry.l3_batch_executed,
             );
         }
         return ExitCode::SUCCESS;
