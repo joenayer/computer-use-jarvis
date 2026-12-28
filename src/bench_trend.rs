@@ -920,8 +920,8 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
     let mut task_history: BTreeMap<(Option<String>, String), TaskFlakeAcc> = BTreeMap::new();
     let mut category_history: BTreeMap<String, CategoryTrendAcc> = BTreeMap::new();
     let mut suite_history: BTreeMap<String, SuiteTrendAcc> = BTreeMap::new();
-    let mut first_tasks: BTreeSet<String> = BTreeSet::new();
-    let mut latest_tasks: BTreeSet<String> = BTreeSet::new();
+    let mut first_tasks: BTreeSet<(Option<String>, String)> = BTreeSet::new();
+    let mut latest_tasks: BTreeSet<(Option<String>, String)> = BTreeSet::new();
     let mut first_categories: BTreeSet<String> = BTreeSet::new();
     let mut latest_categories: BTreeSet<String> = BTreeSet::new();
     let mut first_suites: BTreeSet<String> = BTreeSet::new();
@@ -982,10 +982,10 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                         })
                         .record(r.pass_at_1, r.pass_all);
                     if idx == 0 {
-                        first_tasks.insert(r.id.clone());
+                        first_tasks.insert((None, r.id.clone()));
                     }
                     if idx == last_idx {
-                        latest_tasks.insert(r.id.clone());
+                        latest_tasks.insert((None, r.id.clone()));
                     }
                 }
                 let run_rows = derive_category_rows_from_report(&report);
@@ -1049,18 +1049,10 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                             })
                             .record(r.pass_at_1, r.pass_all);
                         if idx == 0 {
-                            first_tasks.insert(format!("{}::{}", suite.suite_name, r.id));
+                            first_tasks.insert((Some(suite.suite_name.clone()), r.id.clone()));
                         }
                         if idx == last_idx {
-                            latest_tasks.insert(format!("{}::{}", suite.suite_name, r.id));
-                        }
-                    }
-                    if suite.total_tasks > 0 {
-                        if idx == 0 {
-                            first_suites.insert(suite.suite_name.clone());
-                        }
-                        if idx == last_idx {
-                            latest_suites.insert(suite.suite_name.clone());
+                            latest_tasks.insert((Some(suite.suite_name.clone()), r.id.clone()));
                         }
                     }
                 }
@@ -1078,6 +1070,17 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
                     }
                 }
                 record_run_suite_rows(&pack.suites, &mut suite_history)?;
+                for suite in &pack.suites {
+                    if suite.total_tasks == 0 {
+                        continue;
+                    }
+                    if idx == 0 {
+                        first_suites.insert(suite.suite_name.clone());
+                    }
+                    if idx == last_idx {
+                        latest_suites.insert(suite.suite_name.clone());
+                    }
+                }
                 points.push(BenchTrendPoint {
                     index: idx,
                     label: point_label,
@@ -1218,7 +1221,14 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         .difference(&latest_categories)
         .cloned()
         .collect();
-    let removed_tasks: Vec<String> = first_tasks.difference(&latest_tasks).cloned().collect();
+    let mut removed_tasks: Vec<String> = first_tasks
+        .difference(&latest_tasks)
+        .map(|(suite_name, id)| match suite_name {
+            Some(suite) => format!("{suite}::{id}"),
+            None => id.clone(),
+        })
+        .collect();
+    removed_tasks.sort();
 
     Ok(BenchTrendReport {
         artifact_kind,

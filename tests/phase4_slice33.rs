@@ -598,3 +598,226 @@ fn binary_cli_enforces_coverage_loss_and_suite_transport_gates() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn coverage_loss_preview_truncates_more_than_five_items() {
+    let report = BenchTrendReport {
+        artifact_kind: TrendArtifactKind::Pack,
+        run_count: 2,
+        trials: 2,
+        points: vec![
+            BenchTrendPoint {
+                index: 0,
+                label: "r1".to_string(),
+                total_tasks: 7,
+                pass_at_1_pct: 100.0,
+                pass_all_pct: 100.0,
+                p50_latency_us: 100,
+                p95_latency_us: 100,
+                total_vision_tokens: 40,
+                total_transport_errors: 0,
+            },
+            BenchTrendPoint {
+                index: 1,
+                label: "r2".to_string(),
+                total_tasks: 1,
+                pass_at_1_pct: 100.0,
+                pass_all_pct: 100.0,
+                p50_latency_us: 100,
+                p95_latency_us: 100,
+                total_vision_tokens: 40,
+                total_transport_errors: 0,
+            },
+        ],
+        pass_at_1_delta_pp: 0.0,
+        pass_all_delta_pp: 0.0,
+        p50_latency_delta_us: 0,
+        p95_latency_delta_us: 0,
+        vision_tokens_delta: 0,
+        transport_errors_delta: 0,
+        min_pass_at_1_pct: 100.0,
+        max_pass_at_1_pct: 100.0,
+        min_p95_latency_us: 100,
+        max_p95_latency_us: 100,
+        flaky_tasks: Vec::new(),
+        category_trends: Vec::new(),
+        suite_trends: Vec::new(),
+        removed_suites: Vec::new(),
+        removed_categories: Vec::new(),
+        removed_tasks: vec![
+            "s::t1".to_string(),
+            "s::t2".to_string(),
+            "s::t3".to_string(),
+            "s::t4".to_string(),
+            "s::t5".to_string(),
+            "s::t6".to_string(),
+            "s::t7".to_string(),
+        ],
+    };
+
+    let gates = TrendGateThresholds {
+        fail_on_removed_task: Some(true),
+        ..Default::default()
+    };
+    let violations = evaluate_bench_trend_gates(&report, &gates).expect("evaluate gates");
+    assert_eq!(violations.len(), 1, "got {violations:?}");
+    let msg = &violations[0];
+    for id in ["s::t1", "s::t2", "s::t3", "s::t4", "s::t5"] {
+        assert!(msg.contains(id), "expected {id} in {msg}");
+    }
+    assert!(!msg.contains("s::t6"), "unexpected s::t6 in {msg}");
+    assert!(msg.contains("(+2 more)"), "expected (+2 more) in {msg}");
+}
+
+#[test]
+fn coverage_loss_sanitizes_backticks_and_control_chars_in_markdown_and_gates() {
+    let dir = unique_temp_dir("sanitize-ctrl");
+    let dirty_suite = "suite`bad\n\x1b[31m";
+    let dirty_task = "task`1\r\x1b[0m";
+
+    let p1 = make_pack_report(vec![
+        make_suite_report(
+            "suite_ok",
+            vec![make_task("ok1", BenchCategory::Work, true, true, 100, 10)],
+            100,
+            100,
+            0,
+        ),
+        make_suite_report(
+            dirty_suite,
+            vec![make_task(
+                dirty_task,
+                BenchCategory::Safety,
+                true,
+                true,
+                100,
+                10,
+            )],
+            100,
+            100,
+            0,
+        ),
+    ]);
+    let p2 = make_pack_report(vec![make_suite_report(
+        "suite_ok",
+        vec![make_task("ok1", BenchCategory::Work, true, true, 100, 10)],
+        100,
+        100,
+        0,
+    )]);
+
+    let f1 = dir.join("r1.json");
+    let f2 = dir.join("r2.json");
+    fs::write(&f1, serde_json::to_string_pretty(&p1).unwrap()).unwrap();
+    fs::write(&f2, serde_json::to_string_pretty(&p2).unwrap()).unwrap();
+
+    let report = analyze_bench_trend_files(&[f1.as_path(), f2.as_path()]).expect("trend");
+    let md = render_bench_trend_markdown(&report);
+    assert!(md.contains("### Coverage Loss"), "md: {md}");
+    assert!(!md.contains('\x1b'), "escape sequence leaked in md: {md:?}");
+    assert!(
+        md.contains("suite'bad"),
+        "expected backtick mapped to apostrophe in md: {md}"
+    );
+    assert!(
+        md.contains("task'1"),
+        "expected task backtick mapped to apostrophe in md: {md}"
+    );
+
+    let gates = TrendGateThresholds {
+        fail_on_removed_suite: Some(true),
+        fail_on_removed_task: Some(true),
+        ..Default::default()
+    };
+    let violations = evaluate_bench_trend_gates(&report, &gates).expect("gates");
+    assert_eq!(violations.len(), 2, "got {violations:?}");
+    for v in &violations {
+        assert!(!v.contains('\x1b'), "escape leaked in violation: {v:?}");
+        assert!(!v.contains('\n'), "newline leaked in violation: {v:?}");
+        assert!(!v.contains('\r'), "cr leaked in violation: {v:?}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn zero_task_suite_in_run1_is_excluded_from_removed_suites_and_task_keys_avoid_separator_collision()
+{
+    let dir = unique_temp_dir("zero-suite-and-sep");
+
+    // Zero-task suite in run1 absent in run2 must NOT be flagged as removed.
+    // Also check tuple task keys: (Some("a"), "b::c") vs (Some("a::b"), "c") do not collide.
+    let p1 = make_pack_report(vec![
+        make_suite_report(
+            "a",
+            vec![make_task("b::c", BenchCategory::Work, true, true, 100, 10)],
+            100,
+            100,
+            0,
+        ),
+        make_suite_report("empty_suite", vec![], 0, 0, 0),
+    ]);
+    let p2 = make_pack_report(vec![make_suite_report(
+        "a::b",
+        vec![make_task("c", BenchCategory::Work, true, true, 100, 10)],
+        100,
+        100,
+        0,
+    )]);
+
+    let f1 = dir.join("r1.json");
+    let f2 = dir.join("r2.json");
+    fs::write(&f1, serde_json::to_string_pretty(&p1).unwrap()).unwrap();
+    fs::write(&f2, serde_json::to_string_pretty(&p2).unwrap()).unwrap();
+
+    let report = analyze_bench_trend_files(&[f1.as_path(), f2.as_path()]).expect("trend");
+    assert_eq!(
+        report.removed_suites,
+        vec!["a"],
+        "empty_suite must not be flagged as removed: {:?}",
+        report.removed_suites
+    );
+    assert_eq!(
+        report.removed_tasks,
+        vec!["a::b::c"],
+        "distinct (suite, id) pair must be detected as removed"
+    );
+
+    // Pure zero-task suite drop only -> zero removed_suites, fail_on_removed_suite passes
+    let p1_only_empty_drop = make_pack_report(vec![
+        make_suite_report(
+            "core",
+            vec![make_task("t1", BenchCategory::Work, true, true, 100, 10)],
+            100,
+            100,
+            0,
+        ),
+        make_suite_report("empty_suite", vec![], 0, 0, 0),
+    ]);
+    let p2_only_core = make_pack_report(vec![make_suite_report(
+        "core",
+        vec![make_task("t1", BenchCategory::Work, true, true, 100, 10)],
+        100,
+        100,
+        0,
+    )]);
+    let f3 = dir.join("r3.json");
+    let f4 = dir.join("r4.json");
+    fs::write(
+        &f3,
+        serde_json::to_string_pretty(&p1_only_empty_drop).unwrap(),
+    )
+    .unwrap();
+    fs::write(&f4, serde_json::to_string_pretty(&p2_only_core).unwrap()).unwrap();
+
+    let report2 = analyze_bench_trend_files(&[f3.as_path(), f4.as_path()]).expect("trend2");
+    assert!(report2.removed_suites.is_empty());
+    let gates = TrendGateThresholds {
+        fail_on_removed_suite: Some(true),
+        ..Default::default()
+    };
+    let violations = evaluate_bench_trend_gates(&report2, &gates).expect("gates2");
+    assert!(violations.is_empty(), "got {violations:?}");
+
+    let _ = fs::remove_dir_all(&dir);
+}
