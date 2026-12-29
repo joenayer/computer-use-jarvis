@@ -10,6 +10,9 @@ const MAX_ERROR_SNIPPET_SCAN_BYTES: usize = 2048;
 /// Maximum characters emitted in sanitized HTTP error snippets.
 const MAX_ERROR_SNIPPET_CHARS: usize = 256;
 
+/// Upper bound on reading a non-2xx HTTP error response body snippet.
+pub(crate) const MAX_ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
+
 pub(crate) fn validate_bearer_api_key(layer: &str, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -33,6 +36,46 @@ pub(crate) async fn wait_for_abort(abort_signal: &AbortSignal) {
     while !abort_signal.is_aborted() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+}
+
+/// Compute the remaining time budget for a single network step against an overall wall-clock deadline.
+pub(crate) fn remaining_budget(
+    deadline: tokio::time::Instant,
+    step_timeout: Duration,
+) -> Option<Duration> {
+    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    if remaining.is_zero() {
+        None
+    } else {
+        Some(step_timeout.min(remaining))
+    }
+}
+
+/// Read and sanitize the first chunk of a non-2xx HTTP error body while honoring
+/// `abort_signal`, the overall `deadline`, and `read_timeout.min(MAX_ERROR_BODY_READ_TIMEOUT)`.
+///
+/// Returns `Err(())` if `abort_signal` fired while reading the error body.
+pub(crate) async fn read_http_error_snippet(
+    response: &mut reqwest::Response,
+    deadline: tokio::time::Instant,
+    read_timeout: Duration,
+    custom_mask_patterns: &[&str],
+    api_key: Option<&str>,
+    abort_signal: &AbortSignal,
+) -> Result<String, ()> {
+    let mut err_snippet = String::new();
+    let max_err_timeout = read_timeout.min(MAX_ERROR_BODY_READ_TIMEOUT);
+    if let Some(err_budget) = remaining_budget(deadline, max_err_timeout) {
+        let err_chunk = tokio::select! {
+            biased;
+            () = wait_for_abort(abort_signal) => return Err(()),
+            res = tokio::time::timeout(err_budget, response.chunk()) => res.ok(),
+        };
+        if let Some(Ok(Some(chunk))) = err_chunk {
+            err_snippet = sanitize_error_snippet(&chunk, custom_mask_patterns, api_key);
+        }
+    }
+    Ok(err_snippet)
 }
 
 /// Sanitize and redact an upstream HTTP error body snippet.

@@ -13,7 +13,9 @@
 
 use crate::grounding::VisibleControl;
 use crate::l2_stream::{L2StreamEvent, SseRilAccumulator, build_ril_chat_request};
-use crate::live_common::{sanitize_error_snippet, validate_bearer_api_key, wait_for_abort};
+use crate::live_common::{
+    read_http_error_snippet, remaining_budget, validate_bearer_api_key, wait_for_abort,
+};
 use crate::mcp_client::build_pinned_http_client;
 use crate::url_resolver::resolve_and_pin_endpoint_with_timeout;
 use jarvis_hotkey_abort::AbortSignal;
@@ -30,11 +32,18 @@ pub const DEFAULT_L2_READ_TIMEOUT: Duration = Duration::from_secs(15);
 /// Default overall wall-clock duration cap for a single L2 SSE turn.
 pub const DEFAULT_MAX_STREAM_DURATION: Duration = Duration::from_secs(60);
 
+/// Default maximum outbound HTTP request bytes allowed per L2 turn (512 KiB).
+pub const DEFAULT_MAX_L2_REQUEST_BYTES: usize = 512 * 1024;
+
 /// Default maximum total SSE response bytes accepted per L2 turn (256 KiB).
 pub const DEFAULT_MAX_SSE_BYTES: usize = 256 * 1024;
 
 /// Maximum buffered UTF-8 bytes allowed in a single incomplete SSE line before failing closed.
 pub const MAX_SSE_LINE_BUFFER_BYTES: usize = 32 * 1024;
+
+const fn default_max_l2_request_bytes() -> usize {
+    DEFAULT_MAX_L2_REQUEST_BYTES
+}
 
 /// Validated configuration for [`L2LiveClient`].
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -46,6 +55,8 @@ pub struct L2ClientConfig {
     pub connect_timeout: Duration,
     pub read_timeout: Duration,
     pub max_stream_duration: Duration,
+    #[serde(default = "default_max_l2_request_bytes")]
+    pub max_request_bytes: usize,
     pub max_sse_bytes: usize,
 }
 
@@ -58,6 +69,7 @@ impl fmt::Debug for L2ClientConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
             .field("max_stream_duration", &self.max_stream_duration)
+            .field("max_request_bytes", &self.max_request_bytes)
             .field("max_sse_bytes", &self.max_sse_bytes)
             .finish()
     }
@@ -70,6 +82,7 @@ pub enum L2LiveError {
     Aborted,
     Transport(String),
     HttpStatus(u16, String),
+    RequestTooLarge { size: usize, limit: usize },
     StreamTooLarge { received: usize, limit: usize },
 }
 
@@ -80,6 +93,9 @@ impl fmt::Display for L2LiveError {
             Self::Aborted => write!(f, "L2 stream aborted by kill switch"),
             Self::Transport(msg) => write!(f, "L2 transport error: {msg}"),
             Self::HttpStatus(code, body) => write!(f, "L2 endpoint returned HTTP {code}: {body}"),
+            Self::RequestTooLarge { size, limit } => {
+                write!(f, "L2 request exceeded max size ({size} > {limit} bytes)")
+            }
             Self::StreamTooLarge { received, limit } => {
                 write!(
                     f,
@@ -121,6 +137,7 @@ impl L2ClientConfig {
             connect_timeout: DEFAULT_L2_CONNECT_TIMEOUT,
             read_timeout: DEFAULT_L2_READ_TIMEOUT,
             max_stream_duration: DEFAULT_MAX_STREAM_DURATION,
+            max_request_bytes: DEFAULT_MAX_L2_REQUEST_BYTES,
             max_sse_bytes: DEFAULT_MAX_SSE_BYTES,
         })
     }
@@ -160,6 +177,11 @@ impl L2LiveClient {
         if config.model.is_empty() {
             return Err(L2LiveError::InvalidConfig(
                 "L2 model must not be empty".to_string(),
+            ));
+        }
+        if config.max_request_bytes == 0 {
+            return Err(L2LiveError::InvalidConfig(
+                "max_request_bytes must be >= 1".to_string(),
             ));
         }
         if config.max_sse_bytes == 0 {
@@ -245,6 +267,12 @@ impl L2LiveClient {
         );
         let body_bytes = serde_json::to_vec(&payload)
             .map_err(|e| L2LiveError::Transport(format!("failed to serialize request: {e}")))?;
+        if body_bytes.len() > self.config.max_request_bytes {
+            return Err(L2LiveError::RequestTooLarge {
+                size: body_bytes.len(),
+                limit: self.config.max_request_bytes,
+            });
+        }
 
         let mut req = self
             .http
@@ -257,18 +285,11 @@ impl L2LiveClient {
         }
 
         let deadline = tokio::time::Instant::now() + self.config.max_stream_duration;
-        let step_budget = |read_timeout: Duration| -> Option<Duration> {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                None
-            } else {
-                Some(read_timeout.min(remaining))
-            }
-        };
 
-        let send_budget = step_budget(self.config.read_timeout).ok_or_else(|| {
-            L2LiveError::Transport("L2 stream exceeded max_stream_duration".to_string())
-        })?;
+        let send_budget =
+            remaining_budget(deadline, self.config.read_timeout).ok_or_else(|| {
+                L2LiveError::Transport("L2 stream exceeded max_stream_duration".to_string())
+            })?;
         let mut response = tokio::select! {
             biased;
             () = wait_for_abort(abort_signal) => return Err(L2LiveError::Aborted),
@@ -284,21 +305,16 @@ impl L2LiveClient {
 
         let status = response.status();
         if !status.is_success() {
-            let mut err_snippet = String::new();
-            if let Some(err_budget) = step_budget(Duration::from_secs(2)) {
-                let err_chunk = tokio::select! {
-                    biased;
-                    () = wait_for_abort(abort_signal) => return Err(L2LiveError::Aborted),
-                    res = tokio::time::timeout(err_budget, response.chunk()) => res.ok(),
-                };
-                if let Some(Ok(Some(chunk))) = err_chunk {
-                    err_snippet = sanitize_error_snippet(
-                        &chunk,
-                        custom_mask_patterns,
-                        self.config.api_key.as_deref(),
-                    );
-                }
-            }
+            let err_snippet = read_http_error_snippet(
+                &mut response,
+                deadline,
+                self.config.read_timeout,
+                custom_mask_patterns,
+                self.config.api_key.as_deref(),
+                abort_signal,
+            )
+            .await
+            .map_err(|()| L2LiveError::Aborted)?;
             return Err(L2LiveError::HttpStatus(status.as_u16(), err_snippet));
         }
 
@@ -316,9 +332,35 @@ impl L2LiveClient {
         let mut line_buf: Vec<u8> = Vec::new();
         let mut total_bytes: usize = 0;
         let mut reached_done = false;
+        let mut pending_cr = false;
+
+        let mut flush_line = |line_buf: &mut Vec<u8>,
+                              acc: &mut SseRilAccumulator,
+                              collected: &mut Vec<L2StreamEvent>,
+                              reached_done: &mut bool|
+         -> Result<(), L2LiveError> {
+            if abort_signal.is_aborted() {
+                return Err(L2LiveError::Aborted);
+            }
+            let line = String::from_utf8_lossy(line_buf);
+            let events = acc.push_sse_line(&line);
+            line_buf.clear();
+            for ev in events {
+                if abort_signal.is_aborted() {
+                    return Err(L2LiveError::Aborted);
+                }
+                let is_done = matches!(ev, L2StreamEvent::Done);
+                on_event(&ev);
+                collected.push(ev);
+                if is_done {
+                    *reached_done = true;
+                }
+            }
+            Ok(())
+        };
 
         loop {
-            let Some(chunk_budget) = step_budget(self.config.read_timeout) else {
+            let Some(chunk_budget) = remaining_budget(deadline, self.config.read_timeout) else {
                 return Err(L2LiveError::Transport(
                     "L2 stream exceeded max_stream_duration".to_string(),
                 ));
@@ -346,21 +388,20 @@ impl L2LiveClient {
             }
 
             for &b in &chunk {
-                if b == b'\n' {
-                    if line_buf.last() == Some(&b'\r') {
-                        line_buf.pop();
+                if pending_cr {
+                    pending_cr = false;
+                    if b == b'\n' {
+                        continue;
                     }
-                    let line = String::from_utf8_lossy(&line_buf);
-                    let events = acc.push_sse_line(&line);
-                    line_buf.clear();
-                    for ev in events {
-                        let is_done = matches!(ev, L2StreamEvent::Done);
-                        on_event(&ev);
-                        collected.push(ev);
-                        if is_done {
-                            reached_done = true;
-                        }
+                }
+                if b == b'\r' {
+                    flush_line(&mut line_buf, &mut acc, &mut collected, &mut reached_done)?;
+                    pending_cr = true;
+                    if reached_done {
+                        break;
                     }
+                } else if b == b'\n' {
+                    flush_line(&mut line_buf, &mut acc, &mut collected, &mut reached_done)?;
                     if reached_done {
                         break;
                     }
@@ -385,20 +426,7 @@ impl L2LiveClient {
         }
 
         if !reached_done && !line_buf.is_empty() {
-            if line_buf.last() == Some(&b'\r') {
-                line_buf.pop();
-            }
-            let line = String::from_utf8_lossy(&line_buf);
-            let events = acc.push_sse_line(&line);
-            line_buf.clear();
-            for ev in events {
-                let is_done = matches!(ev, L2StreamEvent::Done);
-                on_event(&ev);
-                collected.push(ev);
-                if is_done {
-                    reached_done = true;
-                }
-            }
+            flush_line(&mut line_buf, &mut acc, &mut collected, &mut reached_done)?;
         }
 
         if !reached_done {
