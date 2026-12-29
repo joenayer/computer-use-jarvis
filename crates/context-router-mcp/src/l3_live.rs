@@ -13,7 +13,7 @@
 //!   [`AbortSignal`] cancellation before connect, during send, and between chunks.
 
 use crate::DeltaContext;
-use crate::l3_batch::{L3BatchPlan, build_l3_delta_prompt, parse_l3_batch_json};
+use crate::l3_batch::{L3BatchPlan, build_l3_delta_prompt, parse_l3_batch_json_with_masks};
 use crate::live_common::{
     read_http_error_snippet, record_chunk_progress, remaining_budget, validate_bearer_api_key,
     wait_for_abort,
@@ -386,6 +386,7 @@ impl L3LiveClient {
                 )
             })?;
 
-        parse_l3_batch_json(&content).map_err(L3LiveError::InvalidResponse)
+        parse_l3_batch_json_with_masks(&content, custom_mask_patterns)
+            .map_err(L3LiveError::InvalidResponse)
     }
 }
