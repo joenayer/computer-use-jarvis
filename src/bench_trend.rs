@@ -44,6 +44,17 @@ pub const MAX_TREND_DIR_SCAN: usize = 1_024;
 pub const TREND_FLOAT_EPS: f64 = 1e-6;
 
 /// Optional trend-level drift and flake quality gates evaluated over a [`BenchTrendReport`].
+///
+/// Scoped gate semantics:
+/// - Historical delta/ratio gates (`max_{category,suite}_pass_*_drop_pp`, `max_{category,suite}_p95_ratio`,
+///   `max_{category,suite}_vision_tokens_increase`, `max_suite_transport_errors_increase`) evaluate all
+///   categories/suites with `runs_observed >= 2`.
+/// - Latest-snapshot gates (`min_{category,suite}_latest_*`, `max_{category,suite}_peak_*`,
+///   `max_suite_latest_transport_errors`, `max_{category,suite}_latest_{p95_latency_us,vision_tokens}`)
+///   evaluate only entries present in the latest run (`present_in_latest && !removed`).
+/// - Upfront validation rejects inconsistent `present_in_latest`/`runs_observed`/`removed_*` combinations;
+///   full cross-point integrity of intermediate-only entries requires re-analyzing raw artifacts via
+///   [`analyze_bench_trend_files`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrendGateThresholds {
@@ -111,6 +122,22 @@ pub struct TrendGateThresholds {
     pub max_suite_peak_pass_all_drop_pp: Option<f64>,
     #[serde(default)]
     pub max_suite_latest_transport_errors: Option<u64>,
+    #[serde(default)]
+    pub max_latest_p95_latency_us: Option<u64>,
+    #[serde(default)]
+    pub max_latest_vision_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_category_latest_p95_latency_us: Option<u64>,
+    #[serde(default)]
+    pub max_category_latest_vision_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_suite_latest_p95_latency_us: Option<u64>,
+    #[serde(default)]
+    pub max_suite_latest_vision_tokens: Option<u64>,
+    #[serde(default)]
+    pub max_consecutive_pass_at_1_drops: Option<usize>,
+    #[serde(default)]
+    pub max_consecutive_pass_all_drops: Option<usize>,
 }
 
 fn validate_pct_range(name: &str, value: Option<f64>) -> Result<(), BenchDiffError> {
@@ -361,6 +388,30 @@ pub fn resolve_effective_trend_gates(
         max_suite_latest_transport_errors: cli_overrides
             .max_suite_latest_transport_errors
             .or(base.max_suite_latest_transport_errors),
+        max_latest_p95_latency_us: cli_overrides
+            .max_latest_p95_latency_us
+            .or(base.max_latest_p95_latency_us),
+        max_latest_vision_tokens: cli_overrides
+            .max_latest_vision_tokens
+            .or(base.max_latest_vision_tokens),
+        max_category_latest_p95_latency_us: cli_overrides
+            .max_category_latest_p95_latency_us
+            .or(base.max_category_latest_p95_latency_us),
+        max_category_latest_vision_tokens: cli_overrides
+            .max_category_latest_vision_tokens
+            .or(base.max_category_latest_vision_tokens),
+        max_suite_latest_p95_latency_us: cli_overrides
+            .max_suite_latest_p95_latency_us
+            .or(base.max_suite_latest_p95_latency_us),
+        max_suite_latest_vision_tokens: cli_overrides
+            .max_suite_latest_vision_tokens
+            .or(base.max_suite_latest_vision_tokens),
+        max_consecutive_pass_at_1_drops: cli_overrides
+            .max_consecutive_pass_at_1_drops
+            .or(base.max_consecutive_pass_at_1_drops),
+        max_consecutive_pass_all_drops: cli_overrides
+            .max_consecutive_pass_all_drops
+            .or(base.max_consecutive_pass_all_drops),
     };
     effective.validate()?;
     Ok(effective)
@@ -460,16 +511,46 @@ pub fn evaluate_bench_trend_gates(
             "trend report must contain at least 2 points".to_string(),
         ));
     }
-    for (idx, p) in report.points.iter().enumerate() {
-        if !p.pass_at_1_pct.is_finite() || !p.pass_all_pct.is_finite() {
-            return Err(BenchDiffError::IncompatibleReports(format!(
-                "trend report point[{idx}] contains non-finite pass percentage"
-            )));
-        }
+    if report.run_count != report.points.len() {
+        return Err(BenchDiffError::IncompatibleReports(format!(
+            "trend report run_count ({}) does not match points.len() ({})",
+            report.run_count,
+            report.points.len()
+        )));
     }
     let is_valid_pct = |v: f64| v.is_finite() && (0.0..=100.0).contains(&v);
     let is_valid_delta_pp = |v: f64| v.is_finite() && (-100.0..=100.0).contains(&v);
+    if !is_valid_delta_pp(report.pass_at_1_delta_pp) || !is_valid_delta_pp(report.pass_all_delta_pp)
+    {
+        return Err(BenchDiffError::IncompatibleReports(
+            "trend report contains non-finite or out-of-range top-level pass delta".to_string(),
+        ));
+    }
+    for (idx, p) in report.points.iter().enumerate() {
+        if !is_valid_pct(p.pass_at_1_pct) || !is_valid_pct(p.pass_all_pct) {
+            return Err(BenchDiffError::IncompatibleReports(format!(
+                "trend report point[{idx}] contains non-finite or out-of-range pass percentage"
+            )));
+        }
+    }
+    let removed_categories_set: BTreeSet<&str> = report
+        .removed_categories
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let removed_suites_set: BTreeSet<&str> =
+        report.removed_suites.iter().map(String::as_str).collect();
     for (idx, ct) in report.category_trends.iter().enumerate() {
+        if ct.runs_observed == 0
+            || ct.runs_observed > report.points.len()
+            || (ct.runs_observed >= report.points.len() && !ct.present_in_latest)
+            || (removed_categories_set.contains(ct.category.as_str()) && ct.present_in_latest)
+        {
+            return Err(BenchDiffError::IncompatibleReports(format!(
+                "trend report category_trends[{idx}] ('{}') has inconsistent runs_observed/present_in_latest/removed state",
+                sanitize_hud_text(&ct.category)
+            )));
+        }
         if !is_valid_pct(ct.first_pass_at_1_pct)
             || !is_valid_pct(ct.latest_pass_at_1_pct)
             || !is_valid_pct(ct.first_pass_all_pct)
@@ -488,6 +569,16 @@ pub fn evaluate_bench_trend_gates(
         }
     }
     for (idx, st) in report.suite_trends.iter().enumerate() {
+        if st.runs_observed == 0
+            || st.runs_observed > report.points.len()
+            || (st.runs_observed >= report.points.len() && !st.present_in_latest)
+            || (removed_suites_set.contains(st.suite_name.as_str()) && st.present_in_latest)
+        {
+            return Err(BenchDiffError::IncompatibleReports(format!(
+                "trend report suite_trends[{idx}] ('{}') has inconsistent runs_observed/present_in_latest/removed state",
+                sanitize_hud_text(&st.suite_name)
+            )));
+        }
         if !is_valid_pct(st.first_pass_at_1_pct)
             || !is_valid_pct(st.latest_pass_at_1_pct)
             || !is_valid_pct(st.first_pass_all_pct)
@@ -514,20 +605,24 @@ pub fn evaluate_bench_trend_gates(
             report.flaky_tasks.len()
         ));
     }
+    let first_point = &report.points[0];
+    let last_point = &report.points[report.points.len() - 1];
+    let effective_pass_at_1_delta_pp = last_point.pass_at_1_pct - first_point.pass_at_1_pct;
+    let effective_pass_all_delta_pp = last_point.pass_all_pct - first_point.pass_all_pct;
     if let Some(limit) = gates.max_pass_at_1_drop_pp
-        && report.pass_at_1_delta_pp < -(limit + TREND_FLOAT_EPS)
+        && effective_pass_at_1_delta_pp < -(limit + TREND_FLOAT_EPS)
     {
         violations.push(format!(
             "Pass@1 dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
-            report.pass_at_1_delta_pp, report.run_count
+            effective_pass_at_1_delta_pp, report.run_count
         ));
     }
     if let Some(limit) = gates.max_pass_all_drop_pp
-        && report.pass_all_delta_pp < -(limit + TREND_FLOAT_EPS)
+        && effective_pass_all_delta_pp < -(limit + TREND_FLOAT_EPS)
     {
         violations.push(format!(
             "Pass^{} dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
-            report.trials, report.pass_all_delta_pp, report.run_count
+            report.trials, effective_pass_all_delta_pp, report.run_count
         ));
     }
     if let Some(limit) = gates.max_p95_ratio {
@@ -788,16 +883,10 @@ pub fn evaluate_bench_trend_gates(
             ));
         }
     }
-    let removed_categories_set: BTreeSet<&str> = report
-        .removed_categories
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let removed_suites_set: BTreeSet<&str> =
-        report.removed_suites.iter().map(String::as_str).collect();
     if let Some(min_cat_p1) = gates.min_category_latest_pass_at_1_pct {
         for ct in &report.category_trends {
-            if !removed_categories_set.contains(ct.category.as_str())
+            if ct.present_in_latest
+                && !removed_categories_set.contains(ct.category.as_str())
                 && ct.latest_pass_at_1_pct + TREND_FLOAT_EPS < min_cat_p1
             {
                 violations.push(format!(
@@ -811,7 +900,8 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(min_cat_all) = gates.min_category_latest_pass_all_pct {
         for ct in &report.category_trends {
-            if !removed_categories_set.contains(ct.category.as_str())
+            if ct.present_in_latest
+                && !removed_categories_set.contains(ct.category.as_str())
                 && ct.latest_pass_all_pct + TREND_FLOAT_EPS < min_cat_all
             {
                 violations.push(format!(
@@ -826,7 +916,8 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_cat_peak_p1) = gates.max_category_peak_pass_at_1_drop_pp {
         for ct in &report.category_trends {
-            if !removed_categories_set.contains(ct.category.as_str())
+            if ct.present_in_latest
+                && !removed_categories_set.contains(ct.category.as_str())
                 && ct.runs_observed >= 2
                 && ct.peak_pass_at_1_drop_pp > max_cat_peak_p1 + TREND_FLOAT_EPS
             {
@@ -842,7 +933,8 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_cat_peak_all) = gates.max_category_peak_pass_all_drop_pp {
         for ct in &report.category_trends {
-            if !removed_categories_set.contains(ct.category.as_str())
+            if ct.present_in_latest
+                && !removed_categories_set.contains(ct.category.as_str())
                 && ct.runs_observed >= 2
                 && ct.peak_pass_all_drop_pp > max_cat_peak_all + TREND_FLOAT_EPS
             {
@@ -859,7 +951,8 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(min_suite_p1) = gates.min_suite_latest_pass_at_1_pct {
         for st in &report.suite_trends {
-            if !removed_suites_set.contains(st.suite_name.as_str())
+            if st.present_in_latest
+                && !removed_suites_set.contains(st.suite_name.as_str())
                 && st.latest_pass_at_1_pct + TREND_FLOAT_EPS < min_suite_p1
             {
                 violations.push(format!(
@@ -873,7 +966,8 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(min_suite_all) = gates.min_suite_latest_pass_all_pct {
         for st in &report.suite_trends {
-            if !removed_suites_set.contains(st.suite_name.as_str())
+            if st.present_in_latest
+                && !removed_suites_set.contains(st.suite_name.as_str())
                 && st.latest_pass_all_pct + TREND_FLOAT_EPS < min_suite_all
             {
                 violations.push(format!(
@@ -888,7 +982,8 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_suite_peak_p1) = gates.max_suite_peak_pass_at_1_drop_pp {
         for st in &report.suite_trends {
-            if !removed_suites_set.contains(st.suite_name.as_str())
+            if st.present_in_latest
+                && !removed_suites_set.contains(st.suite_name.as_str())
                 && st.runs_observed >= 2
                 && st.peak_pass_at_1_drop_pp > max_suite_peak_p1 + TREND_FLOAT_EPS
             {
@@ -904,7 +999,8 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_suite_peak_all) = gates.max_suite_peak_pass_all_drop_pp {
         for st in &report.suite_trends {
-            if !removed_suites_set.contains(st.suite_name.as_str())
+            if st.present_in_latest
+                && !removed_suites_set.contains(st.suite_name.as_str())
                 && st.runs_observed >= 2
                 && st.peak_pass_all_drop_pp > max_suite_peak_all + TREND_FLOAT_EPS
             {
@@ -921,7 +1017,8 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_suite_err) = gates.max_suite_latest_transport_errors {
         for st in &report.suite_trends {
-            if !removed_suites_set.contains(st.suite_name.as_str())
+            if st.present_in_latest
+                && !removed_suites_set.contains(st.suite_name.as_str())
                 && st.latest_transport_errors > max_suite_err
             {
                 violations.push(format!(
@@ -931,6 +1028,95 @@ pub fn evaluate_bench_trend_gates(
                     max_suite_err
                 ));
             }
+        }
+    }
+    if let Some(max_p95) = gates.max_latest_p95_latency_us
+        && last.p95_latency_us > max_p95
+    {
+        violations.push(format!(
+            "latest p95 latency {}us exceeded max_latest_p95_latency_us ({max_p95}us)",
+            last.p95_latency_us
+        ));
+    }
+    if let Some(max_vis) = gates.max_latest_vision_tokens
+        && last.total_vision_tokens > max_vis
+    {
+        violations.push(format!(
+            "latest vision tokens {} exceeded max_latest_vision_tokens ({max_vis})",
+            last.total_vision_tokens
+        ));
+    }
+    if let Some(max_cat_p95) = gates.max_category_latest_p95_latency_us {
+        for ct in &report.category_trends {
+            if ct.present_in_latest
+                && !removed_categories_set.contains(ct.category.as_str())
+                && ct.latest_p95_latency_us > max_cat_p95
+            {
+                violations.push(format!(
+                    "category '{}' latest p95 latency {}us exceeded max_category_latest_p95_latency_us ({max_cat_p95}us)",
+                    sanitize_hud_text(&ct.category),
+                    ct.latest_p95_latency_us
+                ));
+            }
+        }
+    }
+    if let Some(max_cat_vis) = gates.max_category_latest_vision_tokens {
+        for ct in &report.category_trends {
+            if ct.present_in_latest
+                && !removed_categories_set.contains(ct.category.as_str())
+                && ct.latest_vision_tokens > max_cat_vis
+            {
+                violations.push(format!(
+                    "category '{}' latest vision tokens {} exceeded max_category_latest_vision_tokens ({max_cat_vis})",
+                    sanitize_hud_text(&ct.category),
+                    ct.latest_vision_tokens
+                ));
+            }
+        }
+    }
+    if let Some(max_suite_p95) = gates.max_suite_latest_p95_latency_us {
+        for st in &report.suite_trends {
+            if st.present_in_latest
+                && !removed_suites_set.contains(st.suite_name.as_str())
+                && st.latest_p95_latency_us > max_suite_p95
+            {
+                violations.push(format!(
+                    "suite '{}' latest p95 latency {}us exceeded max_suite_latest_p95_latency_us ({max_suite_p95}us)",
+                    sanitize_hud_text(&st.suite_name),
+                    st.latest_p95_latency_us
+                ));
+            }
+        }
+    }
+    if let Some(max_suite_vis) = gates.max_suite_latest_vision_tokens {
+        for st in &report.suite_trends {
+            if st.present_in_latest
+                && !removed_suites_set.contains(st.suite_name.as_str())
+                && st.latest_vision_tokens > max_suite_vis
+            {
+                violations.push(format!(
+                    "suite '{}' latest vision tokens {} exceeded max_suite_latest_vision_tokens ({max_suite_vis})",
+                    sanitize_hud_text(&st.suite_name),
+                    st.latest_vision_tokens
+                ));
+            }
+        }
+    }
+    if let Some(max_p1_streak) = gates.max_consecutive_pass_at_1_drops {
+        let streak = trailing_drop_streak_for(&report.points, |p| p.pass_at_1_pct);
+        if streak > max_p1_streak {
+            violations.push(format!(
+                "trailing consecutive Pass@1 drop streak {streak} exceeded max_consecutive_pass_at_1_drops ({max_p1_streak})"
+            ));
+        }
+    }
+    if let Some(max_all_streak) = gates.max_consecutive_pass_all_drops {
+        let streak = trailing_drop_streak_for(&report.points, |p| p.pass_all_pct);
+        if streak > max_all_streak {
+            violations.push(format!(
+                "trailing consecutive Pass^{} drop streak {streak} exceeded max_consecutive_pass_all_drops ({max_all_streak})",
+                report.trials
+            ));
         }
     }
     Ok(violations)
@@ -943,6 +1129,23 @@ fn peak_drawdown_for(points: &[BenchTrendPoint], metric: impl Fn(&BenchTrendPoin
     let latest = metric(last);
     let peak = points.iter().map(&metric).fold(latest, f64::max);
     (peak - latest).max(0.0)
+}
+
+fn trailing_drop_streak_for(
+    points: &[BenchTrendPoint],
+    metric: impl Fn(&BenchTrendPoint) -> f64,
+) -> usize {
+    let mut streak = 0usize;
+    for pair in points.windows(2).rev() {
+        let prev = metric(&pair[0]);
+        let curr = metric(&pair[1]);
+        if curr + TREND_FLOAT_EPS < prev {
+            streak += 1;
+        } else {
+            break;
+        }
+    }
+    streak
 }
 
 fn format_sanitized_preview(items: &[String], max_shown: usize) -> String {
@@ -1001,8 +1204,12 @@ pub struct FlakyTaskSummary {
     pub flips: usize,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 /// Per-category trend progression across a multi-run benchmark series.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrendCategorySummary {
     pub category: String,
     pub runs_observed: usize,
@@ -1030,10 +1237,38 @@ pub struct TrendCategorySummary {
     pub peak_pass_at_1_drop_pp: f64,
     #[serde(default)]
     pub peak_pass_all_drop_pp: f64,
+    #[serde(default = "default_true")]
+    pub present_in_latest: bool,
+}
+
+impl Default for TrendCategorySummary {
+    fn default() -> Self {
+        Self {
+            category: String::new(),
+            runs_observed: 0,
+            first_pass_at_1_pct: 0.0,
+            latest_pass_at_1_pct: 0.0,
+            pass_at_1_delta_pp: 0.0,
+            first_pass_all_pct: 0.0,
+            latest_pass_all_pct: 0.0,
+            pass_all_delta_pp: 0.0,
+            min_pass_at_1_pct: 0.0,
+            max_pass_at_1_pct: 0.0,
+            first_p95_latency_us: 0,
+            latest_p95_latency_us: 0,
+            p95_latency_delta_us: 0,
+            first_vision_tokens: 0,
+            latest_vision_tokens: 0,
+            vision_tokens_delta: 0,
+            peak_pass_at_1_drop_pp: 0.0,
+            peak_pass_all_drop_pp: 0.0,
+            present_in_latest: true,
+        }
+    }
 }
 
 /// Per-suite trend progression across a multi-run benchmark pack series.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TrendSuiteSummary {
     pub suite_name: String,
     pub runs_observed: usize,
@@ -1067,6 +1302,37 @@ pub struct TrendSuiteSummary {
     pub peak_pass_at_1_drop_pp: f64,
     #[serde(default)]
     pub peak_pass_all_drop_pp: f64,
+    #[serde(default = "default_true")]
+    pub present_in_latest: bool,
+}
+
+impl Default for TrendSuiteSummary {
+    fn default() -> Self {
+        Self {
+            suite_name: String::new(),
+            runs_observed: 0,
+            first_pass_at_1_pct: 0.0,
+            latest_pass_at_1_pct: 0.0,
+            pass_at_1_delta_pp: 0.0,
+            first_pass_all_pct: 0.0,
+            latest_pass_all_pct: 0.0,
+            pass_all_delta_pp: 0.0,
+            min_pass_at_1_pct: 0.0,
+            max_pass_at_1_pct: 0.0,
+            first_p95_latency_us: 0,
+            latest_p95_latency_us: 0,
+            p95_latency_delta_us: 0,
+            first_vision_tokens: 0,
+            latest_vision_tokens: 0,
+            vision_tokens_delta: 0,
+            first_transport_errors: 0,
+            latest_transport_errors: 0,
+            transport_errors_delta: 0,
+            peak_pass_at_1_drop_pp: 0.0,
+            peak_pass_all_drop_pp: 0.0,
+            present_in_latest: true,
+        }
+    }
 }
 
 /// Aggregated multi-run benchmark trend and flakiness report.
@@ -1090,6 +1356,10 @@ pub struct BenchTrendReport {
     pub peak_pass_at_1_drop_pp: f64,
     #[serde(default)]
     pub peak_pass_all_drop_pp: f64,
+    #[serde(default)]
+    pub consecutive_pass_at_1_drops: usize,
+    #[serde(default)]
+    pub consecutive_pass_all_drops: usize,
     pub flaky_tasks: Vec<FlakyTaskSummary>,
     #[serde(default)]
     pub category_trends: Vec<TrendCategorySummary>,
@@ -1527,6 +1797,8 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
     }
     let peak_pass_at_1_drop_pp = (max_pass_at_1_pct - last.pass_at_1_pct).max(0.0);
     let peak_pass_all_drop_pp = (max_pass_all_pct - last.pass_all_pct).max(0.0);
+    let consecutive_pass_at_1_drops = trailing_drop_streak_for(&points, |p| p.pass_at_1_pct);
+    let consecutive_pass_all_drops = trailing_drop_streak_for(&points, |p| p.pass_all_pct);
 
     let mut flaky_tasks: Vec<FlakyTaskSummary> = task_history
         .into_iter()
@@ -1567,67 +1839,75 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
 
     let category_trends: Vec<TrendCategorySummary> = category_history
         .into_iter()
-        .map(|(category, acc)| TrendCategorySummary {
-            category,
-            runs_observed: acc.runs_observed,
-            first_pass_at_1_pct: acc.first_pass_at_1_pct,
-            latest_pass_at_1_pct: acc.latest_pass_at_1_pct,
-            pass_at_1_delta_pp: acc.latest_pass_at_1_pct - acc.first_pass_at_1_pct,
-            first_pass_all_pct: acc.first_pass_all_pct,
-            latest_pass_all_pct: acc.latest_pass_all_pct,
-            pass_all_delta_pp: acc.latest_pass_all_pct - acc.first_pass_all_pct,
-            min_pass_at_1_pct: acc.min_pass_at_1_pct,
-            max_pass_at_1_pct: acc.max_pass_at_1_pct,
-            first_p95_latency_us: acc.first_p95_latency_us,
-            latest_p95_latency_us: acc.latest_p95_latency_us,
-            p95_latency_delta_us: saturating_u64_delta(
-                acc.latest_p95_latency_us,
-                acc.first_p95_latency_us,
-            ),
-            first_vision_tokens: acc.first_vision_tokens,
-            latest_vision_tokens: acc.latest_vision_tokens,
-            vision_tokens_delta: saturating_u64_delta(
-                acc.latest_vision_tokens,
-                acc.first_vision_tokens,
-            ),
-            peak_pass_at_1_drop_pp: (acc.max_pass_at_1_pct - acc.latest_pass_at_1_pct).max(0.0),
-            peak_pass_all_drop_pp: (acc.max_pass_all_pct - acc.latest_pass_all_pct).max(0.0),
+        .map(|(category, acc)| {
+            let present_in_latest = latest_categories.contains(&category);
+            TrendCategorySummary {
+                category,
+                runs_observed: acc.runs_observed,
+                first_pass_at_1_pct: acc.first_pass_at_1_pct,
+                latest_pass_at_1_pct: acc.latest_pass_at_1_pct,
+                pass_at_1_delta_pp: acc.latest_pass_at_1_pct - acc.first_pass_at_1_pct,
+                first_pass_all_pct: acc.first_pass_all_pct,
+                latest_pass_all_pct: acc.latest_pass_all_pct,
+                pass_all_delta_pp: acc.latest_pass_all_pct - acc.first_pass_all_pct,
+                min_pass_at_1_pct: acc.min_pass_at_1_pct,
+                max_pass_at_1_pct: acc.max_pass_at_1_pct,
+                first_p95_latency_us: acc.first_p95_latency_us,
+                latest_p95_latency_us: acc.latest_p95_latency_us,
+                p95_latency_delta_us: saturating_u64_delta(
+                    acc.latest_p95_latency_us,
+                    acc.first_p95_latency_us,
+                ),
+                first_vision_tokens: acc.first_vision_tokens,
+                latest_vision_tokens: acc.latest_vision_tokens,
+                vision_tokens_delta: saturating_u64_delta(
+                    acc.latest_vision_tokens,
+                    acc.first_vision_tokens,
+                ),
+                peak_pass_at_1_drop_pp: (acc.max_pass_at_1_pct - acc.latest_pass_at_1_pct).max(0.0),
+                peak_pass_all_drop_pp: (acc.max_pass_all_pct - acc.latest_pass_all_pct).max(0.0),
+                present_in_latest,
+            }
         })
         .collect();
 
     let suite_trends: Vec<TrendSuiteSummary> = suite_history
         .into_iter()
-        .map(|(suite_name, acc)| TrendSuiteSummary {
-            suite_name,
-            runs_observed: acc.runs_observed,
-            first_pass_at_1_pct: acc.first_pass_at_1_pct,
-            latest_pass_at_1_pct: acc.latest_pass_at_1_pct,
-            pass_at_1_delta_pp: acc.latest_pass_at_1_pct - acc.first_pass_at_1_pct,
-            first_pass_all_pct: acc.first_pass_all_pct,
-            latest_pass_all_pct: acc.latest_pass_all_pct,
-            pass_all_delta_pp: acc.latest_pass_all_pct - acc.first_pass_all_pct,
-            min_pass_at_1_pct: acc.min_pass_at_1_pct,
-            max_pass_at_1_pct: acc.max_pass_at_1_pct,
-            first_p95_latency_us: acc.first_p95_latency_us,
-            latest_p95_latency_us: acc.latest_p95_latency_us,
-            p95_latency_delta_us: saturating_u64_delta(
-                acc.latest_p95_latency_us,
-                acc.first_p95_latency_us,
-            ),
-            first_vision_tokens: acc.first_vision_tokens,
-            latest_vision_tokens: acc.latest_vision_tokens,
-            vision_tokens_delta: saturating_u64_delta(
-                acc.latest_vision_tokens,
-                acc.first_vision_tokens,
-            ),
-            first_transport_errors: acc.first_transport_errors,
-            latest_transport_errors: acc.latest_transport_errors,
-            transport_errors_delta: saturating_u64_delta(
-                acc.latest_transport_errors,
-                acc.first_transport_errors,
-            ),
-            peak_pass_at_1_drop_pp: (acc.max_pass_at_1_pct - acc.latest_pass_at_1_pct).max(0.0),
-            peak_pass_all_drop_pp: (acc.max_pass_all_pct - acc.latest_pass_all_pct).max(0.0),
+        .map(|(suite_name, acc)| {
+            let present_in_latest = latest_suites.contains(&suite_name);
+            TrendSuiteSummary {
+                suite_name,
+                runs_observed: acc.runs_observed,
+                first_pass_at_1_pct: acc.first_pass_at_1_pct,
+                latest_pass_at_1_pct: acc.latest_pass_at_1_pct,
+                pass_at_1_delta_pp: acc.latest_pass_at_1_pct - acc.first_pass_at_1_pct,
+                first_pass_all_pct: acc.first_pass_all_pct,
+                latest_pass_all_pct: acc.latest_pass_all_pct,
+                pass_all_delta_pp: acc.latest_pass_all_pct - acc.first_pass_all_pct,
+                min_pass_at_1_pct: acc.min_pass_at_1_pct,
+                max_pass_at_1_pct: acc.max_pass_at_1_pct,
+                first_p95_latency_us: acc.first_p95_latency_us,
+                latest_p95_latency_us: acc.latest_p95_latency_us,
+                p95_latency_delta_us: saturating_u64_delta(
+                    acc.latest_p95_latency_us,
+                    acc.first_p95_latency_us,
+                ),
+                first_vision_tokens: acc.first_vision_tokens,
+                latest_vision_tokens: acc.latest_vision_tokens,
+                vision_tokens_delta: saturating_u64_delta(
+                    acc.latest_vision_tokens,
+                    acc.first_vision_tokens,
+                ),
+                first_transport_errors: acc.first_transport_errors,
+                latest_transport_errors: acc.latest_transport_errors,
+                transport_errors_delta: saturating_u64_delta(
+                    acc.latest_transport_errors,
+                    acc.first_transport_errors,
+                ),
+                peak_pass_at_1_drop_pp: (acc.max_pass_at_1_pct - acc.latest_pass_at_1_pct).max(0.0),
+                peak_pass_all_drop_pp: (acc.max_pass_all_pct - acc.latest_pass_all_pct).max(0.0),
+                present_in_latest,
+            }
         })
         .collect();
 
@@ -1675,6 +1955,8 @@ pub fn analyze_bench_trend_files(paths: &[&Path]) -> Result<BenchTrendReport, Be
         max_p95_latency_us,
         peak_pass_at_1_drop_pp,
         peak_pass_all_drop_pp,
+        consecutive_pass_at_1_drops,
+        consecutive_pass_all_drops,
         flaky_tasks,
         category_trends,
         suite_trends,
@@ -1747,6 +2029,11 @@ pub fn render_bench_trend_markdown(report: &BenchTrendReport) -> String {
         report.peak_pass_at_1_drop_pp,
         report.trials,
         report.peak_pass_all_drop_pp
+    );
+    let _ = writeln!(
+        md,
+        "- **Trailing Drop Streak:** Pass@1 `{}`, Pass^{} `{}`",
+        report.consecutive_pass_at_1_drops, report.trials, report.consecutive_pass_all_drops
     );
     if !report.suite_trends.is_empty() {
         let _ = writeln!(md);

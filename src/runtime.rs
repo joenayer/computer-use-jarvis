@@ -1398,24 +1398,96 @@ fn try_parse_trend_common_flag(
             "--max-suite-peak-pass-all-drop",
             &mut common.gates.max_suite_peak_pass_all_drop_pp,
         ),
-        "--max-suite-latest-transport-errors" => {
-            if common.gates.max_suite_latest_transport_errors.is_some() {
-                return Err(CliError(
-                    "duplicate --max-suite-latest-transport-errors flag".to_string(),
-                ));
-            }
-            let raw = next_flag_value(args, idx, "--max-suite-latest-transport-errors")?;
-            let val: u64 = raw.parse().map_err(|_| {
-                CliError(format!(
-                    "invalid --max-suite-latest-transport-errors value: {}",
-                    sanitize_hud_text(raw)
-                ))
-            })?;
-            common.gates.max_suite_latest_transport_errors = Some(val);
-            Ok(true)
-        }
+        "--max-suite-latest-transport-errors" => parse_u64_trend_flag(
+            args,
+            idx,
+            "--max-suite-latest-transport-errors",
+            &mut common.gates.max_suite_latest_transport_errors,
+        ),
+        "--max-latest-p95-latency-us" => parse_u64_trend_flag(
+            args,
+            idx,
+            "--max-latest-p95-latency-us",
+            &mut common.gates.max_latest_p95_latency_us,
+        ),
+        "--max-latest-vision-tokens" => parse_u64_trend_flag(
+            args,
+            idx,
+            "--max-latest-vision-tokens",
+            &mut common.gates.max_latest_vision_tokens,
+        ),
+        "--max-category-latest-p95-latency-us" => parse_u64_trend_flag(
+            args,
+            idx,
+            "--max-category-latest-p95-latency-us",
+            &mut common.gates.max_category_latest_p95_latency_us,
+        ),
+        "--max-category-latest-vision-tokens" => parse_u64_trend_flag(
+            args,
+            idx,
+            "--max-category-latest-vision-tokens",
+            &mut common.gates.max_category_latest_vision_tokens,
+        ),
+        "--max-suite-latest-p95-latency-us" => parse_u64_trend_flag(
+            args,
+            idx,
+            "--max-suite-latest-p95-latency-us",
+            &mut common.gates.max_suite_latest_p95_latency_us,
+        ),
+        "--max-suite-latest-vision-tokens" => parse_u64_trend_flag(
+            args,
+            idx,
+            "--max-suite-latest-vision-tokens",
+            &mut common.gates.max_suite_latest_vision_tokens,
+        ),
+        "--max-consecutive-pass-at-1-drops" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-consecutive-pass-at-1-drops",
+            &mut common.gates.max_consecutive_pass_at_1_drops,
+        ),
+        "--max-consecutive-pass-all-drops" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-consecutive-pass-all-drops",
+            &mut common.gates.max_consecutive_pass_all_drops,
+        ),
         _ => Ok(false),
     }
+}
+
+fn parse_u64_trend_flag(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    slot: &mut Option<u64>,
+) -> Result<bool, CliError> {
+    if slot.is_some() {
+        return Err(CliError(format!("duplicate {flag} flag")));
+    }
+    let raw = next_flag_value(args, idx, flag)?;
+    let val: u64 = raw
+        .parse()
+        .map_err(|_| CliError(format!("invalid {flag} value: {}", sanitize_hud_text(raw))))?;
+    *slot = Some(val);
+    Ok(true)
+}
+
+fn parse_usize_trend_flag(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    slot: &mut Option<usize>,
+) -> Result<bool, CliError> {
+    if slot.is_some() {
+        return Err(CliError(format!("duplicate {flag} flag")));
+    }
+    let raw = next_flag_value(args, idx, flag)?;
+    let val: usize = raw
+        .parse()
+        .map_err(|_| CliError(format!("invalid {flag} value: {}", sanitize_hud_text(raw))))?;
+    *slot = Some(val);
+    Ok(true)
 }
 
 fn parse_pct_trend_flag(

@@ -411,6 +411,8 @@ fn evaluate_trend_gates_enforces_absolute_floors_peak_drawdown_and_latest_transp
         max_p95_latency_us: 100,
         peak_pass_at_1_drop_pp: 0.0,
         peak_pass_all_drop_pp: 0.0,
+        consecutive_pass_at_1_drops: 0,
+        consecutive_pass_all_drops: 0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: Vec::new(),
@@ -648,6 +650,12 @@ fn binary_cli_enforces_absolute_floor_peak_drawdown_and_latest_transport_gates()
             "50",
             "--max-suite-latest-transport-errors",
             "1",
+            "--max-latest-vision-tokens",
+            "100",
+            "--max-category-latest-vision-tokens",
+            "100",
+            "--max-suite-latest-vision-tokens",
+            "100",
         ])
         .output()
         .expect("run relaxed floor policy");
@@ -831,6 +839,8 @@ fn single_suite_additions_eps_boundaries_and_non_finite_points_fail_closed() {
         max_p95_latency_us: 100,
         peak_pass_at_1_drop_pp: 10.0 + 5e-7,
         peak_pass_all_drop_pp: 10.0 + 5e-7,
+        consecutive_pass_at_1_drops: 0,
+        consecutive_pass_all_drops: 0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: Vec::new(),

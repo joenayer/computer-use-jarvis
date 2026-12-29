@@ -416,7 +416,10 @@ fn evaluate_bench_trend_gates_enforces_flaky_pass_drop_and_p95_ratio() {
 
     // TREND_FLOAT_EPS boundary & 2-decimal precision formatting
     let mut eps_trend = trend.clone();
-    eps_trend.pass_at_1_delta_pp = -(1.0 + TREND_FLOAT_EPS * 0.5);
+    let eps_drop = 1.0 + TREND_FLOAT_EPS * 0.5;
+    eps_trend.points[0].pass_at_1_pct = 100.0;
+    eps_trend.points.last_mut().unwrap().pass_at_1_pct = 100.0 - eps_drop;
+    eps_trend.pass_at_1_delta_pp = -eps_drop;
     assert!(
         evaluate_bench_trend_gates(
             &eps_trend,
@@ -428,6 +431,8 @@ fn evaluate_bench_trend_gates_enforces_flaky_pass_drop_and_p95_ratio() {
         .expect("within TREND_FLOAT_EPS")
         .is_empty()
     );
+    eps_trend.points[0].pass_at_1_pct = 100.0;
+    eps_trend.points.last_mut().unwrap().pass_at_1_pct = 99.96;
     eps_trend.pass_at_1_delta_pp = -0.04;
     let small_drop = evaluate_bench_trend_gates(
         &eps_trend,
