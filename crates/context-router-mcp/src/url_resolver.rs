@@ -566,12 +566,19 @@ fn looks_like_bare_domain_candidate(candidate: &str) -> bool {
     true
 }
 
+fn is_ipv6_with_optional_zone(candidate: &str) -> bool {
+    candidate
+        .split('%')
+        .next()
+        .is_some_and(|addr| addr.parse::<Ipv6Addr>().is_ok())
+}
+
 fn extract_host_candidate(token: &str) -> &str {
     let authority = extract_authority(token);
     if let Some(after_open) = authority.strip_prefix('[') {
         return after_open.split(']').next().unwrap_or(after_open);
     }
-    if authority.parse::<Ipv6Addr>().is_ok() {
+    if is_ipv6_with_optional_zone(authority) {
         return authority;
     }
     authority.split(':').next().unwrap_or(authority)
@@ -581,7 +588,7 @@ fn starts_with_bracketed_ipv6(token: &str) -> bool {
     token
         .strip_prefix('[')
         .and_then(|rest| rest.split_once(']'))
-        .is_some_and(|(inner, _)| inner.parse::<Ipv6Addr>().is_ok())
+        .is_some_and(|(inner, _)| is_ipv6_with_optional_zone(inner))
 }
 
 fn strip_token_wrappers(raw_token: &str) -> &str {
@@ -591,7 +598,8 @@ fn strip_token_wrappers(raw_token: &str) -> &str {
             .trim_start_matches(['"', '\'', '(', '<', '`', '{'])
             .trim_end_matches(['"', '\'', ')', '>', '`', '}', ',', ';', '.', '!', '?']);
         if !starts_with_bracketed_ipv6(next) {
-            next = next.trim_start_matches('[').trim_end_matches(']');
+            next = next.strip_prefix('[').unwrap_or(next);
+            next = next.strip_suffix(']').unwrap_or(next);
         }
         if next.len() == token.len() {
             break;
@@ -626,7 +634,7 @@ fn validate_compound_url_token(
         validate_safe_url(&format!("http://{token}"))?;
         return Ok(());
     }
-    if host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok() {
+    if host.parse::<Ipv4Addr>().is_ok() || is_ipv6_with_optional_zone(host) {
         validate_safe_url(&format!("https://{token}"))?;
         return Ok(());
     }

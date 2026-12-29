@@ -146,17 +146,23 @@ fn canonicalize_fingerprint_arguments(tool: &str, arguments: &Value, depth: usiz
         return arguments.clone();
     };
     let mut canonical = map.clone();
-    if let Some(Value::String(action)) = canonical.get("action") {
-        canonical.insert(
-            "action".to_string(),
-            Value::String(action.trim().to_ascii_lowercase()),
-        );
-    }
-    if let Some(Value::String(key)) = canonical.get("key") {
-        canonical.insert(
-            "key".to_string(),
-            Value::String(key.trim().to_ascii_lowercase()),
-        );
+    let normalized_action = if let Some(Value::String(action)) = canonical.get("action") {
+        let norm = action.trim().to_ascii_lowercase();
+        canonical.insert("action".to_string(), Value::String(norm.clone()));
+        Some(norm)
+    } else {
+        None
+    };
+    if matches!(tool, "browser_act" | "desktop_act")
+        && normalized_action.as_deref() == Some("press_key")
+        && let Some(Value::String(key)) = canonical.get("key")
+    {
+        let normalized_key = key
+            .split('+')
+            .map(|part| part.trim().to_ascii_lowercase())
+            .collect::<Vec<_>>()
+            .join("+");
+        canonical.insert("key".to_string(), Value::String(normalized_key));
     }
     if tool == "batch"
         && depth < MAX_BATCH_DEPTH

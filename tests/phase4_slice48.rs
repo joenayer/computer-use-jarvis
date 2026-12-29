@@ -507,3 +507,68 @@ fn safety_browser_inspect_benign_actions_and_batch_bounds_and_bracket_ipv6_wrapp
         Err(UrlResolveError::InvalidUrl(_))
     ));
 }
+
+#[test]
+fn round3_zone_id_double_bracket_ipv6_key_chord_and_batch_exact_bounds() {
+    // P1-1: IPv6 zone-ID literals (bracketed and unbracketed) must fail closed in compound utterances.
+    for utt in [
+        "open Settings and visit [fe80::1%eth0]",
+        "open Settings and visit [fe80::1%25eth0]",
+        "open Settings and visit {fe80::1%eth0}",
+    ] {
+        assert!(
+            matches!(
+                resolve_voice_url(utt, None),
+                Err(UrlResolveError::InvalidUrl(_))
+            ),
+            "IPv6 zone-ID `{utt}` must fail closed"
+        );
+    }
+
+    // P1-2: Double-bracketed IPv6-with-port must peel one bracket layer per pass and fail closed.
+    for utt in [
+        "open Settings and visit [[::1]:9222]",
+        "open Settings and visit [[fe80::1]:8080]",
+    ] {
+        assert!(
+            matches!(
+                resolve_voice_url(utt, None),
+                Err(UrlResolveError::InvalidUrl(_))
+            ),
+            "double-bracketed IPv6 `{utt}` must fail closed"
+        );
+    }
+
+    // P2-1 & P2-2: press_key chord whitespace canonicalization + scoping away from non-UI tools.
+    let chord_a = McpToolCall::new(
+        "browser_act",
+        json!({ "action": "press_key", "key": "Ctrl+Delete" }),
+    );
+    let chord_b = McpToolCall::new(
+        " Browser_Act ",
+        json!({ "action": " PRESS_KEY ", "key": " Ctrl + Delete " }),
+    );
+    assert_eq!(
+        compute_action_fingerprint(&chord_a, None),
+        compute_action_fingerprint(&chord_b, None)
+    );
+    let non_ui_a = McpToolCall::new("kv_store", json!({ "action": "get", "key": "TokenA" }));
+    let non_ui_b = McpToolCall::new("kv_store", json!({ "action": "get", "key": "tokena" }));
+    assert_ne!(
+        compute_action_fingerprint(&non_ui_a, None),
+        compute_action_fingerprint(&non_ui_b, None)
+    );
+
+    // P2-3: Exact batch step bounds: 32 steps -> Allow, 0 steps -> Block.
+    let exact_32: Vec<_> = (0..32)
+        .map(|_| json!({ "tool": "browser_act", "arguments": { "action": "scroll", "direction": "down", "amount": 10 } }))
+        .collect();
+    let batch_32 = McpToolCall::new("batch", json!({ "steps": exact_32 }));
+    assert_eq!(evaluate_tool_call(&batch_32, None), SafetyVerdict::Allow);
+
+    let batch_0 = McpToolCall::new("batch", json!({ "steps": [] }));
+    assert!(matches!(
+        evaluate_tool_call(&batch_0, None),
+        SafetyVerdict::Block { .. }
+    ));
+}
