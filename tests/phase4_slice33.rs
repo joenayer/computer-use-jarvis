@@ -381,6 +381,8 @@ fn evaluate_trend_gates_enforces_coverage_loss_and_suite_transport_gates() {
         max_pass_at_1_pct: 100.0,
         min_p95_latency_us: 100,
         max_p95_latency_us: 100,
+        peak_pass_at_1_drop_pp: 0.0,
+        peak_pass_all_drop_pp: 0.0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: vec![
@@ -412,6 +414,9 @@ fn evaluate_trend_gates_enforces_coverage_loss_and_suite_transport_gates() {
         removed_suites: vec!["dropped_suite".to_string()],
         removed_categories: vec!["Safety".to_string()],
         removed_tasks: vec!["dropped_suite::t9".to_string()],
+        added_suites: Vec::new(),
+        added_categories: Vec::new(),
+        added_tasks: Vec::new(),
     };
 
     let strict = TrendGateThresholds {
@@ -587,6 +592,8 @@ fn binary_cli_enforces_coverage_loss_and_suite_transport_gates() {
             "baselines/trend_policy.json",
             "--max-suite-transport-errors-increase",
             "2",
+            "--max-latest-transport-errors",
+            "2",
         ])
         .output()
         .expect("run relaxed --bench-trend");
@@ -639,6 +646,8 @@ fn coverage_loss_preview_truncates_more_than_five_items() {
         max_pass_at_1_pct: 100.0,
         min_p95_latency_us: 100,
         max_p95_latency_us: 100,
+        peak_pass_at_1_drop_pp: 0.0,
+        peak_pass_all_drop_pp: 0.0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: Vec::new(),
@@ -653,6 +662,9 @@ fn coverage_loss_preview_truncates_more_than_five_items() {
             "s::t6".to_string(),
             "s::t7".to_string(),
         ],
+        added_suites: Vec::new(),
+        added_categories: Vec::new(),
+        added_tasks: Vec::new(),
     };
 
     let gates = TrendGateThresholds {

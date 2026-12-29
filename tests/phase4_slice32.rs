@@ -444,6 +444,8 @@ fn evaluate_trend_gates_enforces_transport_and_per_suite_gates() {
         max_pass_at_1_pct: 100.0,
         min_p95_latency_us: 100,
         max_p95_latency_us: 100,
+        peak_pass_at_1_drop_pp: 0.0,
+        peak_pass_all_drop_pp: 0.0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: vec![
@@ -516,6 +518,9 @@ fn evaluate_trend_gates_enforces_transport_and_per_suite_gates() {
         removed_suites: Vec::new(),
         removed_categories: Vec::new(),
         removed_tasks: Vec::new(),
+        added_suites: Vec::new(),
+        added_categories: Vec::new(),
+        added_tasks: Vec::new(),
     };
 
     let strict = TrendGateThresholds {
@@ -719,6 +724,8 @@ fn binary_bench_trend_and_trend_dir_enforce_suite_and_transport_gates() {
             "--max-suite-vision-increase",
             "10",
             "--max-suite-transport-errors-increase",
+            "1",
+            "--max-latest-transport-errors",
             "1",
             "--format",
             "markdown",
