@@ -369,11 +369,12 @@ impl<T: McpTransport> GuardedMcpClient<T> {
         ui_ctx: Option<&TargetUiContext>,
         approval_token: Option<&str>,
     ) -> Result<McpToolOutput, DispatchError> {
-        let fingerprint = compute_action_fingerprint(call, ui_ctx);
-        match evaluate_tool_call(call, ui_ctx) {
+        let verdict = evaluate_tool_call(call, ui_ctx);
+        match verdict {
             SafetyVerdict::Allow => {}
             SafetyVerdict::Block { reason } => return Err(DispatchError::Blocked(reason)),
             SafetyVerdict::RequireConfirmation { category, reason } => {
+                let fingerprint = compute_action_fingerprint(call, ui_ctx);
                 let approved = approval_token
                     .is_some_and(|tok| self.gate.take_approved_token(tok, category, &fingerprint));
                 if !approved {
@@ -395,13 +396,20 @@ impl<T: McpTransport> GuardedMcpClient<T> {
     /// Dispatch a UI tool call with full pre-action freshness, focus-ownership,
     /// non-idempotent deduplication, and fail-closed confirmation checks.
     ///
-    /// Pre-action checks run BEFORE consuming any approval token so local
-    /// stale-frame or focus-drift errors do not burn a valid user confirmation.
+    /// Hard safety blocks fail closed immediately BEFORE fingerprinting or
+    /// pre-action checks. For `RequireConfirmation`, pre-action checks run
+    /// BEFORE consuming any approval token so local stale-frame or focus-drift
+    /// errors do not burn a valid user confirmation.
     pub async fn dispatch_verified(
         &mut self,
         call: &McpToolCall,
         ctx: &VerifiedDispatchContext<'_>,
     ) -> Result<McpToolOutput, DispatchError> {
+        let verdict = evaluate_tool_call(call, ctx.ui_ctx);
+        if let SafetyVerdict::Block { reason } = verdict {
+            return Err(DispatchError::Blocked(reason));
+        }
+
         let fingerprint = compute_origin_bound_fingerprint(
             call,
             ctx.ui_ctx,
@@ -419,21 +427,17 @@ impl<T: McpTransport> GuardedMcpClient<T> {
             )
             .map_err(DispatchError::PreActionFailed)?;
 
-        match evaluate_tool_call(call, ctx.ui_ctx) {
-            SafetyVerdict::Allow => {}
-            SafetyVerdict::Block { reason } => return Err(DispatchError::Blocked(reason)),
-            SafetyVerdict::RequireConfirmation { category, reason } => {
-                let approved = ctx
-                    .approval_token
-                    .is_some_and(|tok| self.gate.take_approved_token(tok, category, &fingerprint));
-                if !approved {
-                    let summary = ctx
-                        .ui_ctx
-                        .and_then(|c| c.control_label.as_deref().or(c.nearby_text.as_deref()))
-                        .unwrap_or(&reason);
-                    let challenge = self.gate.issue(category, summary, fingerprint);
-                    return Err(DispatchError::ConfirmationRequired(challenge));
-                }
+        if let SafetyVerdict::RequireConfirmation { category, reason } = verdict {
+            let approved = ctx
+                .approval_token
+                .is_some_and(|tok| self.gate.take_approved_token(tok, category, &fingerprint));
+            if !approved {
+                let summary = ctx
+                    .ui_ctx
+                    .and_then(|c| c.control_label.as_deref().or(c.nearby_text.as_deref()))
+                    .unwrap_or(&reason);
+                let challenge = self.gate.issue(category, summary, fingerprint);
+                return Err(DispatchError::ConfirmationRequired(challenge));
             }
         }
 
