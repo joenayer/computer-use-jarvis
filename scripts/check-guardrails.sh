@@ -44,21 +44,21 @@ if grep -rnE --exclude-dir=.git --exclude=.git --exclude-dir=target --exclude=ch
 fi
 
 echo "[guardrails] Checking for lint/dead_code/expect suppression creep..."
-if grep -rnE '#!\[(allow\((clippy::|dead_code)\)|expect\()|#\[(allow\((clippy::|dead_code)\)|expect\()' src crates; then
+if grep -rnE '#!?\[(allow\([^]]*(clippy::|dead_code)|expect\()' src crates; then
   echo "FAIL: Suppression attribute detected in production source." >&2
   exit 1
 fi
 
 echo "[guardrails] Checking unsafe_code = forbid, edition = 2024, rust-version = 1.88..."
-if ! grep -q 'unsafe_code = "forbid"' Cargo.toml; then
+if ! grep -qE '^[[:space:]]*unsafe_code[[:space:]]*=[[:space:]]*"forbid"' Cargo.toml; then
   echo "FAIL: Cargo.toml must forbid unsafe_code." >&2
   exit 1
 fi
-if ! grep -q 'edition = "2024"' Cargo.toml; then
+if ! grep -qE '^[[:space:]]*edition[[:space:]]*=[[:space:]]*"2024"' Cargo.toml; then
   echo "FAIL: Cargo.toml must pin edition = \"2024\"." >&2
   exit 1
 fi
-if ! grep -q 'rust-version = "1.88"' Cargo.toml; then
+if ! grep -qE '^[[:space:]]*rust-version[[:space:]]*=[[:space:]]*"1\.88"' Cargo.toml; then
   echo "FAIL: Cargo.toml must pin rust-version = \"1.88\"." >&2
   exit 1
 fi
@@ -79,7 +79,9 @@ m = re.search(r"pub struct TrendGateThresholds\s*\{(.*?)\n\}", src, re.S)
 if not m:
     print("FAIL: Could not locate pub struct TrendGateThresholds in src/bench_trend.rs", file=sys.stderr)
     sys.exit(1)
-struct_fields = set(re.findall(r"\bpub\s+([a-z0-9_]+)\s*:", m.group(1)))
+body = re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S)
+body = re.sub(r"//.*", "", body)
+struct_fields = set(re.findall(r"\bpub\s+([a-z0-9_]+)\s*:", body))
 
 with open("baselines/trend_policy.json", "r", encoding="utf-8") as f:
     policy = json.load(f)

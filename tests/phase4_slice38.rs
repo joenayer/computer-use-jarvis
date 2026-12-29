@@ -520,6 +520,16 @@ fn markdown_rendering_includes_top_and_scoped_increase_streaks_and_sanitizes() {
 
 #[test]
 fn policy_file_all_54_fields_and_legacy_report_deserialization() {
+    let raw_policy = fs::read_to_string("baselines/trend_policy.json")
+        .expect("read checked-in trend_policy.json");
+    let raw_map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&raw_policy).expect("trend_policy.json is a JSON object");
+    assert_eq!(
+        raw_map.len(),
+        54,
+        "baselines/trend_policy.json must define exactly 54 keys"
+    );
+
     let policy = load_trend_gate_thresholds_file(Path::new("baselines/trend_policy.json"))
         .expect("load checked-in trend_policy.json");
     assert!(policy.max_consecutive_p50_latency_increases.is_some());
@@ -767,7 +777,25 @@ fn cli_parsing_invalid_matrix_help_and_binary_failure_paths() {
                 "b.json".into(),
                 f.into()
             ])
-            .is_err()
+            .is_err(),
+            "{f} missing value must fail on --bench-trend"
+        );
+        assert!(
+            parse_cli_args(&["--bench-trend-dir".into(), "runs".into(), f.into()]).is_err(),
+            "{f} missing value must fail on --bench-trend-dir"
+        );
+        assert!(
+            parse_cli_args(&[
+                "--bench-trend".into(),
+                "a.json".into(),
+                "b.json".into(),
+                f.into(),
+                "1".into(),
+                f.into(),
+                "2".into()
+            ])
+            .is_err(),
+            "{f} duplicate flag must fail on --bench-trend"
         );
         assert!(
             parse_cli_args(&[
@@ -778,7 +806,8 @@ fn cli_parsing_invalid_matrix_help_and_binary_failure_paths() {
                 f.into(),
                 "2".into()
             ])
-            .is_err()
+            .is_err(),
+            "{f} duplicate flag must fail on --bench-trend-dir"
         );
     }
 
@@ -832,18 +861,10 @@ fn cli_parsing_invalid_matrix_help_and_binary_failure_paths() {
         200,
         300,
     );
-    write_json(&dir, "01.json", &r1);
-    write_json(&dir, "02.json", &r2);
+    let p1 = write_json(&dir, "01.json", &r1);
+    let p2 = write_json(&dir, "02.json", &r2);
 
-    let mut cmd = Command::new(bin);
-    cmd.arg("--bench-trend-dir").arg(&dir);
-    for f in flags {
-        cmd.arg(f).arg("0");
-    }
-    let out = cmd.output().expect("run binary");
-    assert!(!out.status.success(), "expected gate failure");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    for expected in [
+    let expected_violations = [
         "max_consecutive_p50_latency_increases",
         "max_consecutive_transport_errors_increases",
         "max_category_consecutive_p95_latency_increases",
@@ -851,12 +872,148 @@ fn cli_parsing_invalid_matrix_help_and_binary_failure_paths() {
         "max_suite_consecutive_p95_latency_increases",
         "max_suite_consecutive_vision_tokens_increases",
         "max_suite_consecutive_transport_errors_increases",
-    ] {
+    ];
+
+    let mut dir_cmd = Command::new(bin);
+    dir_cmd.arg("--bench-trend-dir").arg(&dir);
+    for f in flags {
+        dir_cmd.arg(f).arg("0");
+    }
+    let dir_out = dir_cmd.output().expect("run --bench-trend-dir binary");
+    assert!(
+        !dir_out.status.success(),
+        "expected --bench-trend-dir gate failure"
+    );
+    let dir_stderr = String::from_utf8_lossy(&dir_out.stderr);
+    for expected in expected_violations {
         assert!(
-            stderr.contains(expected),
-            "missing {expected} in stderr: {stderr}"
+            dir_stderr.contains(expected),
+            "missing {expected} in --bench-trend-dir stderr: {dir_stderr}"
         );
     }
+
+    let mut trend_cmd = Command::new(bin);
+    trend_cmd.arg("--bench-trend").arg(&p1).arg(&p2);
+    for f in flags {
+        trend_cmd.arg(f).arg("0");
+    }
+    let trend_out = trend_cmd.output().expect("run --bench-trend binary");
+    assert!(
+        !trend_out.status.success(),
+        "expected --bench-trend gate failure"
+    );
+    let trend_stderr = String::from_utf8_lossy(&trend_out.stderr);
+    for expected in expected_violations {
+        assert!(
+            trend_stderr.contains(expected),
+            "missing {expected} in --bench-trend stderr: {trend_stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn increase_streaks_reset_on_decrease_and_restart_after_dip() {
+    let dir = temp_dir("decrease_reset");
+    let r1 = make_pack_report(
+        vec![make_suite_report(&SuiteSpec {
+            name: "alpha",
+            category: BenchCategory::Work,
+            cat_label: "Work",
+            p50_us: 100,
+            p95_us: 200,
+            vision_tokens: 10,
+            transport_errors: 1,
+        })],
+        100,
+        200,
+    );
+    let r2 = make_pack_report(
+        vec![make_suite_report(&SuiteSpec {
+            name: "alpha",
+            category: BenchCategory::Work,
+            cat_label: "Work",
+            p50_us: 200,
+            p95_us: 300,
+            vision_tokens: 20,
+            transport_errors: 3,
+        })],
+        200,
+        300,
+    );
+    let r3 = make_pack_report(
+        vec![make_suite_report(&SuiteSpec {
+            name: "alpha",
+            category: BenchCategory::Work,
+            cat_label: "Work",
+            p50_us: 150,
+            p95_us: 250,
+            vision_tokens: 15,
+            transport_errors: 2,
+        })],
+        150,
+        250,
+    );
+    let r4 = make_pack_report(
+        vec![make_suite_report(&SuiteSpec {
+            name: "alpha",
+            category: BenchCategory::Work,
+            cat_label: "Work",
+            p50_us: 180,
+            p95_us: 280,
+            vision_tokens: 18,
+            transport_errors: 4,
+        })],
+        180,
+        280,
+    );
+
+    let p1 = write_json(&dir, "01.json", &r1);
+    let p2 = write_json(&dir, "02.json", &r2);
+    let p3 = write_json(&dir, "03.json", &r3);
+    let p4 = write_json(&dir, "04.json", &r4);
+
+    // 100 -> 200 -> 150 (dip resets all 7 increase streaks to 0)
+    let dip = analyze_bench_trend_files(&[p1.as_path(), p2.as_path(), p3.as_path()])
+        .expect("analyze dip trend");
+    assert_eq!(dip.consecutive_p50_latency_increases, 0);
+    assert_eq!(dip.consecutive_transport_errors_increases, 0);
+    assert_eq!(dip.category_trends[0].consecutive_p95_latency_increases, 0);
+    assert_eq!(
+        dip.category_trends[0].consecutive_vision_tokens_increases,
+        0
+    );
+    assert_eq!(dip.suite_trends[0].consecutive_p95_latency_increases, 0);
+    assert_eq!(dip.suite_trends[0].consecutive_vision_tokens_increases, 0);
+    assert_eq!(
+        dip.suite_trends[0].consecutive_transport_errors_increases,
+        0
+    );
+
+    // 100 -> 200 -> 150 -> 180 (restarts from 0 to 1 after the dip)
+    let restart =
+        analyze_bench_trend_files(&[p1.as_path(), p2.as_path(), p3.as_path(), p4.as_path()])
+            .expect("analyze restart trend");
+    assert_eq!(restart.consecutive_p50_latency_increases, 1);
+    assert_eq!(restart.consecutive_transport_errors_increases, 1);
+    assert_eq!(
+        restart.category_trends[0].consecutive_p95_latency_increases,
+        1
+    );
+    assert_eq!(
+        restart.category_trends[0].consecutive_vision_tokens_increases,
+        1
+    );
+    assert_eq!(restart.suite_trends[0].consecutive_p95_latency_increases, 1);
+    assert_eq!(
+        restart.suite_trends[0].consecutive_vision_tokens_increases,
+        1
+    );
+    assert_eq!(
+        restart.suite_trends[0].consecutive_transport_errors_increases,
+        1
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -51,11 +51,13 @@ pub const TREND_FLOAT_EPS: f64 = 1e-6;
 ///   categories/suites with `runs_observed >= 2`.
 /// - Latest-snapshot and scoped-streak gates (`min_{category,suite}_latest_*`, `max_{category,suite}_peak_*`,
 ///   `max_suite_latest_transport_errors`, `max_{category,suite}_latest_{p95_latency_us,vision_tokens}`,
-///   `max_{category,suite}_consecutive_pass_{at_1,all}_drops`) evaluate only entries present in the latest
-///   run (`present_in_latest && !removed`).
-/// - Scoped consecutive-drop streaks measure consecutive drops (`curr + TREND_FLOAT_EPS < prev`) across
-///   observed runs with `total_tasks > 0`; a gap where a category/suite is absent or empty does not reset
-///   the streak.
+///   `max_{category,suite}_consecutive_pass_{at_1,all}_drops`,
+///   `max_category_consecutive_{p95_latency,vision_tokens}_increases`,
+///   `max_suite_consecutive_{p95_latency,vision_tokens,transport_errors}_increases`) evaluate only entries
+///   present in the latest run (`present_in_latest && !removed`).
+/// - Scoped consecutive-drop streaks measure consecutive drops (`curr + TREND_FLOAT_EPS < prev`) and scoped
+///   consecutive-increase streaks measure consecutive strict increases (`curr > prev`) across observed runs
+///   with `total_tasks > 0`; a gap where a category/suite is absent or empty does not reset either streak.
 /// - Upfront validation rejects inconsistent `present_in_latest`/`runs_observed`/`removed_*` combinations
 ///   and impossible streaks (`streak >= runs_observed`); full cross-point integrity of intermediate-only
 ///   entries and per-category/per-suite streaks requires re-analyzing raw artifacts via
