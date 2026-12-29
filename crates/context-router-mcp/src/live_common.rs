@@ -91,6 +91,44 @@ pub(crate) async fn read_http_error_snippet(
     Some(err_snippet)
 }
 
+fn decode_bounded_prefix(raw: &[u8]) -> String {
+    let bounded = &raw[..raw.len().min(MAX_ERROR_SNIPPET_SCAN_BYTES)];
+    String::from_utf8_lossy(bounded).into_owned()
+}
+
+/// Trim a trailing incomplete UTF-8 multi-byte sequence (1–3 bytes) caused by
+/// slicing a byte buffer at a fixed byte cap so `String::from_utf8_lossy` does
+/// not synthesize a trailing `\u{FFFD}` that would defeat prefix redaction.
+fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
+    let len = bytes.len();
+    if len == 0 {
+        return bytes;
+    }
+    let mut lead_idx = len - 1;
+    let mut steps = 0usize;
+    while lead_idx > 0 && steps < 3 && (bytes[lead_idx] & 0xC0) == 0x80 {
+        lead_idx -= 1;
+        steps += 1;
+    }
+    let lead = bytes[lead_idx];
+    let expected_len = if lead < 0x80 {
+        1
+    } else if (lead & 0xE0) == 0xC0 {
+        2
+    } else if (lead & 0xF0) == 0xE0 {
+        3
+    } else if (lead & 0xF8) == 0xF0 {
+        4
+    } else {
+        return bytes;
+    };
+    if len - lead_idx < expected_len {
+        &bytes[..lead_idx]
+    } else {
+        bytes
+    }
+}
+
 fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
     let mut cut = max_bytes.min(s.len());
     while cut > 0 && !s.is_char_boundary(cut) {
@@ -99,32 +137,49 @@ fn floor_utf8_boundary(s: &str, max_bytes: usize) -> usize {
     cut
 }
 
-/// Redact every literal occurrence of `key` starting within the first
-/// [`MAX_ERROR_SNIPPET_SCAN_BYTES`] bytes of `raw`, using up to
-/// [`MAX_API_KEY_STRADDLE_PAD_BYTES`] extra bytes strictly as lookahead so
-/// straddling keys are redacted while bytes originating past the 2048-byte
-/// window are never emitted. If `raw` is truncated at `scan_limit` mid-key,
-/// any trailing proper prefix of `key` starting before the 2048-byte cutoff is
-/// also redacted.
+/// Redact every literal or invisible-char-obfuscated occurrence of `key`
+/// starting within the first [`MAX_ERROR_SNIPPET_SCAN_BYTES`] bytes of `raw`,
+/// using up to [`MAX_API_KEY_STRADDLE_PAD_BYTES`] extra bytes strictly as
+/// lookahead so straddling keys are redacted while bytes originating past the
+/// 2048-byte window are never emitted. If `raw` is truncated at `scan_limit`
+/// mid-key, any trailing proper prefix of `key` starting before the 2048-byte
+/// cutoff is also redacted.
 fn scrub_api_key_with_lookahead(raw: &[u8], key: &str) -> String {
     if key.is_empty() {
-        let bounded = &raw[..raw.len().min(MAX_ERROR_SNIPPET_SCAN_BYTES)];
-        return String::from_utf8_lossy(bounded).into_owned();
+        return decode_bounded_prefix(raw);
     }
-    let straddle_pad = key.len().min(MAX_API_KEY_STRADDLE_PAD_BYTES);
-    let scan_limit = MAX_ERROR_SNIPPET_SCAN_BYTES.saturating_add(straddle_pad);
+    let scan_limit = MAX_ERROR_SNIPPET_SCAN_BYTES.saturating_add(MAX_API_KEY_STRADDLE_PAD_BYTES);
     let truncated_at_scan_limit = raw.len() >= scan_limit;
-    let bounded = &raw[..raw.len().min(scan_limit)];
+    let raw_bounded = &raw[..raw.len().min(scan_limit)];
+    let bounded = if truncated_at_scan_limit {
+        trim_trailing_incomplete_utf8(raw_bounded)
+    } else {
+        raw_bounded
+    };
     let decoded = String::from_utf8_lossy(bounded);
     let base_cutoff = floor_utf8_boundary(&decoded, MAX_ERROR_SNIPPET_SCAN_BYTES);
 
-    let mut out = String::with_capacity(base_cutoff);
+    // Strip invisible/tag/filler chars before scanning while preserving the exact
+    // 2048-byte origin cutoff so keys obfuscated with invisible chars and straddling
+    // byte 2048 are matched and redacted without leaking lookahead bytes.
+    let mut stripped = String::with_capacity(decoded.len());
+    let mut stripped_base_cutoff = 0usize;
+    for (orig_idx, ch) in decoded.char_indices() {
+        if !is_invisible_tag_char(ch) {
+            stripped.push(ch);
+            if orig_idx < base_cutoff {
+                stripped_base_cutoff = stripped.len();
+            }
+        }
+    }
+
+    let mut out = String::with_capacity(stripped_base_cutoff);
     let mut pos = 0usize;
-    while pos < base_cutoff {
-        if let Some(rel) = decoded[pos..].find(key) {
+    while pos < stripped_base_cutoff {
+        if let Some(rel) = stripped[pos..].find(key) {
             let match_start = pos + rel;
-            if match_start < base_cutoff {
-                out.push_str(&decoded[pos..match_start]);
+            if match_start < stripped_base_cutoff {
+                out.push_str(&stripped[pos..match_start]);
                 out.push_str("[REDACTED]");
                 pos = match_start + key.len();
                 continue;
@@ -132,30 +187,30 @@ fn scrub_api_key_with_lookahead(raw: &[u8], key: &str) -> String {
         }
 
         if truncated_at_scan_limit && key.len() > 1 {
-            let raw_min_start = decoded
+            let raw_min_start = stripped
                 .len()
                 .saturating_sub(key.len().saturating_sub(1))
                 .max(pos);
-            if raw_min_start < base_cutoff {
-                let min_start = floor_utf8_boundary(&decoded, raw_min_start).max(pos);
+            if raw_min_start < stripped_base_cutoff {
+                let min_start = floor_utf8_boundary(&stripped, raw_min_start).max(pos);
                 let mut prefix_start = None;
-                for (rel, _) in decoded[min_start..base_cutoff].char_indices() {
+                for (rel, _) in stripped[min_start..stripped_base_cutoff].char_indices() {
                     let candidate = min_start + rel;
-                    let suffix = &decoded[candidate..];
+                    let suffix = &stripped[candidate..];
                     if !suffix.is_empty() && suffix.len() < key.len() && key.starts_with(suffix) {
                         prefix_start = Some(candidate);
                         break;
                     }
                 }
                 if let Some(start) = prefix_start {
-                    out.push_str(&decoded[pos..start]);
+                    out.push_str(&stripped[pos..start]);
                     out.push_str("[REDACTED]");
                     break;
                 }
             }
         }
 
-        out.push_str(&decoded[pos..base_cutoff]);
+        out.push_str(&stripped[pos..stripped_base_cutoff]);
         break;
     }
     out
@@ -165,12 +220,13 @@ fn scrub_api_key_with_lookahead(raw: &[u8], key: &str) -> String {
 ///
 /// Scans at most the first [`MAX_ERROR_SNIPPET_SCAN_BYTES`] (2048) raw bytes—using up to
 /// [`MAX_API_KEY_STRADDLE_PAD_BYTES`] (512) extra bytes strictly as lookahead when `api_key`
-/// is set so a key straddling the 2048-byte boundary (or a trailing proper prefix truncated
-/// at `scan_limit`) is still redacted without emitting bytes past 2048—to bound CPU/memory
-/// on adversarial error bodies, redacts built-in secret patterns, caller
-/// `custom_mask_patterns`, and any literal occurrence of `api_key`, strips invisible/bidi
-/// formatting characters and maps remaining control characters to ASCII spaces, then
-/// truncates cleanly on a UTF-8 character boundary to [`MAX_ERROR_SNIPPET_CHARS`] characters.
+/// is set so a literal or invisible-char-obfuscated key straddling the 2048-byte boundary
+/// (or a trailing proper prefix truncated at `scan_limit`) is still redacted without
+/// emitting bytes past 2048—to bound CPU/memory on adversarial error bodies, redacts
+/// built-in secret patterns, caller `custom_mask_patterns`, and any literal or obfuscated
+/// occurrence of `api_key`, strips invisible/bidi/filler formatting characters and maps
+/// remaining control characters to ASCII spaces, then truncates cleanly on a UTF-8
+/// character boundary to [`MAX_ERROR_SNIPPET_CHARS`] characters.
 pub(crate) fn sanitize_error_snippet(
     raw: &[u8],
     custom_mask_patterns: &[&str],
@@ -179,10 +235,7 @@ pub(crate) fn sanitize_error_snippet(
     let trimmed_key = api_key.map(str::trim).filter(|k| !k.is_empty());
     let key_scrubbed = match trimmed_key {
         Some(key) => scrub_api_key_with_lookahead(raw, key),
-        None => {
-            let bounded = &raw[..raw.len().min(MAX_ERROR_SNIPPET_SCAN_BYTES)];
-            String::from_utf8_lossy(bounded).into_owned()
-        }
+        None => decode_bounded_prefix(raw),
     };
     let (redacted, _) = match trimmed_key {
         Some(key) => {
