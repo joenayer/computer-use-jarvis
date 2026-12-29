@@ -467,30 +467,40 @@ pub fn evaluate_bench_trend_gates(
             )));
         }
     }
+    let is_valid_pct = |v: f64| v.is_finite() && (0.0..=100.0).contains(&v);
+    let is_valid_delta_pp = |v: f64| v.is_finite() && (-100.0..=100.0).contains(&v);
     for (idx, ct) in report.category_trends.iter().enumerate() {
-        if !ct.latest_pass_at_1_pct.is_finite()
-            || !ct.latest_pass_all_pct.is_finite()
-            || !ct.pass_at_1_delta_pp.is_finite()
-            || !ct.pass_all_delta_pp.is_finite()
-            || !ct.peak_pass_at_1_drop_pp.is_finite()
-            || !ct.peak_pass_all_drop_pp.is_finite()
+        if !is_valid_pct(ct.first_pass_at_1_pct)
+            || !is_valid_pct(ct.latest_pass_at_1_pct)
+            || !is_valid_pct(ct.first_pass_all_pct)
+            || !is_valid_pct(ct.latest_pass_all_pct)
+            || !is_valid_pct(ct.min_pass_at_1_pct)
+            || !is_valid_pct(ct.max_pass_at_1_pct)
+            || !is_valid_delta_pp(ct.pass_at_1_delta_pp)
+            || !is_valid_delta_pp(ct.pass_all_delta_pp)
+            || !is_valid_pct(ct.peak_pass_at_1_drop_pp)
+            || !is_valid_pct(ct.peak_pass_all_drop_pp)
         {
             return Err(BenchDiffError::IncompatibleReports(format!(
-                "trend report category_trends[{idx}] ('{}') contains non-finite pass metric",
+                "trend report category_trends[{idx}] ('{}') contains non-finite or out-of-range pass metric",
                 sanitize_hud_text(&ct.category)
             )));
         }
     }
     for (idx, st) in report.suite_trends.iter().enumerate() {
-        if !st.latest_pass_at_1_pct.is_finite()
-            || !st.latest_pass_all_pct.is_finite()
-            || !st.pass_at_1_delta_pp.is_finite()
-            || !st.pass_all_delta_pp.is_finite()
-            || !st.peak_pass_at_1_drop_pp.is_finite()
-            || !st.peak_pass_all_drop_pp.is_finite()
+        if !is_valid_pct(st.first_pass_at_1_pct)
+            || !is_valid_pct(st.latest_pass_at_1_pct)
+            || !is_valid_pct(st.first_pass_all_pct)
+            || !is_valid_pct(st.latest_pass_all_pct)
+            || !is_valid_pct(st.min_pass_at_1_pct)
+            || !is_valid_pct(st.max_pass_at_1_pct)
+            || !is_valid_delta_pp(st.pass_at_1_delta_pp)
+            || !is_valid_delta_pp(st.pass_all_delta_pp)
+            || !is_valid_pct(st.peak_pass_at_1_drop_pp)
+            || !is_valid_pct(st.peak_pass_all_drop_pp)
         {
             return Err(BenchDiffError::IncompatibleReports(format!(
-                "trend report suite_trends[{idx}] ('{}') contains non-finite pass metric",
+                "trend report suite_trends[{idx}] ('{}') contains non-finite or out-of-range pass metric",
                 sanitize_hud_text(&st.suite_name)
             )));
         }
@@ -778,11 +788,20 @@ pub fn evaluate_bench_trend_gates(
             ));
         }
     }
+    let removed_categories_set: BTreeSet<&str> = report
+        .removed_categories
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let removed_suites_set: BTreeSet<&str> =
+        report.removed_suites.iter().map(String::as_str).collect();
     if let Some(min_cat_p1) = gates.min_category_latest_pass_at_1_pct {
         for ct in &report.category_trends {
-            if ct.latest_pass_at_1_pct + TREND_FLOAT_EPS < min_cat_p1 {
+            if !removed_categories_set.contains(ct.category.as_str())
+                && ct.latest_pass_at_1_pct + TREND_FLOAT_EPS < min_cat_p1
+            {
                 violations.push(format!(
-                    "category '{}' latest Pass@1 {:.1}% fell below minimum floor {:.1}%",
+                    "category '{}' latest Pass@1 {:.2}% fell below minimum floor {:.2}%",
                     sanitize_hud_text(&ct.category),
                     ct.latest_pass_at_1_pct,
                     min_cat_p1
@@ -792,9 +811,11 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(min_cat_all) = gates.min_category_latest_pass_all_pct {
         for ct in &report.category_trends {
-            if ct.latest_pass_all_pct + TREND_FLOAT_EPS < min_cat_all {
+            if !removed_categories_set.contains(ct.category.as_str())
+                && ct.latest_pass_all_pct + TREND_FLOAT_EPS < min_cat_all
+            {
                 violations.push(format!(
-                    "category '{}' latest Pass^{} {:.1}% fell below minimum floor {:.1}%",
+                    "category '{}' latest Pass^{} {:.2}% fell below minimum floor {:.2}%",
                     sanitize_hud_text(&ct.category),
                     report.trials,
                     ct.latest_pass_all_pct,
@@ -805,11 +826,12 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_cat_peak_p1) = gates.max_category_peak_pass_at_1_drop_pp {
         for ct in &report.category_trends {
-            if ct.runs_observed >= 2
+            if !removed_categories_set.contains(ct.category.as_str())
+                && ct.runs_observed >= 2
                 && ct.peak_pass_at_1_drop_pp > max_cat_peak_p1 + TREND_FLOAT_EPS
             {
                 violations.push(format!(
-                    "category '{}' peak Pass@1 drawdown {:.1}pp across {} runs exceeded max {:.1}pp",
+                    "category '{}' peak Pass@1 drawdown {:.2}pp across {} runs exceeded max {:.2}pp",
                     sanitize_hud_text(&ct.category),
                     ct.peak_pass_at_1_drop_pp,
                     ct.runs_observed,
@@ -820,11 +842,12 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_cat_peak_all) = gates.max_category_peak_pass_all_drop_pp {
         for ct in &report.category_trends {
-            if ct.runs_observed >= 2
+            if !removed_categories_set.contains(ct.category.as_str())
+                && ct.runs_observed >= 2
                 && ct.peak_pass_all_drop_pp > max_cat_peak_all + TREND_FLOAT_EPS
             {
                 violations.push(format!(
-                    "category '{}' peak Pass^{} drawdown {:.1}pp across {} runs exceeded max {:.1}pp",
+                    "category '{}' peak Pass^{} drawdown {:.2}pp across {} runs exceeded max {:.2}pp",
                     sanitize_hud_text(&ct.category),
                     report.trials,
                     ct.peak_pass_all_drop_pp,
@@ -836,9 +859,11 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(min_suite_p1) = gates.min_suite_latest_pass_at_1_pct {
         for st in &report.suite_trends {
-            if st.latest_pass_at_1_pct + TREND_FLOAT_EPS < min_suite_p1 {
+            if !removed_suites_set.contains(st.suite_name.as_str())
+                && st.latest_pass_at_1_pct + TREND_FLOAT_EPS < min_suite_p1
+            {
                 violations.push(format!(
-                    "suite '{}' latest Pass@1 {:.1}% fell below minimum floor {:.1}%",
+                    "suite '{}' latest Pass@1 {:.2}% fell below minimum floor {:.2}%",
                     sanitize_hud_text(&st.suite_name),
                     st.latest_pass_at_1_pct,
                     min_suite_p1
@@ -848,9 +873,11 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(min_suite_all) = gates.min_suite_latest_pass_all_pct {
         for st in &report.suite_trends {
-            if st.latest_pass_all_pct + TREND_FLOAT_EPS < min_suite_all {
+            if !removed_suites_set.contains(st.suite_name.as_str())
+                && st.latest_pass_all_pct + TREND_FLOAT_EPS < min_suite_all
+            {
                 violations.push(format!(
-                    "suite '{}' latest Pass^{} {:.1}% fell below minimum floor {:.1}%",
+                    "suite '{}' latest Pass^{} {:.2}% fell below minimum floor {:.2}%",
                     sanitize_hud_text(&st.suite_name),
                     report.trials,
                     st.latest_pass_all_pct,
@@ -861,11 +888,12 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_suite_peak_p1) = gates.max_suite_peak_pass_at_1_drop_pp {
         for st in &report.suite_trends {
-            if st.runs_observed >= 2
+            if !removed_suites_set.contains(st.suite_name.as_str())
+                && st.runs_observed >= 2
                 && st.peak_pass_at_1_drop_pp > max_suite_peak_p1 + TREND_FLOAT_EPS
             {
                 violations.push(format!(
-                    "suite '{}' peak Pass@1 drawdown {:.1}pp across {} runs exceeded max {:.1}pp",
+                    "suite '{}' peak Pass@1 drawdown {:.2}pp across {} runs exceeded max {:.2}pp",
                     sanitize_hud_text(&st.suite_name),
                     st.peak_pass_at_1_drop_pp,
                     st.runs_observed,
@@ -876,11 +904,12 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_suite_peak_all) = gates.max_suite_peak_pass_all_drop_pp {
         for st in &report.suite_trends {
-            if st.runs_observed >= 2
+            if !removed_suites_set.contains(st.suite_name.as_str())
+                && st.runs_observed >= 2
                 && st.peak_pass_all_drop_pp > max_suite_peak_all + TREND_FLOAT_EPS
             {
                 violations.push(format!(
-                    "suite '{}' peak Pass^{} drawdown {:.1}pp across {} runs exceeded max {:.1}pp",
+                    "suite '{}' peak Pass^{} drawdown {:.2}pp across {} runs exceeded max {:.2}pp",
                     sanitize_hud_text(&st.suite_name),
                     report.trials,
                     st.peak_pass_all_drop_pp,
@@ -892,7 +921,9 @@ pub fn evaluate_bench_trend_gates(
     }
     if let Some(max_suite_err) = gates.max_suite_latest_transport_errors {
         for st in &report.suite_trends {
-            if st.latest_transport_errors > max_suite_err {
+            if !removed_suites_set.contains(st.suite_name.as_str())
+                && st.latest_transport_errors > max_suite_err
+            {
                 violations.push(format!(
                     "suite '{}' latest transport errors {} exceeded max {}",
                     sanitize_hud_text(&st.suite_name),

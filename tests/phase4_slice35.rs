@@ -446,9 +446,35 @@ fn category_and_suite_peak_drawdown_computed_and_rendered_in_markdown() {
     assert!((terminal.peak_pass_all_drop_pp - 50.0).abs() < 1e-9);
 
     let md = render_bench_trend_markdown(&report);
-    assert!(md.contains("Peak Pass@1 Drop"), "md:\n{md}");
-    assert!(md.contains("Peak Pass^2 Drop"), "md:\n{md}");
+    let suite_hdr = "| Suite | Runs | First Pass@1 | Latest Pass@1 | Pass@1 Δ | Peak Pass@1 Drop | First Pass^2 | Latest Pass^2 | Pass^2 Δ | Peak Pass^2 Drop | p95 Δ | Vision Δ | Transport Δ |";
+    let cat_hdr = "| Category | Runs | First Pass@1 | Latest Pass@1 | Pass@1 Δ | Peak Pass@1 Drop | First Pass^2 | Latest Pass^2 | Pass^2 Δ | Peak Pass^2 Drop | p95 Δ | Vision Δ |";
+    assert!(md.contains(suite_hdr), "missing suite header:\n{md}");
+    assert!(md.contains(cat_hdr), "missing category header:\n{md}");
+    for line in md.lines() {
+        if line.starts_with("| suite_a |") || line.starts_with("| suite_b |") {
+            assert_eq!(line.matches('|').count(), 14, "13-col suite row: {line}");
+        }
+        if line.starts_with("| Work |") || line.starts_with("| Safety |") {
+            assert_eq!(line.matches('|').count(), 13, "12-col category row: {line}");
+        }
+    }
     assert!(md.contains("50.0pp"), "md:\n{md}");
+
+    // Verify Markdown cell sanitization on suite/category names with pipes and newlines
+    let mut dirty = report.clone();
+    dirty.suite_trends[0].suite_name = "suite|inject\nrow".to_string();
+    dirty.category_trends[0].category = "cat|inject\nrow".to_string();
+    let dirty_md = render_bench_trend_markdown(&dirty);
+    for line in dirty_md.lines() {
+        if line.contains("inject") {
+            assert!(!line.contains('\r'), "unexpected CR in {line}");
+            let pipes = line.matches('|').count();
+            assert!(
+                pipes == 14 || pipes == 13,
+                "pipe injection broke table columns ({pipes}): {line}"
+            );
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -544,6 +570,57 @@ fn category_floor_and_peak_gates_catch_masked_single_category_degradation() {
         4,
         "beyond TREND_FLOAT_EPS must fail: {v_fail:?}"
     );
+    // Verify {:.2} formatting distinguishes sub-0.1pp breaches
+    assert!(
+        v_fail.iter().any(|v| v.contains("50.00%")),
+        "expected 2-decimal formatting in violations: {v_fail:?}"
+    );
+
+    // Newly added category (runs_observed == 1) triggers absolute floors, skips peak drawdown
+    let mut r_added = report.clone();
+    r_added.category_trends.push(TrendCategorySummary {
+        category: "Form".to_string(),
+        runs_observed: 1,
+        first_pass_at_1_pct: 50.0,
+        latest_pass_at_1_pct: 50.0,
+        pass_at_1_delta_pp: 0.0,
+        first_pass_all_pct: 0.0,
+        latest_pass_all_pct: 0.0,
+        pass_all_delta_pp: 0.0,
+        min_pass_at_1_pct: 50.0,
+        max_pass_at_1_pct: 50.0,
+        peak_pass_at_1_drop_pp: 25.0,
+        peak_pass_all_drop_pp: 25.0,
+        ..Default::default()
+    });
+    let v_added = evaluate_bench_trend_gates(&r_added, &strict).expect("eval added cat");
+    assert!(
+        v_added
+            .iter()
+            .any(|v| v.contains("category 'Form'") && v.contains("latest Pass@1")),
+        "new category must enforce latest Pass@1 floor: {v_added:?}"
+    );
+    assert!(
+        v_added
+            .iter()
+            .any(|v| v.contains("category 'Form'") && v.contains("latest Pass^2")),
+        "new category must enforce latest Pass^2 floor: {v_added:?}"
+    );
+    assert!(
+        !v_added
+            .iter()
+            .any(|v| v.contains("category 'Form'") && v.contains("peak")),
+        "runs_observed == 1 category must skip peak drawdown: {v_added:?}"
+    );
+
+    // Removed category must be skipped by latest/peak gates (handled by fail_on_removed_category)
+    let mut r_removed = report.clone();
+    r_removed.removed_categories = vec!["Work".to_string()];
+    let v_removed = evaluate_bench_trend_gates(&r_removed, &strict).expect("eval removed cat");
+    assert!(
+        !v_removed.iter().any(|v| v.contains("category 'Work'")),
+        "removed category must not fire latest/peak gates: {v_removed:?}"
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -613,7 +690,8 @@ fn suite_floor_peak_and_latest_transport_error_gates_enforce_bounds() {
     };
     let violations = evaluate_bench_trend_gates(&report, &gates).expect("eval");
     // suite_a triggers all 5; suite_new (runs_observed == 1) triggers the 3 absolute gates
-    // (latest Pass@1, latest Pass^2, latest transport errors) and NOT peak drawdown.
+    // (latest Pass@1, latest Pass^2, latest transport errors) and NOT peak drawdown -> total 8.
+    assert_eq!(violations.len(), 8, "violations: {violations:?}");
     assert!(
         violations
             .iter()
@@ -653,6 +731,12 @@ fn suite_floor_peak_and_latest_transport_error_gates_enforce_bounds() {
     assert!(
         violations
             .iter()
+            .any(|v| v.contains("suite 'suite_new'") && v.contains("latest Pass^2")),
+        "newly added suite must still enforce latest Pass^2 floor: {violations:?}"
+    );
+    assert!(
+        violations
+            .iter()
             .any(|v| v.contains("suite 'suite_new'") && v.contains("latest transport errors")),
         "newly added suite must still enforce latest transport errors: {violations:?}"
     );
@@ -661,6 +745,46 @@ fn suite_floor_peak_and_latest_transport_error_gates_enforce_bounds() {
             .iter()
             .any(|v| v.contains("suite 'suite_new'") && v.contains("peak")),
         "runs_observed == 1 suite must not trigger peak drawdown: {violations:?}"
+    );
+
+    // Suite-level TREND_FLOAT_EPS boundary checks: within eps passes, beyond eps fails
+    // suite_a: latest Pass@1 = 50.0, latest Pass^2 = 0.0, peak_pass_at_1_drop = 50.0, peak_pass_all_drop = 100.0
+    // suite_new: latest Pass@1 = 50.0, latest Pass^2 = 50.0, runs_observed = 1
+    let within_eps = TrendGateThresholds {
+        min_suite_latest_pass_at_1_pct: Some(50.0 + TREND_FLOAT_EPS * 0.5),
+        min_suite_latest_pass_all_pct: Some(0.0 + TREND_FLOAT_EPS * 0.5),
+        max_suite_peak_pass_at_1_drop_pp: Some(50.0 - TREND_FLOAT_EPS * 0.5),
+        max_suite_peak_pass_all_drop_pp: Some(100.0 - TREND_FLOAT_EPS * 0.5),
+        ..Default::default()
+    };
+    let v_ok = evaluate_bench_trend_gates(&report, &within_eps).expect("suite within eps");
+    assert!(
+        v_ok.is_empty(),
+        "suite within TREND_FLOAT_EPS must pass: {v_ok:?}"
+    );
+
+    let beyond_eps = TrendGateThresholds {
+        min_suite_latest_pass_at_1_pct: Some(50.0 + TREND_FLOAT_EPS * 2.0),
+        min_suite_latest_pass_all_pct: Some(0.0 + TREND_FLOAT_EPS * 2.0),
+        max_suite_peak_pass_at_1_drop_pp: Some(50.0 - TREND_FLOAT_EPS * 2.0),
+        max_suite_peak_pass_all_drop_pp: Some(100.0 - TREND_FLOAT_EPS * 2.0),
+        ..Default::default()
+    };
+    let v_fail = evaluate_bench_trend_gates(&report, &beyond_eps).expect("suite beyond eps");
+    // suite_a fails all 4; suite_new fails min_suite_latest_pass_at_1_pct -> 5 total
+    assert_eq!(
+        v_fail.len(),
+        5,
+        "suite beyond TREND_FLOAT_EPS must fail: {v_fail:?}"
+    );
+
+    // Removed suite must be skipped by latest/peak/transport gates
+    let mut r_removed = report.clone();
+    r_removed.removed_suites = vec!["suite_a".to_string()];
+    let v_removed = evaluate_bench_trend_gates(&r_removed, &gates).expect("eval removed suite");
+    assert!(
+        !v_removed.iter().any(|v| v.contains("suite 'suite_a'")),
+        "removed suite must not fire latest/peak/transport gates: {v_removed:?}"
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -863,6 +987,246 @@ fn trend_policy_file_loads_32_fields_and_cli_overrides_take_precedence() {
     assert_eq!(effective.max_suite_peak_pass_at_1_drop_pp, Some(4.0));
     assert_eq!(effective.max_suite_peak_pass_all_drop_pp, Some(4.5));
     assert_eq!(effective.max_suite_latest_transport_errors, Some(3));
+
+    // Partial CLI override: unset None fields fall back to policy values
+    let partial_cli = TrendGateThresholds {
+        min_category_latest_pass_at_1_pct: Some(60.0),
+        max_suite_latest_transport_errors: Some(2),
+        ..Default::default()
+    };
+    let partial_eff =
+        resolve_effective_trend_gates(Some(&policy), &partial_cli).expect("resolve partial");
+    assert_eq!(partial_eff.min_category_latest_pass_at_1_pct, Some(60.0));
+    assert_eq!(partial_eff.min_category_latest_pass_all_pct, Some(90.0));
+    assert_eq!(partial_eff.max_category_peak_pass_at_1_drop_pp, Some(0.0));
+    assert_eq!(partial_eff.max_category_peak_pass_all_drop_pp, Some(0.0));
+    assert_eq!(partial_eff.min_suite_latest_pass_at_1_pct, Some(90.0));
+    assert_eq!(partial_eff.min_suite_latest_pass_all_pct, Some(90.0));
+    assert_eq!(partial_eff.max_suite_peak_pass_at_1_drop_pp, Some(0.0));
+    assert_eq!(partial_eff.max_suite_peak_pass_all_drop_pp, Some(0.0));
+    assert_eq!(partial_eff.max_suite_latest_transport_errors, Some(2));
+}
+
+#[test]
+fn backward_compatible_deserialization_defaults_slice35_fields() {
+    let legacy_cat_json = r#"{
+        "category": "Work",
+        "runs_observed": 2,
+        "first_pass_at_1_pct": 100.0,
+        "latest_pass_at_1_pct": 100.0,
+        "pass_at_1_delta_pp": 0.0,
+        "first_pass_all_pct": 100.0,
+        "latest_pass_all_pct": 100.0,
+        "pass_all_delta_pp": 0.0,
+        "min_pass_at_1_pct": 100.0,
+        "max_pass_at_1_pct": 100.0
+    }"#;
+    let cat: TrendCategorySummary =
+        serde_json::from_str(legacy_cat_json).expect("legacy TrendCategorySummary");
+    assert_eq!(cat.peak_pass_at_1_drop_pp, 0.0);
+    assert_eq!(cat.peak_pass_all_drop_pp, 0.0);
+
+    let legacy_suite_json = r#"{
+        "suite_name": "core",
+        "runs_observed": 2,
+        "first_pass_at_1_pct": 100.0,
+        "latest_pass_at_1_pct": 100.0,
+        "pass_at_1_delta_pp": 0.0,
+        "first_pass_all_pct": 100.0,
+        "latest_pass_all_pct": 100.0,
+        "pass_all_delta_pp": 0.0,
+        "min_pass_at_1_pct": 100.0,
+        "max_pass_at_1_pct": 100.0
+    }"#;
+    let suite: TrendSuiteSummary =
+        serde_json::from_str(legacy_suite_json).expect("legacy TrendSuiteSummary");
+    assert_eq!(suite.peak_pass_at_1_drop_pp, 0.0);
+    assert_eq!(suite.peak_pass_all_drop_pp, 0.0);
+
+    let legacy_gates_json = r#"{"max_flaky_tasks": 0}"#;
+    let gates: TrendGateThresholds =
+        serde_json::from_str(legacy_gates_json).expect("legacy TrendGateThresholds");
+    assert_eq!(gates.min_category_latest_pass_at_1_pct, None);
+    assert_eq!(gates.min_category_latest_pass_all_pct, None);
+    assert_eq!(gates.max_category_peak_pass_at_1_drop_pp, None);
+    assert_eq!(gates.max_category_peak_pass_all_drop_pp, None);
+    assert_eq!(gates.min_suite_latest_pass_at_1_pct, None);
+    assert_eq!(gates.min_suite_latest_pass_all_pct, None);
+    assert_eq!(gates.max_suite_peak_pass_at_1_drop_pp, None);
+    assert_eq!(gates.max_suite_peak_pass_all_drop_pp, None);
+    assert_eq!(gates.max_suite_latest_transport_errors, None);
+}
+
+#[test]
+fn evaluate_gates_rejects_out_of_range_and_negative_peak_summary_metrics() {
+    let base_points = vec![
+        BenchTrendPoint {
+            index: 0,
+            label: "r0".to_string(),
+            total_tasks: 2,
+            pass_at_1_pct: 100.0,
+            pass_all_pct: 100.0,
+            p50_latency_us: 100,
+            p95_latency_us: 100,
+            total_vision_tokens: 10,
+            total_transport_errors: 0,
+        },
+        BenchTrendPoint {
+            index: 1,
+            label: "r1".to_string(),
+            total_tasks: 2,
+            pass_at_1_pct: 100.0,
+            pass_all_pct: 100.0,
+            p50_latency_us: 100,
+            p95_latency_us: 100,
+            total_vision_tokens: 10,
+            total_transport_errors: 0,
+        },
+    ];
+    let make_report =
+        |cat: Vec<TrendCategorySummary>, suites: Vec<TrendSuiteSummary>| BenchTrendReport {
+            artifact_kind: TrendArtifactKind::Pack,
+            run_count: 2,
+            trials: 2,
+            points: base_points.clone(),
+            pass_at_1_delta_pp: 0.0,
+            pass_all_delta_pp: 0.0,
+            p50_latency_delta_us: 0,
+            p95_latency_delta_us: 0,
+            vision_tokens_delta: 0,
+            transport_errors_delta: 0,
+            min_pass_at_1_pct: 100.0,
+            max_pass_at_1_pct: 100.0,
+            min_p95_latency_us: 100,
+            max_p95_latency_us: 100,
+            peak_pass_at_1_drop_pp: 0.0,
+            peak_pass_all_drop_pp: 0.0,
+            flaky_tasks: Vec::new(),
+            category_trends: cat,
+            suite_trends: suites,
+            removed_suites: Vec::new(),
+            removed_categories: Vec::new(),
+            removed_tasks: Vec::new(),
+            added_suites: Vec::new(),
+            added_categories: Vec::new(),
+            added_tasks: Vec::new(),
+        };
+
+    let bad_cats = vec![
+        TrendCategorySummary {
+            category: "Work".into(),
+            runs_observed: 2,
+            first_pass_at_1_pct: f64::NAN,
+            ..Default::default()
+        },
+        TrendCategorySummary {
+            category: "Work".into(),
+            runs_observed: 2,
+            first_pass_all_pct: 100.1,
+            ..Default::default()
+        },
+        TrendCategorySummary {
+            category: "Work".into(),
+            runs_observed: 2,
+            min_pass_at_1_pct: -0.1,
+            ..Default::default()
+        },
+        TrendCategorySummary {
+            category: "Work".into(),
+            runs_observed: 2,
+            max_pass_at_1_pct: 101.0,
+            ..Default::default()
+        },
+        TrendCategorySummary {
+            category: "Work".into(),
+            runs_observed: 2,
+            pass_at_1_delta_pp: -100.1,
+            ..Default::default()
+        },
+        TrendCategorySummary {
+            category: "Work".into(),
+            runs_observed: 2,
+            pass_all_delta_pp: f64::INFINITY,
+            ..Default::default()
+        },
+        TrendCategorySummary {
+            category: "Work".into(),
+            runs_observed: 2,
+            peak_pass_at_1_drop_pp: -1.0,
+            ..Default::default()
+        },
+        TrendCategorySummary {
+            category: "Work".into(),
+            runs_observed: 2,
+            peak_pass_all_drop_pp: -0.01,
+            ..Default::default()
+        },
+    ];
+    for c in bad_cats {
+        let r = make_report(vec![c], Vec::new());
+        assert!(matches!(
+            evaluate_bench_trend_gates(&r, &TrendGateThresholds::default()),
+            Err(BenchDiffError::IncompatibleReports(_))
+        ));
+    }
+
+    let bad_suites = vec![
+        TrendSuiteSummary {
+            suite_name: "core".into(),
+            runs_observed: 2,
+            first_pass_at_1_pct: -0.1,
+            ..Default::default()
+        },
+        TrendSuiteSummary {
+            suite_name: "core".into(),
+            runs_observed: 2,
+            first_pass_all_pct: f64::NAN,
+            ..Default::default()
+        },
+        TrendSuiteSummary {
+            suite_name: "core".into(),
+            runs_observed: 2,
+            min_pass_at_1_pct: 100.5,
+            ..Default::default()
+        },
+        TrendSuiteSummary {
+            suite_name: "core".into(),
+            runs_observed: 2,
+            max_pass_at_1_pct: -1.0,
+            ..Default::default()
+        },
+        TrendSuiteSummary {
+            suite_name: "core".into(),
+            runs_observed: 2,
+            pass_at_1_delta_pp: 100.1,
+            ..Default::default()
+        },
+        TrendSuiteSummary {
+            suite_name: "core".into(),
+            runs_observed: 2,
+            pass_all_delta_pp: f64::NEG_INFINITY,
+            ..Default::default()
+        },
+        TrendSuiteSummary {
+            suite_name: "core".into(),
+            runs_observed: 2,
+            peak_pass_at_1_drop_pp: -2.0,
+            ..Default::default()
+        },
+        TrendSuiteSummary {
+            suite_name: "core".into(),
+            runs_observed: 2,
+            peak_pass_all_drop_pp: -0.5,
+            ..Default::default()
+        },
+    ];
+    for s in bad_suites {
+        let r = make_report(Vec::new(), vec![s]);
+        assert!(matches!(
+            evaluate_bench_trend_gates(&r, &TrendGateThresholds::default()),
+            Err(BenchDiffError::IncompatibleReports(_))
+        ));
+    }
 }
 
 #[test]
@@ -997,7 +1361,45 @@ fn binary_cli_enforces_scoped_floors_peaks_and_suite_transport_errors_end_to_end
         );
     }
 
-    // 3) --bench-trend-dir with relaxed overrides passes cleanly
+    // 3) --bench-trend-dir failure path with checked-in policy & scoped CLI flag
+    let dir_fail_policy = Command::new(bin)
+        .args([
+            "--bench-trend-dir",
+            dir.to_str().unwrap(),
+            "--trend-policy",
+            "baselines/trend_policy.json",
+        ])
+        .output()
+        .expect("run --bench-trend-dir with strict policy");
+    assert!(
+        !dir_fail_policy.status.success(),
+        "expected --bench-trend-dir with strict policy to fail"
+    );
+    let dir_fail_stderr = String::from_utf8_lossy(&dir_fail_policy.stderr);
+    assert!(
+        dir_fail_stderr.contains("category 'Work'") && dir_fail_stderr.contains("suite 'suite_a'"),
+        "expected category and suite violations in stderr: {dir_fail_stderr}"
+    );
+
+    let dir_fail_flag = Command::new(bin)
+        .args([
+            "--bench-trend-dir",
+            dir.to_str().unwrap(),
+            "--max-suite-latest-transport-errors",
+            "1",
+        ])
+        .output()
+        .expect("run --bench-trend-dir failing flag");
+    assert!(
+        !dir_fail_flag.status.success(),
+        "expected --bench-trend-dir with --max-suite-latest-transport-errors 1 to fail"
+    );
+    assert!(
+        String::from_utf8_lossy(&dir_fail_flag.stderr).contains("suite 'suite_a'"),
+        "expected suite_a violation in stderr"
+    );
+
+    // 4) --bench-trend-dir with relaxed overrides passes cleanly
     let ok = Command::new(bin)
         .args([
             "--bench-trend-dir",
