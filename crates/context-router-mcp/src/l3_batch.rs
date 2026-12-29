@@ -10,6 +10,7 @@ use crate::grounding::VisibleControl;
 use crate::l2_stream::escape_untrusted_snapshot_tags;
 use crate::privacy::redact_sensitive_snapshot;
 use crate::safety::{IrreversibleCategory, SafetyVerdict, TargetUiContext, evaluate_tool_call};
+use crate::url_resolver::validate_safe_url;
 use crate::{DEFAULT_L3_MODEL, DeltaContext, McpToolCall, compile_batch};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,26 +62,27 @@ pub enum L3BatchPreScan {
     },
 }
 
-fn redact_and_sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
-    let (redacted, _) = redact_sensitive_snapshot(raw.unwrap_or(""), &[]);
+fn sanitize_summary_text(raw: &str) -> Option<String> {
+    let (redacted, _) = redact_sensitive_snapshot(raw, &[]);
     let cleaned: String = redacted
         .chars()
         .filter(|c| !c.is_control())
         .take(MAX_L3_SUMMARY_CHARS)
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        format!("L3 batch ({step_count} steps)")
-    } else {
-        trimmed.to_string()
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn redact_and_sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
+    raw.and_then(sanitize_summary_text)
+        .unwrap_or_else(|| format!("L3 batch ({step_count} steps)"))
 }
 
 /// Strip a single optional markdown JSON code fence wrapper if present.
-/// Accepts an optional leading UTF-8 BOM and requires whitespace or newline
+/// Accepts optional leading/inner UTF-8 BOMs and requires whitespace or newline
 /// immediately after an optional case-insensitive `json` tag.
 fn strip_optional_json_fence(raw: &str) -> Result<&str, String> {
-    let trimmed = raw.strip_prefix('\u{FEFF}').unwrap_or(raw).trim();
+    let trimmed = raw.trim().trim_start_matches('\u{FEFF}').trim();
     let Some(rest) = trimmed.strip_prefix("```") else {
         return Ok(trimmed);
     };
@@ -92,17 +94,17 @@ fn strip_optional_json_fence(raw: &str) -> Result<&str, String> {
         .is_some_and(|tag| tag.eq_ignore_ascii_case("json"))
     {
         let after_tag = &body_with_tag[4..];
-        if after_tag.starts_with(|c: char| c.is_ascii_whitespace()) {
+        if after_tag.starts_with(char::is_whitespace) {
             after_tag
         } else {
             return Err("invalid markdown JSON fence info-string in L3 response".to_string());
         }
-    } else if body_with_tag.starts_with(|c: char| c.is_ascii_whitespace()) {
+    } else if body_with_tag.starts_with(char::is_whitespace) {
         body_with_tag
     } else {
         return Err("unsupported markdown fence language in L3 response".to_string());
     };
-    Ok(body.trim())
+    Ok(body.trim().trim_start_matches('\u{FEFF}').trim())
 }
 
 /// Parse a bounded JSON [`L3BatchPlan`] from raw L3 model output.
@@ -122,20 +124,7 @@ pub fn parse_l3_batch_json(raw: &str) -> Result<L3BatchPlan, String> {
     }
     let mut plan: L3BatchPlan =
         serde_json::from_str(body).map_err(|e| format!("invalid L3 batch JSON: {e}"))?;
-    plan.summary = plan
-        .summary
-        .as_deref()
-        .map(|s| {
-            let (redacted, _) = redact_sensitive_snapshot(s, &[]);
-            redacted
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_L3_SUMMARY_CHARS)
-                .collect::<String>()
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty());
+    plan.summary = plan.summary.as_deref().and_then(sanitize_summary_text);
     Ok(plan)
 }
 
@@ -336,7 +325,37 @@ pub fn compile_verified_l3_batch(
             };
         }
 
-        let normalized_step = McpToolCall::new(trimmed_tool, step.arguments.clone());
+        let canonical_tool = trimmed_tool.to_ascii_lowercase();
+        let mut normalized_args = step.arguments.clone();
+        if let Value::Object(ref mut map) = normalized_args
+            && let Some(Value::String(action)) = map.get("action")
+        {
+            let canonical_action = action.trim().to_ascii_lowercase();
+            map.insert("action".to_string(), Value::String(canonical_action));
+        }
+
+        let normalized_step = McpToolCall::new(canonical_tool, normalized_args);
+
+        // Defense-in-depth URL validation for L3-generated `browser_act(navigate)` calls.
+        if normalized_step.tool == "browser_act"
+            && normalized_step
+                .arguments
+                .get("action")
+                .and_then(Value::as_str)
+                == Some("navigate")
+        {
+            let Some(url) = normalized_step.arguments.get("url").and_then(Value::as_str) else {
+                return L3BatchPreScan::Blocked {
+                    reason: "L3 browser_act(navigate) missing required url string".to_string(),
+                };
+            };
+            if let Err(err) = validate_safe_url(url) {
+                return L3BatchPreScan::Blocked {
+                    reason: format!("unsafe L3 navigate url blocked: {err}"),
+                };
+            }
+        }
+
         let step_ui_ctx = match resolve_l3_step_ui_context(&normalized_step, controls) {
             Ok(ctx) => ctx,
             Err(reason) => return L3BatchPreScan::Blocked { reason },

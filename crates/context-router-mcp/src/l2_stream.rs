@@ -95,8 +95,17 @@ pub(crate) fn escape_untrusted_snapshot_tags(input: &str) -> String {
                 }
             };
             if matched_len == TAG_NAME.len() && boundary_ok {
-                if let Some(rel_close) = input[scan..].find('>') {
-                    let close_idx = scan + rel_close;
+                let mut close_idx = None;
+                for (rel, b) in input[scan..].bytes().enumerate() {
+                    if b == b'>' {
+                        close_idx = Some(scan + rel);
+                        break;
+                    }
+                    if b == b'<' {
+                        break;
+                    }
+                }
+                if let Some(close_idx) = close_idx {
                     out.push_str("&lt;");
                     out.push_str(&input[idx + 1..close_idx]);
                     out.push_str("&gt;");
@@ -261,7 +270,11 @@ impl SseRilAccumulator {
 
     fn finalize_line(&mut self, raw_line: &str) -> Option<L2StreamEvent> {
         self.last_typing_emitted = None;
-        let trimmed = raw_line.trim_end_matches('\r').trim();
+        let trimmed = raw_line
+            .trim_end_matches('\r')
+            .trim()
+            .trim_start_matches('\u{FEFF}')
+            .trim();
         if trimmed.is_empty() || trimmed.starts_with("```") {
             return None;
         }
@@ -302,11 +315,26 @@ impl SseRilAccumulator {
                     raw_ril: trimmed.to_string(),
                 })
             }
-            SafetyVerdict::Allow => Some(L2StreamEvent::CompiledCall {
-                call,
-                ui_ctx,
-                raw_ril: trimmed.to_string(),
-            }),
+            SafetyVerdict::Allow => {
+                if call.tool == "browser_act"
+                    && call.arguments.get("index").is_some()
+                    && ui_ctx.is_none()
+                {
+                    return Some(L2StreamEvent::RequireConfirmation {
+                        call,
+                        ui_ctx,
+                        category: IrreversibleCategory::UnverifiedTarget,
+                        reason: "ungrounded browser_act index not present in visible controls"
+                            .to_string(),
+                        raw_ril: trimmed.to_string(),
+                    });
+                }
+                Some(L2StreamEvent::CompiledCall {
+                    call,
+                    ui_ctx,
+                    raw_ril: trimmed.to_string(),
+                })
+            }
         }
     }
 
