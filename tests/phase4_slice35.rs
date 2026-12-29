@@ -446,16 +446,16 @@ fn category_and_suite_peak_drawdown_computed_and_rendered_in_markdown() {
     assert!((terminal.peak_pass_all_drop_pp - 50.0).abs() < 1e-9);
 
     let md = render_bench_trend_markdown(&report);
-    let suite_hdr = "| Suite | Runs | First Pass@1 | Latest Pass@1 | Pass@1 Δ | Peak Pass@1 Drop | First Pass^2 | Latest Pass^2 | Pass^2 Δ | Peak Pass^2 Drop | p95 Δ | Vision Δ | Transport Δ |";
-    let cat_hdr = "| Category | Runs | First Pass@1 | Latest Pass@1 | Pass@1 Δ | Peak Pass@1 Drop | First Pass^2 | Latest Pass^2 | Pass^2 Δ | Peak Pass^2 Drop | p95 Δ | Vision Δ |";
+    let suite_hdr = "| Suite | Runs | First Pass@1 | Latest Pass@1 | Pass@1 Δ | Peak Pass@1 Drop | First Pass^2 | Latest Pass^2 | Pass^2 Δ | Peak Pass^2 Drop | p95 Δ | Vision Δ | Transport Δ | Drop Streak |";
+    let cat_hdr = "| Category | Runs | First Pass@1 | Latest Pass@1 | Pass@1 Δ | Peak Pass@1 Drop | First Pass^2 | Latest Pass^2 | Pass^2 Δ | Peak Pass^2 Drop | p95 Δ | Vision Δ | Drop Streak |";
     assert!(md.contains(suite_hdr), "missing suite header:\n{md}");
     assert!(md.contains(cat_hdr), "missing category header:\n{md}");
     for line in md.lines() {
         if line.starts_with("| suite_a |") || line.starts_with("| suite_b |") {
-            assert_eq!(line.matches('|').count(), 14, "13-col suite row: {line}");
+            assert_eq!(line.matches('|').count(), 15, "14-col suite row: {line}");
         }
         if line.starts_with("| Work |") || line.starts_with("| Safety |") {
-            assert_eq!(line.matches('|').count(), 13, "12-col category row: {line}");
+            assert_eq!(line.matches('|').count(), 14, "13-col category row: {line}");
         }
     }
     assert!(md.contains("50.0pp"), "md:\n{md}");
@@ -470,7 +470,7 @@ fn category_and_suite_peak_drawdown_computed_and_rendered_in_markdown() {
             assert!(!line.contains('\r'), "unexpected CR in {line}");
             let pipes = line.matches('|').count();
             assert!(
-                pipes == 14 || pipes == 13,
+                pipes == 15 || pipes == 14,
                 "pipe injection broke table columns ({pipes}): {line}"
             );
         }
@@ -852,6 +852,8 @@ fn evaluate_gates_fails_closed_on_non_finite_category_and_suite_metrics() {
             peak_pass_all_drop_pp: 0.0,
             consecutive_pass_at_1_drops: 0,
             consecutive_pass_all_drops: 0,
+            consecutive_p95_latency_increases: 0,
+            consecutive_vision_tokens_increases: 0,
             flaky_tasks: Vec::new(),
             category_trends: cat,
             suite_trends: suites,
@@ -1121,6 +1123,8 @@ fn evaluate_gates_rejects_out_of_range_and_negative_peak_summary_metrics() {
             peak_pass_all_drop_pp: 0.0,
             consecutive_pass_at_1_drops: 0,
             consecutive_pass_all_drops: 0,
+            consecutive_p95_latency_increases: 0,
+            consecutive_vision_tokens_increases: 0,
             flaky_tasks: Vec::new(),
             category_trends: cat,
             suite_trends: suites,

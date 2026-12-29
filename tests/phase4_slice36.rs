@@ -445,6 +445,8 @@ fn evaluate_gates_enforces_overall_ceilings_streaks_eps_and_rejects_out_of_range
         peak_pass_all_drop_pp: 20.0,
         consecutive_pass_at_1_drops: 0, // tampered; real streak from points is 2
         consecutive_pass_all_drops: 0,  // tampered; real streak from points is 2
+        consecutive_p95_latency_increases: 0,
+        consecutive_vision_tokens_increases: 0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: Vec::new(),
@@ -681,8 +683,8 @@ fn trend_policy_file_loads_40_fields_and_partial_cli_overrides_take_precedence()
         serde_json::from_str(&raw).expect("parse policy json object");
     assert_eq!(
         json_obj.len(),
-        40,
-        "baselines/trend_policy.json must have exactly 40 fields"
+        47,
+        "baselines/trend_policy.json must have all 47 policy fields (40 from Slice 36 + 7 from Slice 37)"
     );
 
     let policy = load_trend_gate_thresholds_file(policy_path).expect("load trend policy");
@@ -865,6 +867,8 @@ fn evaluate_gates_rejects_tampered_present_in_latest_run_count_and_top_level_del
         peak_pass_all_drop_pp: 50.0,
         consecutive_pass_at_1_drops: 1,
         consecutive_pass_all_drops: 1,
+        consecutive_p95_latency_increases: 0,
+        consecutive_vision_tokens_increases: 0,
     };
 
     // 1. Spoofed present_in_latest=false when runs_observed == points.len() must fail closed

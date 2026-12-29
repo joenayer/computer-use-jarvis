@@ -1452,6 +1452,48 @@ fn try_parse_trend_common_flag(
             "--max-consecutive-pass-all-drops",
             &mut common.gates.max_consecutive_pass_all_drops,
         ),
+        "--max-latest-p50-latency-us" => parse_u64_trend_flag(
+            args,
+            idx,
+            "--max-latest-p50-latency-us",
+            &mut common.gates.max_latest_p50_latency_us,
+        ),
+        "--max-consecutive-p95-latency-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-consecutive-p95-latency-increases",
+            &mut common.gates.max_consecutive_p95_latency_increases,
+        ),
+        "--max-consecutive-vision-tokens-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-consecutive-vision-tokens-increases",
+            &mut common.gates.max_consecutive_vision_tokens_increases,
+        ),
+        "--max-category-consecutive-pass-at-1-drops" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-category-consecutive-pass-at-1-drops",
+            &mut common.gates.max_category_consecutive_pass_at_1_drops,
+        ),
+        "--max-category-consecutive-pass-all-drops" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-category-consecutive-pass-all-drops",
+            &mut common.gates.max_category_consecutive_pass_all_drops,
+        ),
+        "--max-suite-consecutive-pass-at-1-drops" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-suite-consecutive-pass-at-1-drops",
+            &mut common.gates.max_suite_consecutive_pass_at_1_drops,
+        ),
+        "--max-suite-consecutive-pass-all-drops" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-suite-consecutive-pass-all-drops",
+            &mut common.gates.max_suite_consecutive_pass_all_drops,
+        ),
         _ => Ok(false),
     }
 }
