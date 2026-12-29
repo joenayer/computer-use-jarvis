@@ -40,6 +40,20 @@ const HOVER_PREFIXES: &[&str] = &[
     "point at ",
     "point to ",
 ];
+const DOUBLE_CLICK_PREFIXES: &[&str] = &[
+    "double click on ",
+    "double click ",
+    "double-click on ",
+    "double-click ",
+];
+const RIGHT_CLICK_PREFIXES: &[&str] = &[
+    "right click on ",
+    "right click ",
+    "right-click on ",
+    "right-click ",
+    "open context menu on ",
+    "context menu on ",
+];
 const CLEAR_PREFIXES: &[&str] = &["clear out ", "clear ", "empty out ", "empty "];
 const SCROLL_TO_PREFIXES: &[&str] = &["scroll down to ", "scroll up to ", "scroll to "];
 const RESERVED_PAGE_SCROLL_TARGETS: &[&str] = &[
@@ -92,6 +106,9 @@ const SELECT_SUFFIXES: &[&str] = &[
 ];
 const TOGGLE_SUFFIXES: &[&str] = &[" checkbox", " switch", " toggle", " radio", " option"];
 const HOVER_SUFFIXES: &[&str] = &[" button", " link", " menu", " icon", " tab", " item"];
+const POINTER_CLICK_SUFFIXES: &[&str] = &[
+    " button", " link", " item", " row", " file", " folder", " icon", " cell",
+];
 const SCROLL_TO_SUFFIXES: &[&str] = &[
     " section", " heading", " region", " button", " link", " area",
 ];
@@ -266,6 +283,13 @@ const ORDINAL_PREFIXES: &[(&str, OrdinalSelector)] = &[
     ("last ", OrdinalSelector::Last),
 ];
 
+fn is_standalone_ordinal(text: &str) -> bool {
+    let trimmed = text.trim();
+    ORDINAL_PREFIXES
+        .iter()
+        .any(|(prefix, _)| prefix.trim_end() == trimmed)
+}
+
 fn strip_leading_ordinal(text: &str) -> (Option<OrdinalSelector>, &str) {
     let trimmed = text.trim();
     for (prefix, ord) in ORDINAL_PREFIXES {
@@ -340,14 +364,15 @@ fn finish_grounded(
 
 fn extract_target_query(utterance: &str) -> Option<String> {
     let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
-    let lower = trimmed.to_lowercase();
-    if is_negated_utterance(&lower) || lower == "select all" {
+    let normalized = normalize_text(trimmed);
+    if is_negated_utterance(&normalized) || crate::reflex::match_reflex(&normalized).is_some() {
         return None;
     }
     for prefix in ACTION_PREFIXES {
-        if let Some(rest) = lower.strip_prefix(prefix) {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
             let rest_trimmed = rest.trim();
-            if is_negated_utterance(rest_trimmed) {
+            if is_negated_utterance(rest_trimmed) || looks_like_unquoted_compound_step(rest_trimmed)
+            {
                 return None;
             }
             let after_the = rest_trimmed
@@ -596,7 +621,7 @@ fn clean_target_with_suffixes(raw: &str, suffixes: &[&str]) -> Option<String> {
         for suffix in suffixes {
             if let Some(stripped) = cleaned.strip_suffix(suffix) {
                 let candidate = stripped.trim();
-                if !candidate.is_empty() {
+                if !candidate.is_empty() && !is_standalone_ordinal(candidate) {
                     cleaned = candidate;
                     stripped_any = true;
                     break;
@@ -626,6 +651,10 @@ enum ParsedFillCommand {
 const COMPOUND_STEP_MARKERS: &[&str] = &[
     " and then ",
     " and click ",
+    " and double click ",
+    " and double-click ",
+    " and right click ",
+    " and right-click ",
     " and press ",
     " and tap ",
     " and open ",
@@ -652,6 +681,10 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " and empty ",
     " and scroll ",
     " then click ",
+    " then double click ",
+    " then double-click ",
+    " then right click ",
+    " then right-click ",
     " then press ",
     " then tap ",
     " then open ",
@@ -959,10 +992,55 @@ fn ground_scroll_to_command(
     }))
 }
 
-/// Ground a direct voice command (e.g. `"click Save"`, `"fill Email with ada@example.com"`,
-/// `"select Canada from Country"`, `"check Dark Mode"`, `"hover Settings"`, `"clear Search"`,
-/// `"scroll to Pricing"`, or `"search for rust"`) against visible snapshot controls without
-/// calling any LLM.
+fn ground_pointer_action_command(
+    utterance: &str,
+    controls: &[VisibleControl],
+    prefixes: &[&str],
+    action_name: &'static str,
+) -> Option<GroundingResult> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+    let rest = prefixes
+        .iter()
+        .find_map(|p| strip_prefix_ascii_ci(trimmed, p))?;
+    if looks_like_unquoted_compound_step(rest) {
+        return Some(GroundingResult::NoMatch);
+    }
+    let target_query = match clean_target_with_suffixes(rest, POINTER_CLICK_SUFFIXES) {
+        Some(t) => t,
+        None => return Some(GroundingResult::NoMatch),
+    };
+    let (best_score, selection) =
+        match_controls_with_ordinal_fallback(&target_query, controls, |_| true);
+    Some(finish_grounded(selection, best_score, |control| {
+        McpToolCall::new(
+            "browser_act",
+            json!({ "action": action_name, "index": control.index }),
+        )
+    }))
+}
+
+fn ground_double_click_command(
+    utterance: &str,
+    controls: &[VisibleControl],
+) -> Option<GroundingResult> {
+    ground_pointer_action_command(utterance, controls, DOUBLE_CLICK_PREFIXES, "double_click")
+}
+
+fn ground_right_click_command(
+    utterance: &str,
+    controls: &[VisibleControl],
+) -> Option<GroundingResult> {
+    ground_pointer_action_command(utterance, controls, RIGHT_CLICK_PREFIXES, "right_click")
+}
+
+/// Ground a direct voice command (e.g. `"click Save"`, `"double click Invoice.pdf"`,
+/// `"right click Settings"`, `"fill Email with ada@example.com"`, `"select Canada from Country"`,
+/// `"check Dark Mode"`, `"hover Settings"`, `"clear Search"`, `"scroll to Pricing"`, or
+/// `"search for rust"`) against visible snapshot controls without calling any LLM.
 #[must_use]
 pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> GroundingResult {
     if let Some(select_result) = ground_select_command(utterance, controls) {
@@ -973,6 +1051,12 @@ pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> Gro
     }
     if let Some(toggle_result) = ground_toggle_command(utterance, controls) {
         return toggle_result;
+    }
+    if let Some(double_click_result) = ground_double_click_command(utterance, controls) {
+        return double_click_result;
+    }
+    if let Some(right_click_result) = ground_right_click_command(utterance, controls) {
+        return right_click_result;
     }
     if let Some(hover_result) = ground_hover_command(utterance, controls) {
         return hover_result;

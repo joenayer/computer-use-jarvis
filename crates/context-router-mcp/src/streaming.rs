@@ -31,6 +31,16 @@ const BARGE_IN_KEYWORDS: &[&str] = &[
 ];
 
 const UI_TARGETED_PREFIXES: &[&str] = &[
+    "double click on ",
+    "double click ",
+    "double-click on ",
+    "double-click ",
+    "right click on ",
+    "right click ",
+    "right-click on ",
+    "right-click ",
+    "context menu on ",
+    "open context menu on ",
     "click on ",
     "click ",
     "press on ",
