@@ -140,7 +140,10 @@ fn validate_bearer_token(raw: &str) -> Result<String, McpError> {
             "MCP auth token must not be empty".to_string(),
         ));
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+    {
         return Err(McpError::InvalidArguments(
             "MCP auth token must omit the `Bearer ` prefix".to_string(),
         ));
