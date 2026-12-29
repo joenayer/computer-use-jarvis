@@ -578,8 +578,8 @@ fn strip_token_wrappers(raw_token: &str) -> &str {
     let mut token = raw_token.trim();
     loop {
         let next = token
-            .trim_start_matches(['"', '\'', '(', '<'])
-            .trim_end_matches(['"', '\'', ')', '>', ',', ';', '.', '!', '?']);
+            .trim_start_matches(['"', '\'', '(', '<', '`', '{'])
+            .trim_end_matches(['"', '\'', ')', '>', '`', '}', ',', ';', '.', '!', '?']);
         if next.len() == token.len() {
             break;
         }

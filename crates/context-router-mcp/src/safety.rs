@@ -155,6 +155,7 @@ fn canonicalize_fingerprint_arguments(tool: &str, arguments: &Value, depth: usiz
     if tool == "batch"
         && depth < MAX_BATCH_DEPTH
         && let Some(Value::Array(steps)) = canonical.get("steps")
+        && steps.len() <= MAX_BATCH_STEPS
     {
         let canonical_steps: Vec<Value> = steps
             .iter()
@@ -639,11 +640,16 @@ fn evaluate_recursive(
             .trim()
             .to_ascii_lowercase();
         let explicit_fetch = call.arguments.get("fetch_url");
-        if action == "fetch_url" || explicit_fetch.is_some() {
-            let url_val = explicit_fetch.or_else(|| call.arguments.get("url"));
-            let Some(url) = url_val.and_then(Value::as_str) else {
+        let explicit_url = call.arguments.get("url");
+        if action == "fetch_url" && explicit_fetch.is_none() && explicit_url.is_none() {
+            return SafetyVerdict::Block {
+                reason: "browser_inspect(fetch_url) missing required url string".to_string(),
+            };
+        }
+        for url_val in [explicit_fetch, explicit_url].into_iter().flatten() {
+            let Some(url) = url_val.as_str() else {
                 return SafetyVerdict::Block {
-                    reason: "browser_inspect(fetch_url) missing required url string".to_string(),
+                    reason: "browser_inspect url must be a valid string".to_string(),
                 };
             };
             if let Err(err) = crate::url_resolver::validate_safe_url(url) {
