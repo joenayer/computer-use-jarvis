@@ -341,7 +341,7 @@ fn finish_grounded(
 fn extract_target_query(utterance: &str) -> Option<String> {
     let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
     let lower = trimmed.to_lowercase();
-    if is_negated_utterance(&lower) {
+    if is_negated_utterance(&lower) || lower == "select all" {
         return None;
     }
     for prefix in ACTION_PREFIXES {
@@ -405,9 +405,7 @@ fn match_controls_with_ordinal_fallback(
         );
     }
     if let (Some(ordinal), stripped) = strip_leading_ordinal(&query_norm) {
-        let stripped_norm = normalize_text(stripped);
-        let (ord_score, ord_matches) =
-            score_controls_for_query(&stripped_norm, controls, &predicate);
+        let (ord_score, ord_matches) = score_controls_for_query(stripped, controls, &predicate);
         return (
             ord_score,
             select_match_with_ordinal(ord_matches, Some(ordinal)),
@@ -647,6 +645,9 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " and enable ",
     " and disable ",
     " and hover ",
+    " and mouse over ",
+    " and point at ",
+    " and point to ",
     " and clear ",
     " and empty ",
     " and scroll ",
@@ -670,6 +671,9 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " then enable ",
     " then disable ",
     " then hover ",
+    " then mouse over ",
+    " then point at ",
+    " then point to ",
     " then clear ",
     " then empty ",
     " then scroll ",

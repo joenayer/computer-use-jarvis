@@ -164,13 +164,17 @@ fn grounds_scroll_to_control_while_preserving_top_and_bottom_page_reflexes() {
         other => panic!("expected Grounded [3] last Reviews, got {other:?}"),
     }
 
-    // Page-level "scroll to top" / "scroll to bottom" bypass control grounding so reflexes win.
+    // Page-level "scroll to top" / "scroll to bottom" (including up/down variants) bypass control grounding so reflexes win.
     let policy = StreamingPolicy::default();
     for (cmd, expected_key) in [
         ("scroll to top", "home"),
         ("scroll to the top of the page", "home"),
+        ("scroll up to top", "home"),
+        ("scroll up to the top of the page", "home"),
         ("scroll to bottom", "end"),
         ("scroll to the bottom of the page", "end"),
+        ("scroll down to bottom", "end"),
+        ("scroll down to the bottom of the page", "end"),
     ] {
         assert_eq!(
             ground_voice_command(cmd, &controls),
@@ -250,6 +254,9 @@ fn compound_steps_negations_and_streaming_barge_in_gates_for_hover_clear_and_scr
     // Compound steps and negations fail closed (NoMatch).
     for rejected in [
         "hover Stop Recording and click Pricing",
+        "click Pricing and mouse over Stop Recording",
+        "click Pricing then point at Stop Recording",
+        "clear Cancel Reason and point to Pricing",
         "clear Cancel Reason then hover Pricing",
         "scroll to Pricing and clear Cancel Reason",
         "don't hover Stop Recording",
@@ -330,12 +337,47 @@ fn slice40_round2_p2_polish_quoted_inner_apostrophe_duplicate_literal_ordinals_a
         other => panic!("expected Grounded [3] second First Name, got {other:?}"),
     }
 
-    // Multi-byte UTF-8 curly apostrophe / non-ASCII text around quotes never panics.
+    // Multi-byte UTF-8 curly apostrophe and single-quoted UTF-8 inner apostrophe never panic.
     match ground_voice_command("type café’s latte into Notes", &controls) {
         GroundingResult::Grounded(action) => {
             assert_eq!(action.tool_call.arguments["index"], 1);
             assert_eq!(action.tool_call.arguments["text"], "café’s latte");
         }
         other => panic!("expected Grounded for UTF-8 curly apostrophe, got {other:?}"),
+    }
+    match ground_voice_command("type 'café's latte' into Notes", &controls) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["index"], 1);
+            assert_eq!(action.tool_call.arguments["text"], "café's latte");
+        }
+        other => {
+            panic!("expected Grounded for single-quoted UTF-8 inner apostrophe, got {other:?}")
+        }
+    }
+
+    // Reserved "select all" reflex must NEVER be hijacked by visible controls labeled "All" / "All Mail".
+    let all_controls = vec![
+        ctrl(1, Some("tab"), "All", None),
+        ctrl(2, Some("link"), "All Mail", None),
+    ];
+    assert_eq!(
+        ground_voice_command("select all", &all_controls),
+        GroundingResult::NoMatch
+    );
+    let policy = StreamingPolicy::default();
+    match policy.evaluate(
+        &TranscriptChunk {
+            text: "select all".to_string(),
+            is_final: true,
+            stability_ms: 300,
+        },
+        &all_controls,
+    ) {
+        StreamingDecision::DispatchFinal { tool_call, .. } => {
+            assert_eq!(tool_call.tool, "browser_act");
+            assert_eq!(tool_call.arguments["action"], "press_key");
+            assert_eq!(tool_call.arguments["key"], "ctrl+a");
+        }
+        other => panic!("expected DispatchFinal ctrl+a for 'select all', got {other:?}"),
     }
 }

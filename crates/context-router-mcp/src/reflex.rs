@@ -50,6 +50,11 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
         | "scroll to top of page"
         | "scroll to top of the page"
         | "scroll to the top of the page"
+        | "scroll up to top"
+        | "scroll up to the top"
+        | "scroll up to top of page"
+        | "scroll up to top of the page"
+        | "scroll up to the top of the page"
         | "top of page"
         | "go to top" => McpToolCall::new(
             "browser_act",
@@ -60,6 +65,11 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
         | "scroll to bottom of page"
         | "scroll to bottom of the page"
         | "scroll to the bottom of the page"
+        | "scroll down to bottom"
+        | "scroll down to the bottom"
+        | "scroll down to bottom of page"
+        | "scroll down to bottom of the page"
+        | "scroll down to the bottom of the page"
         | "bottom of page"
         | "go to bottom" => McpToolCall::new(
             "browser_act",
