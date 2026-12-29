@@ -32,7 +32,10 @@ c <ref> | dc <ref> | rc <ref> | h <ref> | sv <ref> | clr <ref> | t <ref> \"<text
 fn is_invisible_tag_char(ch: char) -> bool {
     matches!(
         ch,
-        '\0' | '\u{200B}'
+        '\0' | '\x01'..='\x08'
+            | '\x0E'..='\x1F'
+            | '\x7F'
+            | '\u{200B}'
             | '\u{200C}'
             | '\u{200D}'
             | '\u{FEFF}'
@@ -274,7 +277,6 @@ impl SseRilAccumulator {
     fn finalize_line(&mut self, raw_line: &str) -> Option<L2StreamEvent> {
         self.last_typing_emitted = None;
         let trimmed = raw_line
-            .trim_end_matches('\r')
             .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
             .trim_end();
         if trimmed.is_empty() || trimmed.starts_with("```") {
@@ -357,7 +359,6 @@ impl SseRilAccumulator {
             return Vec::new();
         }
         let trimmed = sse_line
-            .trim_end_matches('\r')
             .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
             .trim_end();
         let Some(payload) = trimmed.strip_prefix("data:") else {

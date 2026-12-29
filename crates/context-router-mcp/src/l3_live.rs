@@ -14,7 +14,9 @@
 
 use crate::DeltaContext;
 use crate::l3_batch::{L3BatchPlan, build_l3_delta_prompt, parse_l3_batch_json};
-use crate::live_common::{sanitize_error_snippet, validate_bearer_api_key, wait_for_abort};
+use crate::live_common::{
+    read_http_error_snippet, remaining_budget, validate_bearer_api_key, wait_for_abort,
+};
 use crate::mcp_client::build_pinned_http_client;
 use crate::url_resolver::resolve_and_pin_endpoint_with_timeout;
 use jarvis_hotkey_abort::AbortSignal;
@@ -280,18 +282,11 @@ impl L3LiveClient {
         }
 
         let deadline = tokio::time::Instant::now() + self.config.max_request_duration;
-        let step_budget = |read_timeout: Duration| -> Option<Duration> {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                None
-            } else {
-                Some(read_timeout.min(remaining))
-            }
-        };
 
-        let send_budget = step_budget(self.config.read_timeout).ok_or_else(|| {
-            L3LiveError::Transport("L3 request exceeded max_request_duration".to_string())
-        })?;
+        let send_budget =
+            remaining_budget(deadline, self.config.read_timeout).ok_or_else(|| {
+                L3LiveError::Transport("L3 request exceeded max_request_duration".to_string())
+            })?;
         let mut response = tokio::select! {
             biased;
             () = wait_for_abort(abort_signal) => return Err(L3LiveError::Aborted),
@@ -307,21 +302,16 @@ impl L3LiveClient {
 
         let status = response.status();
         if !status.is_success() {
-            let mut err_snippet = String::new();
-            if let Some(err_budget) = step_budget(Duration::from_secs(2)) {
-                let err_chunk = tokio::select! {
-                    biased;
-                    () = wait_for_abort(abort_signal) => return Err(L3LiveError::Aborted),
-                    res = tokio::time::timeout(err_budget, response.chunk()) => res.ok(),
-                };
-                if let Some(Ok(Some(chunk))) = err_chunk {
-                    err_snippet = sanitize_error_snippet(
-                        &chunk,
-                        custom_mask_patterns,
-                        self.config.api_key.as_deref(),
-                    );
-                }
-            }
+            let err_snippet = read_http_error_snippet(
+                &mut response,
+                deadline,
+                self.config.read_timeout,
+                custom_mask_patterns,
+                self.config.api_key.as_deref(),
+                abort_signal,
+            )
+            .await
+            .map_err(|()| L3LiveError::Aborted)?;
             return Err(L3LiveError::HttpStatus(status.as_u16(), err_snippet));
         }
 
@@ -336,7 +326,7 @@ impl L3LiveClient {
 
         let mut body_buf: Vec<u8> = Vec::new();
         loop {
-            let Some(chunk_budget) = step_budget(self.config.read_timeout) else {
+            let Some(chunk_budget) = remaining_budget(deadline, self.config.read_timeout) else {
                 return Err(L3LiveError::Transport(
                     "L3 response exceeded max_request_duration".to_string(),
                 ));
