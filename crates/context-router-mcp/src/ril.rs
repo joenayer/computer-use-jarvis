@@ -154,7 +154,11 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
             ))
         }
         "k" => {
-            if rest.is_empty() || rest.contains(' ') {
+            if rest.is_empty()
+                || rest
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\''))
+            {
                 return Err(format!("invalid key argument: {rest}"));
             }
             Ok(McpToolCall::new(
@@ -176,6 +180,9 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
                     .map_err(|_| format!("invalid scroll amount: {a}"))?,
                 None => 400,
             };
+            if let Some(extra) = parts.next() {
+                return Err(format!("unexpected trailing scroll argument: {extra}"));
+            }
             Ok(McpToolCall::new(
                 "browser_act",
                 json!({ "action": "scroll", "direction": dir, "amount": amount }),
@@ -196,7 +203,7 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
             ))
         }
         "b" => {
-            if rest.is_empty() || rest.contains(' ') {
+            if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(format!("invalid tab id: {rest}"));
             }
             Ok(McpToolCall::new(
@@ -212,15 +219,44 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
 /// Enables live typing before the closing quote arrives.
 #[must_use]
 pub fn compile_ril_stream_chunk(partial: &str) -> Option<(u32, String)> {
-    let rest = partial.trim_start().strip_prefix("t ")?;
-    let (ref_str, after_ref) = rest.split_once(' ')?;
-    let index: u32 = ref_str.parse().ok()?;
-    let body = after_ref.trim_start().strip_prefix('"')?;
-    let clean = body.strip_suffix('"').unwrap_or(body);
-    if clean.is_empty() {
+    let (op, rest) = split_first_ws(partial.trim_start())?;
+    if op != "t" {
         return None;
     }
-    Some((index, clean.to_string()))
+    let (ref_str, after_ref) = split_first_ws(rest)?;
+    let index: u32 = ref_str.parse().ok()?;
+    let body = after_ref.strip_prefix('"')?;
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            if !chars.as_str().trim().is_empty() {
+                return None;
+            }
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
+        return None;
+    }
+    Some((index, out))
 }
 
 #[cfg(test)]

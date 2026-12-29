@@ -467,6 +467,29 @@ fn detect_sensitive_text_field(text: &str) -> Option<&'static str> {
     None
 }
 
+fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
+    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+        return false;
+    }
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if action != "press_key" {
+        return false;
+    }
+    let key = call
+        .arguments
+        .get("key")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    key.split('+').any(|part| part.trim() == "delete")
+}
+
 fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
     if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
         return false;
@@ -621,6 +644,11 @@ fn evaluate_recursive(
             {
                 worst = Some((category, field));
             }
+        }
+        if is_delete_key_ui_action(call)
+            && worst.is_none_or(|(c, _)| IrreversibleCategory::Delete.severity() > c.severity())
+        {
+            worst = Some((IrreversibleCategory::Delete, "delete key"));
         }
         if let Some((category, field)) = worst {
             return SafetyVerdict::RequireConfirmation {
