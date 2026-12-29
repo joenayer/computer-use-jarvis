@@ -241,7 +241,12 @@ fn safety_gates_select_actions_and_refines_one_time_phrase_and_reason_wording() 
         evaluate_tool_call(&fill_call, Some(&delivery_note_ctx)),
         SafetyVerdict::Allow
     );
-    for otp_label in ["One-time code", "One time password", "One time passcode"] {
+    for otp_label in [
+        "One-time code",
+        "One time password",
+        "One time passcode",
+        "One time token",
+    ] {
         let otp_ctx = TargetUiContext {
             control_label: Some(otp_label.to_string()),
             control_role: Some("textbox".to_string()),
@@ -373,5 +378,89 @@ fn streaming_policy_holds_partial_selects_and_dispatches_final_selects_and_toggl
             assert_eq!(tool_call.arguments["index"], 2);
         }
         other => panic!("expected DispatchFinal for toggle, got {other:?}"),
+    }
+}
+
+#[test]
+fn literal_ordinal_labels_plural_possessives_enable_disable_compounds_and_select_ordinals() {
+    // Literal ordinal-prefixed labels must never be hijacked by ordinal stripping.
+    let literal_controls = vec![
+        ctrl(1, Some("button"), "Option", None),
+        ctrl(2, Some("button"), "First Option", None),
+        ctrl(3, Some("textbox"), "Name", None),
+        ctrl(4, Some("textbox"), "First Name", None),
+        ctrl(5, Some("textbox"), "Last Name", None),
+    ];
+    match ground_voice_command("click First Option", &literal_controls) {
+        GroundingResult::Grounded(action) => assert_eq!(action.tool_call.arguments["index"], 2),
+        other => panic!("expected literal [2] First Option, got {other:?}"),
+    }
+    match ground_voice_command("fill First Name with Ada", &literal_controls) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["index"], 4);
+            assert_eq!(action.tool_call.arguments["text"], "Ada");
+        }
+        other => panic!("expected literal [4] First Name, got {other:?}"),
+    }
+    match ground_voice_command("fill Last Name with Lovelace", &literal_controls) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["index"], 5);
+            assert_eq!(action.tool_call.arguments["text"], "Lovelace");
+        }
+        other => panic!("expected literal [5] Last Name, got {other:?}"),
+    }
+
+    // Trailing plural possessives (users' email) must not open a single-quoted span.
+    let possessive_controls = vec![ctrl(1, Some("textbox"), "Users' Email", None)];
+    match ground_voice_command(
+        "fill users' email with ada@example.com",
+        &possessive_controls,
+    ) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["index"], 1);
+            assert_eq!(action.tool_call.arguments["text"], "ada@example.com");
+        }
+        other => panic!("expected Grounded for plural possessive, got {other:?}"),
+    }
+
+    // enable / disable compound steps must be rejected fail-closed.
+    let toggle_controls = vec![
+        ctrl(1, Some("menuitemcheckbox"), "Auto Sync", None),
+        ctrl(2, Some("menuitemradio"), "Compact View", None),
+        ctrl(3, Some("combobox"), "Priority", Some("Task A")),
+        ctrl(4, Some("combobox"), "Priority", Some("Task B")),
+    ];
+    for compound in [
+        "check Auto Sync and enable Compact View",
+        "uncheck Auto Sync then disable Compact View",
+    ] {
+        assert_eq!(
+            ground_voice_command(compound, &toggle_controls),
+            GroundingResult::NoMatch,
+            "compound toggle {compound:?} must return NoMatch"
+        );
+    }
+
+    // Positive uncheck / disable on menuitemcheckbox / menuitemradio.
+    match ground_voice_command("uncheck Auto Sync", &toggle_controls) {
+        GroundingResult::Grounded(action) => assert_eq!(action.tool_call.arguments["index"], 1),
+        other => panic!("expected Grounded for menuitemcheckbox uncheck, got {other:?}"),
+    }
+    match ground_voice_command("disable Compact View", &toggle_controls) {
+        GroundingResult::Grounded(action) => assert_eq!(action.tool_call.arguments["index"], 2),
+        other => panic!("expected Grounded for menuitemradio disable, got {other:?}"),
+    }
+
+    // Ordinal disambiguation on select commands.
+    match ground_voice_command(
+        "select High from the second Priority dropdown",
+        &toggle_controls,
+    ) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["action"], "select");
+            assert_eq!(action.tool_call.arguments["index"], 4);
+            assert_eq!(action.tool_call.arguments["value"], "High");
+        }
+        other => panic!("expected Grounded for second Priority select, got {other:?}"),
     }
 }

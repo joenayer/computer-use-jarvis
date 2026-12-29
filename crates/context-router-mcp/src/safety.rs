@@ -400,6 +400,7 @@ const SENSITIVE_TEXT_FIELD_PHRASES: &[&str] = &[
     "one time code",
     "one time password",
     "one time passcode",
+    "one time token",
     "pass code",
     "pass phrase",
 ];

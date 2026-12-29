@@ -312,7 +312,7 @@ fn finish_grounded(
     }
 }
 
-fn extract_target_query(utterance: &str) -> Option<(Option<OrdinalSelector>, String)> {
+fn extract_target_query(utterance: &str) -> Option<String> {
     let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
     let lower = trimmed.to_lowercase();
     if is_negated_utterance(&lower) {
@@ -328,17 +328,65 @@ fn extract_target_query(utterance: &str) -> Option<(Option<OrdinalSelector>, Str
                 .strip_prefix("the ")
                 .unwrap_or(rest_trimmed)
                 .trim();
-            let (ordinal, after_ord) = strip_leading_ordinal(after_the);
-            let cleaned = after_ord
+            let cleaned = after_the
                 .trim_end_matches(" button")
                 .trim_end_matches(" link")
                 .trim();
             if !cleaned.is_empty() {
-                return Some((ordinal, normalize_text(cleaned)));
+                return Some(normalize_text(cleaned));
             }
         }
     }
     None
+}
+
+fn score_controls_for_query(
+    query_norm: &str,
+    controls: &[VisibleControl],
+    predicate: impl Fn(&VisibleControl) -> bool,
+) -> (u8, Vec<VisibleControl>) {
+    let query_words = tokenize_words(query_norm);
+    let mut best_score = 0u8;
+    let mut best_matches = Vec::new();
+    for ctrl in controls.iter().filter(|c| predicate(c)) {
+        let score = score_control(query_norm, &query_words, ctrl);
+        if score == 0 {
+            continue;
+        }
+        if score > best_score {
+            best_score = score;
+            best_matches.clear();
+            best_matches.push(ctrl.clone());
+        } else if score == best_score {
+            best_matches.push(ctrl.clone());
+        }
+    }
+    (best_score, best_matches)
+}
+
+fn match_controls_with_ordinal_fallback(
+    raw_query: &str,
+    controls: &[VisibleControl],
+    predicate: impl Fn(&VisibleControl) -> bool,
+) -> (u8, OrdinalSelection) {
+    let (literal_score, literal_matches) =
+        score_controls_for_query(raw_query, controls, &predicate);
+    if !literal_matches.is_empty() {
+        return (
+            literal_score,
+            select_match_with_ordinal(literal_matches, None),
+        );
+    }
+    if let (Some(ordinal), stripped) = strip_leading_ordinal(raw_query) {
+        let stripped_norm = normalize_text(stripped);
+        let (ord_score, ord_matches) =
+            score_controls_for_query(&stripped_norm, controls, &predicate);
+        return (
+            ord_score,
+            select_match_with_ordinal(ord_matches, Some(ordinal)),
+        );
+    }
+    (0, OrdinalSelection::NoMatch)
 }
 
 fn has_unasked_sensitive_differentiator(query_words: &[String], label_words: &[String]) -> bool {
@@ -409,28 +457,31 @@ fn strip_prefix_ascii_ci<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
     None
 }
 
-fn is_apostrophe_at(raw: &str, idx: usize) -> bool {
-    let prev_alnum = raw[..idx]
+fn prev_char_is_alnum(raw: &str, idx: usize) -> bool {
+    raw[..idx]
         .chars()
         .next_back()
-        .is_some_and(char::is_alphanumeric);
+        .is_some_and(char::is_alphanumeric)
+}
+
+fn is_inner_apostrophe_at(raw: &str, idx: usize) -> bool {
     let next_alnum = raw[idx + 1..]
         .chars()
         .next()
         .is_some_and(char::is_alphanumeric);
-    prev_alnum && next_alnum
+    prev_char_is_alnum(raw, idx) && next_alnum
 }
 
 fn split_first_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'a str)> {
     let mut in_quote: Option<char> = None;
     for (idx, ch) in raw.char_indices() {
         if let Some(q) = in_quote {
-            if ch == q && (q != '\'' || !is_apostrophe_at(raw, idx)) {
+            if ch == q && (q != '\'' || !is_inner_apostrophe_at(raw, idx)) {
                 in_quote = None;
             }
             continue;
         }
-        if ch == '"' || (ch == '\'' && !is_apostrophe_at(raw, idx)) {
+        if ch == '"' || (ch == '\'' && !prev_char_is_alnum(raw, idx)) {
             in_quote = Some(ch);
             continue;
         }
@@ -450,12 +501,12 @@ fn split_last_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'
     let mut in_quote: Option<char> = None;
     for (idx, ch) in raw.char_indices() {
         if let Some(q) = in_quote {
-            if ch == q && (q != '\'' || !is_apostrophe_at(raw, idx)) {
+            if ch == q && (q != '\'' || !is_inner_apostrophe_at(raw, idx)) {
                 in_quote = None;
             }
             continue;
         }
-        if ch == '"' || (ch == '\'' && !is_apostrophe_at(raw, idx)) {
+        if ch == '"' || (ch == '\'' && !prev_char_is_alnum(raw, idx)) {
             in_quote = Some(ch);
             continue;
         }
@@ -485,7 +536,7 @@ fn is_single_quoted_span(raw: &str) -> bool {
         if idx == last_idx {
             return ch == quote;
         }
-        if ch == quote && (quote != '\'' || !is_apostrophe_at(raw, idx)) {
+        if ch == quote && (quote != '\'' || !is_inner_apostrophe_at(raw, idx)) {
             return false;
         }
     }
@@ -511,17 +562,13 @@ fn clean_fill_value(raw: &str) -> Option<String> {
     }
 }
 
-fn clean_target_with_suffixes(
-    raw: &str,
-    suffixes: &[&str],
-) -> Option<(Option<OrdinalSelector>, String)> {
+fn clean_target_with_suffixes(raw: &str, suffixes: &[&str]) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches(['.', '!', '?']).trim();
     let lower = trimmed.to_lowercase();
     if is_negated_utterance(&lower) {
         return None;
     }
-    let after_the = lower.strip_prefix("the ").unwrap_or(&lower).trim();
-    let (ordinal, mut cleaned) = strip_leading_ordinal(after_the);
+    let mut cleaned = lower.strip_prefix("the ").unwrap_or(&lower).trim();
     loop {
         let mut stripped_any = false;
         for suffix in suffixes {
@@ -541,23 +588,17 @@ fn clean_target_with_suffixes(
     if cleaned.is_empty() {
         None
     } else {
-        Some((ordinal, normalize_text(cleaned)))
+        Some(normalize_text(cleaned))
     }
 }
 
-fn clean_field_target(raw: &str) -> Option<(Option<OrdinalSelector>, String)> {
+fn clean_field_target(raw: &str) -> Option<String> {
     clean_target_with_suffixes(raw, FIELD_SUFFIXES)
 }
 
 enum ParsedFillCommand {
-    Targeted {
-        ordinal: Option<OrdinalSelector>,
-        field_query: String,
-        value: String,
-    },
-    Search {
-        value: String,
-    },
+    Targeted { field_query: String, value: String },
+    Search { value: String },
 }
 
 const COMPOUND_STEP_MARKERS: &[&str] = &[
@@ -579,6 +620,8 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " and check ",
     " and uncheck ",
     " and toggle ",
+    " and enable ",
+    " and disable ",
     " then click ",
     " then press ",
     " then tap ",
@@ -596,6 +639,8 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " then check ",
     " then uncheck ",
     " then toggle ",
+    " then enable ",
+    " then disable ",
 ];
 
 fn looks_like_unquoted_compound_step(raw: &str) -> bool {
@@ -627,12 +672,8 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
                     return None;
                 }
                 let value = clean_fill_value(raw_val)?;
-                let (ordinal, field_query) = clean_field_target(raw_field)?;
-                return Some(ParsedFillCommand::Targeted {
-                    ordinal,
-                    field_query,
-                    value,
-                });
+                let field_query = clean_field_target(raw_field)?;
+                return Some(ParsedFillCommand::Targeted { field_query, value });
             }
             return None;
         }
@@ -646,13 +687,9 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
             {
                 return None;
             }
-            let (ordinal, field_query) = clean_field_target(raw_field)?;
+            let field_query = clean_field_target(raw_field)?;
             let value = clean_fill_value(raw_val)?;
-            return Some(ParsedFillCommand::Targeted {
-                ordinal,
-                field_query,
-                value,
-            });
+            return Some(ParsedFillCommand::Targeted { field_query, value });
         }
     }
 
@@ -664,13 +701,9 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
             {
                 return None;
             }
-            let (ordinal, field_query) = clean_field_target(raw_field)?;
+            let field_query = clean_field_target(raw_field)?;
             let value = clean_fill_value(raw_val)?;
-            return Some(ParsedFillCommand::Targeted {
-                ordinal,
-                field_query,
-                value,
-            });
+            return Some(ParsedFillCommand::Targeted { field_query, value });
         }
     }
 
@@ -725,36 +758,18 @@ fn ground_select_command(utterance: &str, controls: &[VisibleControl]) -> Option
         Some(v) => v,
         None => return Some(GroundingResult::NoMatch),
     };
-    let (ordinal, field_query) = match clean_target_with_suffixes(raw_field, SELECT_SUFFIXES) {
+    let field_query = match clean_target_with_suffixes(raw_field, SELECT_SUFFIXES) {
         Some(t) => t,
         None => return Some(GroundingResult::NoMatch),
     };
-    let query_words = tokenize_words(&field_query);
-    let mut best_score = 0u8;
-    let mut best_matches: Vec<VisibleControl> = Vec::new();
-    for ctrl in controls.iter().filter(|c| is_selectable_control(c)) {
-        let score = score_control(&field_query, &query_words, ctrl);
-        if score == 0 {
-            continue;
-        }
-        if score > best_score {
-            best_score = score;
-            best_matches.clear();
-            best_matches.push(ctrl.clone());
-        } else if score == best_score {
-            best_matches.push(ctrl.clone());
-        }
-    }
-    Some(finish_grounded(
-        select_match_with_ordinal(best_matches, ordinal),
-        best_score,
-        |control| {
-            McpToolCall::new(
-                "browser_act",
-                json!({ "action": "select", "index": control.index, "value": value }),
-            )
-        },
-    ))
+    let (best_score, selection) =
+        match_controls_with_ordinal_fallback(&field_query, controls, is_selectable_control);
+    Some(finish_grounded(selection, best_score, |control| {
+        McpToolCall::new(
+            "browser_act",
+            json!({ "action": "select", "index": control.index, "value": value }),
+        )
+    }))
 }
 
 fn ground_toggle_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
@@ -769,63 +784,27 @@ fn ground_toggle_command(utterance: &str, controls: &[VisibleControl]) -> Option
     if looks_like_unquoted_compound_step(rest) {
         return Some(GroundingResult::NoMatch);
     }
-    let (ordinal, target_query) = match clean_target_with_suffixes(rest, TOGGLE_SUFFIXES) {
+    let target_query = match clean_target_with_suffixes(rest, TOGGLE_SUFFIXES) {
         Some(t) => t,
         None => return Some(GroundingResult::NoMatch),
     };
-    let query_words = tokenize_words(&target_query);
-    let mut best_score = 0u8;
-    let mut best_matches: Vec<VisibleControl> = Vec::new();
-    for ctrl in controls.iter().filter(|c| is_toggle_control(c)) {
-        let score = score_control(&target_query, &query_words, ctrl);
-        if score == 0 {
-            continue;
-        }
-        if score > best_score {
-            best_score = score;
-            best_matches.clear();
-            best_matches.push(ctrl.clone());
-        } else if score == best_score {
-            best_matches.push(ctrl.clone());
-        }
-    }
-    Some(finish_grounded(
-        select_match_with_ordinal(best_matches, ordinal),
-        best_score,
-        |control| {
-            McpToolCall::new(
-                "browser_act",
-                json!({ "action": "click", "index": control.index }),
-            )
-        },
-    ))
+    let (best_score, selection) =
+        match_controls_with_ordinal_fallback(&target_query, controls, is_toggle_control);
+    Some(finish_grounded(selection, best_score, |control| {
+        McpToolCall::new(
+            "browser_act",
+            json!({ "action": "click", "index": control.index }),
+        )
+    }))
 }
 
 fn ground_fill_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
     let parsed = extract_fill_command(utterance)?;
-    let (ordinal, value, best_score, best_matches) = match parsed {
-        ParsedFillCommand::Targeted {
-            ordinal,
-            field_query,
-            value,
-        } => {
-            let query_words = tokenize_words(&field_query);
-            let mut best_score = 0u8;
-            let mut best_matches: Vec<VisibleControl> = Vec::new();
-            for ctrl in controls.iter().filter(|c| is_fillable_control(c)) {
-                let score = score_control(&field_query, &query_words, ctrl);
-                if score == 0 {
-                    continue;
-                }
-                if score > best_score {
-                    best_score = score;
-                    best_matches.clear();
-                    best_matches.push(ctrl.clone());
-                } else if score == best_score {
-                    best_matches.push(ctrl.clone());
-                }
-            }
-            (ordinal, value, best_score, best_matches)
+    let (value, best_score, selection) = match parsed {
+        ParsedFillCommand::Targeted { field_query, value } => {
+            let (best_score, selection) =
+                match_controls_with_ordinal_fallback(&field_query, controls, is_fillable_control);
+            (value, best_score, selection)
         }
         ParsedFillCommand::Search { value } => {
             let mut best_score = 0u8;
@@ -843,20 +822,20 @@ fn ground_fill_command(utterance: &str, controls: &[VisibleControl]) -> Option<G
                     best_matches.push(ctrl.clone());
                 }
             }
-            (None, value, best_score, best_matches)
+            (
+                value,
+                best_score,
+                select_match_with_ordinal(best_matches, None),
+            )
         }
     };
 
-    Some(finish_grounded(
-        select_match_with_ordinal(best_matches, ordinal),
-        best_score,
-        |control| {
-            McpToolCall::new(
-                "browser_act",
-                json!({ "action": "fill", "index": control.index, "text": value }),
-            )
-        },
-    ))
+    Some(finish_grounded(selection, best_score, |control| {
+        McpToolCall::new(
+            "browser_act",
+            json!({ "action": "fill", "index": control.index, "text": value }),
+        )
+    }))
 }
 
 /// Ground a direct voice command (e.g. `"click Save"`, `"fill Email with ada@example.com"`,
@@ -874,36 +853,16 @@ pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> Gro
         return toggle_result;
     }
 
-    let Some((ordinal, query_norm)) = extract_target_query(utterance) else {
+    let Some(query_norm) = extract_target_query(utterance) else {
         return GroundingResult::NoMatch;
     };
-    let query_words = tokenize_words(&query_norm);
+    let (best_score, selection) =
+        match_controls_with_ordinal_fallback(&query_norm, controls, |_| true);
 
-    let mut best_score = 0u8;
-    let mut best_matches: Vec<VisibleControl> = Vec::new();
-
-    for ctrl in controls {
-        let score = score_control(&query_norm, &query_words, ctrl);
-        if score == 0 {
-            continue;
-        }
-        if score > best_score {
-            best_score = score;
-            best_matches.clear();
-            best_matches.push(ctrl.clone());
-        } else if score == best_score {
-            best_matches.push(ctrl.clone());
-        }
-    }
-
-    finish_grounded(
-        select_match_with_ordinal(best_matches, ordinal),
-        best_score,
-        |control| {
-            McpToolCall::new(
-                "browser_act",
-                json!({ "action": "click", "index": control.index }),
-            )
-        },
-    )
+    finish_grounded(selection, best_score, |control| {
+        McpToolCall::new(
+            "browser_act",
+            json!({ "action": "click", "index": control.index }),
+        )
+    })
 }
