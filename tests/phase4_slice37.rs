@@ -400,9 +400,7 @@ fn latency_vision_streaks_and_scoped_streaks_computed_and_rendered_in_markdown()
 
     let md = render_bench_trend_markdown(&report);
     assert!(
-        md.contains("Latency/Vision Increase Streak:")
-            && md.contains("p95 `3`")
-            && md.contains("Vision `2`"),
+        md.contains("Increase Streak:") && md.contains("p95 `3`") && md.contains("Vision `2`"),
         "md: {md}"
     );
     assert!(md.contains("| Drop Streak |"), "md: {md}");
@@ -431,12 +429,12 @@ fn latency_vision_streaks_and_scoped_streaks_computed_and_rendered_in_markdown()
         }
         if in_suite_table && line.starts_with('|') {
             let cols = line.matches('|').count() - 1;
-            assert_eq!(cols, 14, "Suite Trends column mismatch: {line}");
+            assert_eq!(cols, 15, "Suite Trends column mismatch: {line}");
             suite_rows += 1;
         }
         if in_cat_table && line.starts_with('|') {
             let cols = line.matches('|').count() - 1;
-            assert_eq!(cols, 13, "Category Trends column mismatch: {line}");
+            assert_eq!(cols, 14, "Category Trends column mismatch: {line}");
             cat_rows += 1;
         }
     }
@@ -458,7 +456,7 @@ fn latency_vision_streaks_and_scoped_streaks_computed_and_rendered_in_markdown()
         if line.contains("inject") {
             let cols = line.matches('|').count() - 1;
             assert!(
-                cols == 14 || cols == 13,
+                cols == 15 || cols == 14,
                 "pipe/newline broke table columns ({cols}): {line}"
             );
         }
@@ -683,6 +681,8 @@ fn evaluate_gates_enforces_p50_ceiling_recomputed_increase_streaks_and_scoped_st
         // Tampered 0s must be overridden by authoritative recomputation from points (both == 2)
         consecutive_p95_latency_increases: 0,
         consecutive_vision_tokens_increases: 0,
+        consecutive_p50_latency_increases: 0,
+        consecutive_transport_errors_increases: 0,
         flaky_tasks: Vec::new(),
         category_trends: vec![
             TrendCategorySummary {
@@ -812,8 +812,8 @@ fn trend_policy_loads_47_fields_and_partial_cli_overrides_layer_cleanly() {
             .expect("parse json");
     let field_count = raw.as_object().expect("policy object").len();
     assert_eq!(
-        field_count, 47,
-        "baselines/trend_policy.json must have 47 fields"
+        field_count, 54,
+        "baselines/trend_policy.json must have 54 fields"
     );
 
     let policy = load_trend_gate_thresholds_file(policy_path).expect("load trend policy");

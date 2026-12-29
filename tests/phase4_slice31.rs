@@ -481,6 +481,10 @@ fn binary_cli_enforces_trend_policy_vision_and_category_latency_gates_and_ci_has
             &added_vision.to_string(),
             "--max-consecutive-vision-tokens-increases",
             "1",
+            "--max-category-consecutive-vision-tokens-increases",
+            "1",
+            "--max-suite-consecutive-vision-tokens-increases",
+            "1",
             "--json",
         ])
         .output()
@@ -542,6 +546,10 @@ fn binary_cli_enforces_trend_policy_vision_and_category_latency_gates_and_ci_has
             "--max-suite-latest-vision-tokens",
             &added_vision.to_string(),
             "--max-consecutive-vision-tokens-increases",
+            "1",
+            "--max-category-consecutive-vision-tokens-increases",
+            "1",
+            "--max-suite-consecutive-vision-tokens-increases",
             "1",
         ])
         .output()

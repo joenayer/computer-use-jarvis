@@ -43,15 +43,23 @@ if grep -rnE --exclude-dir=.git --exclude=.git --exclude-dir=target --exclude=ch
   exit 1
 fi
 
-echo "[guardrails] Checking for lint/dead_code suppression creep..."
-if grep -rnE '#!\[allow\((clippy::|dead_code)\)\]|#\[allow\((clippy::|dead_code)\)\]' src crates; then
+echo "[guardrails] Checking for lint/dead_code/expect suppression creep..."
+if grep -rnE '#!\[(allow\((clippy::|dead_code)\)|expect\()|#\[(allow\((clippy::|dead_code)\)|expect\()' src crates; then
   echo "FAIL: Suppression attribute detected in production source." >&2
   exit 1
 fi
 
-echo "[guardrails] Checking unsafe_code = forbid..."
+echo "[guardrails] Checking unsafe_code = forbid, edition = 2024, rust-version = 1.88..."
 if ! grep -q 'unsafe_code = "forbid"' Cargo.toml; then
   echo "FAIL: Cargo.toml must forbid unsafe_code." >&2
+  exit 1
+fi
+if ! grep -q 'edition = "2024"' Cargo.toml; then
+  echo "FAIL: Cargo.toml must pin edition = \"2024\"." >&2
+  exit 1
+fi
+if ! grep -q 'rust-version = "1.88"' Cargo.toml; then
+  echo "FAIL: Cargo.toml must pin rust-version = \"1.88\"." >&2
   exit 1
 fi
 
@@ -60,5 +68,29 @@ if ! grep -qE 'rmcp\s*=\s*\{[^}]*version\s*=\s*"=?3\.17\.0"[^}]*default-features
   echo "FAIL: Cargo.toml must pin rmcp 3.17.0 with default-features = false." >&2
   exit 1
 fi
+
+echo "[guardrails] Checking baselines/trend_policy.json schema parity with TrendGateThresholds..."
+python3 - <<'PY'
+import json, re, sys
+
+with open("src/bench_trend.rs", "r", encoding="utf-8") as f:
+    src = f.read()
+m = re.search(r"pub struct TrendGateThresholds\s*\{(.*?)\n\}", src, re.S)
+if not m:
+    print("FAIL: Could not locate pub struct TrendGateThresholds in src/bench_trend.rs", file=sys.stderr)
+    sys.exit(1)
+struct_fields = set(re.findall(r"\bpub\s+([a-z0-9_]+)\s*:", m.group(1)))
+
+with open("baselines/trend_policy.json", "r", encoding="utf-8") as f:
+    policy = json.load(f)
+policy_keys = set(policy.keys())
+
+missing = sorted(struct_fields - policy_keys)
+extra = sorted(policy_keys - struct_fields)
+if missing or extra:
+    print(f"FAIL: baselines/trend_policy.json schema drift! missing={missing} extra={extra}", file=sys.stderr)
+    sys.exit(1)
+print(f"[guardrails] trend_policy.json schema parity OK ({len(policy_keys)} fields)")
+PY
 
 echo "[guardrails] PASS: all checks succeeded."
