@@ -155,9 +155,12 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
         }
         "k" => {
             if rest.is_empty()
-                || rest
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\''))
+                || rest.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || crate::l2_stream::is_invisible_tag_char(c)
+                        || matches!(c, '"' | '\'')
+                })
             {
                 return Err(format!("invalid key argument: {rest}"));
             }
@@ -203,7 +206,13 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
             ))
         }
         "b" => {
-            if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            if rest.is_empty()
+                || rest.chars().any(|c| {
+                    c.is_whitespace()
+                        || c.is_control()
+                        || crate::l2_stream::is_invisible_tag_char(c)
+                })
+            {
                 return Err(format!("invalid tab id: {rest}"));
             }
             Ok(McpToolCall::new(
