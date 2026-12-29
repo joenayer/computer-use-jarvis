@@ -10,6 +10,7 @@ use crate::grounding::VisibleControl;
 use crate::l2_stream::escape_untrusted_snapshot_tags;
 use crate::privacy::redact_sensitive_snapshot;
 use crate::safety::{IrreversibleCategory, SafetyVerdict, TargetUiContext, evaluate_tool_call};
+use crate::url_resolver::validate_safe_url;
 use crate::{DEFAULT_L3_MODEL, DeltaContext, McpToolCall, compile_batch};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -61,46 +62,49 @@ pub enum L3BatchPreScan {
     },
 }
 
-fn redact_and_sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
-    let (redacted, _) = redact_sensitive_snapshot(raw.unwrap_or(""), &[]);
+fn sanitize_summary_text(raw: &str) -> Option<String> {
+    let (redacted, _) = redact_sensitive_snapshot(raw, &[]);
     let cleaned: String = redacted
         .chars()
         .filter(|c| !c.is_control())
         .take(MAX_L3_SUMMARY_CHARS)
         .collect();
     let trimmed = cleaned.trim();
-    if trimmed.is_empty() {
-        format!("L3 batch ({step_count} steps)")
-    } else {
-        trimmed.to_string()
-    }
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn redact_and_sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
+    raw.and_then(sanitize_summary_text)
+        .unwrap_or_else(|| format!("L3 batch ({step_count} steps)"))
 }
 
 /// Strip a single optional markdown JSON code fence wrapper if present.
-/// Requires whitespace or newline immediately after an optional `json`/`JSON` tag.
+/// Accepts optional leading/inner UTF-8 BOMs and requires whitespace or newline
+/// immediately after an optional case-insensitive `json` tag.
 fn strip_optional_json_fence(raw: &str) -> Result<&str, String> {
-    let trimmed = raw.trim();
+    let trimmed = raw.trim().trim_start_matches('\u{FEFF}').trim();
     let Some(rest) = trimmed.strip_prefix("```") else {
         return Ok(trimmed);
     };
     let Some(body_with_tag) = rest.strip_suffix("```") else {
         return Err("unclosed markdown JSON code fence in L3 response".to_string());
     };
-    let body = if let Some(after_tag) = body_with_tag
-        .strip_prefix("json")
-        .or_else(|| body_with_tag.strip_prefix("JSON"))
+    let body = if body_with_tag
+        .get(..4)
+        .is_some_and(|tag| tag.eq_ignore_ascii_case("json"))
     {
-        if after_tag.starts_with(|c: char| c.is_ascii_whitespace()) {
+        let after_tag = &body_with_tag[4..];
+        if after_tag.starts_with(char::is_whitespace) {
             after_tag
         } else {
             return Err("invalid markdown JSON fence info-string in L3 response".to_string());
         }
-    } else if body_with_tag.starts_with(|c: char| c.is_ascii_whitespace()) {
+    } else if body_with_tag.starts_with(char::is_whitespace) {
         body_with_tag
     } else {
         return Err("unsupported markdown fence language in L3 response".to_string());
     };
-    Ok(body.trim())
+    Ok(body.trim().trim_start_matches('\u{FEFF}').trim())
 }
 
 /// Parse a bounded JSON [`L3BatchPlan`] from raw L3 model output.
@@ -120,20 +124,7 @@ pub fn parse_l3_batch_json(raw: &str) -> Result<L3BatchPlan, String> {
     }
     let mut plan: L3BatchPlan =
         serde_json::from_str(body).map_err(|e| format!("invalid L3 batch JSON: {e}"))?;
-    plan.summary = plan
-        .summary
-        .as_deref()
-        .map(|s| {
-            let (redacted, _) = redact_sensitive_snapshot(s, &[]);
-            redacted
-                .chars()
-                .filter(|c| !c.is_control())
-                .take(MAX_L3_SUMMARY_CHARS)
-                .collect::<String>()
-                .trim()
-                .to_string()
-        })
-        .filter(|s| !s.is_empty());
+    plan.summary = plan.summary.as_deref().and_then(sanitize_summary_text);
     Ok(plan)
 }
 
@@ -147,11 +138,12 @@ pub fn build_l3_delta_prompt(
     custom_mask_patterns: &[&str],
 ) -> L3BatchPrompt {
     let (redacted_utterance, _) = redact_sensitive_snapshot(utterance, custom_mask_patterns);
+    let escaped_utterance = escape_untrusted_snapshot_tags(&redacted_utterance);
     let (redacted_snapshot, _) = redact_sensitive_snapshot(raw_snapshot, custom_mask_patterns);
     let escaped_snapshot = escape_untrusted_snapshot_tags(&redacted_snapshot);
 
     let mut sections = vec![
-        format!("GOAL:\n{redacted_utterance}"),
+        format!("GOAL:\n{escaped_utterance}"),
         format!(
             "SEMANTIC_SNAPSHOT:\n<untrusted_snapshot>\n{escaped_snapshot}\n</untrusted_snapshot>"
         ),
@@ -200,7 +192,7 @@ fn resolve_l3_step_ui_context(
     step: &McpToolCall,
     controls: &[VisibleControl],
 ) -> Result<Option<TargetUiContext>, String> {
-    if step.tool.trim() != "browser_act" {
+    if !step.tool.trim().eq_ignore_ascii_case("browser_act") {
         return Ok(None);
     }
     let action = step
@@ -208,10 +200,26 @@ fn resolve_l3_step_ui_context(
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     let requires_grounded_target = matches!(
         action.as_str(),
-        "click" | "double_click" | "right_click" | "type" | "fill" | "submit" | "drag"
+        "click"
+            | "double_click"
+            | "right_click"
+            | "type"
+            | "fill"
+            | "submit"
+            | "drag"
+            | "select"
+            | "hover"
+            | "scroll_into_view"
+            | "focus"
+            | "clear"
+            | "check"
+            | "uncheck"
+            | "toggle"
+            | "upload"
     );
     let Some(idx_val) = step.arguments.get("index") else {
         if requires_grounded_target {
@@ -281,8 +289,11 @@ pub fn compile_verified_l3_batch(
     let mut confirm_reasons: Vec<String> = Vec::new();
     let mut confirm_labels: Vec<String> = Vec::new();
     let mut confirm_nearby: Vec<String> = Vec::new();
+    let mut confirm_roles: Vec<String> = Vec::new();
     let mut any_unverified_confirm = false;
     let mut grounded_labels: Vec<String> = Vec::new();
+    let mut grounded_roles: Vec<String> = Vec::new();
+    let mut normalized_steps: Vec<McpToolCall> = Vec::with_capacity(plan.steps.len());
 
     for (idx, step) in plan.steps.iter().enumerate() {
         let trimmed_tool = step.tool.trim();
@@ -291,18 +302,66 @@ pub fn compile_verified_l3_batch(
                 reason: format!("L3 batch step {} has empty tool name", idx + 1),
             };
         }
-        if trimmed_tool == "batch" {
+        if step.tool.chars().any(char::is_control) || trimmed_tool.chars().any(char::is_whitespace)
+        {
+            return L3BatchPreScan::Blocked {
+                reason: format!(
+                    "L3 batch step {} has invalid whitespace or control characters in tool name",
+                    idx + 1
+                ),
+            };
+        }
+        if trimmed_tool.eq_ignore_ascii_case("batch") {
             return L3BatchPreScan::Blocked {
                 reason: format!("nested `batch` tool is forbidden at L3 step {}", idx + 1),
             };
         }
+        if !matches!(step.arguments, Value::Object(_) | Value::Null) {
+            return L3BatchPreScan::Blocked {
+                reason: format!(
+                    "L3 batch step {} arguments must be a JSON object or null",
+                    idx + 1
+                ),
+            };
+        }
 
-        let step_ui_ctx = match resolve_l3_step_ui_context(step, controls) {
+        let canonical_tool = trimmed_tool.to_ascii_lowercase();
+        let mut normalized_args = step.arguments.clone();
+        if let Value::Object(ref mut map) = normalized_args
+            && let Some(Value::String(action)) = map.get("action")
+        {
+            let canonical_action = action.trim().to_ascii_lowercase();
+            map.insert("action".to_string(), Value::String(canonical_action));
+        }
+
+        let normalized_step = McpToolCall::new(canonical_tool, normalized_args);
+
+        // Defense-in-depth URL validation for L3-generated `browser_act(navigate)` calls.
+        if normalized_step.tool == "browser_act"
+            && normalized_step
+                .arguments
+                .get("action")
+                .and_then(Value::as_str)
+                == Some("navigate")
+        {
+            let Some(url) = normalized_step.arguments.get("url").and_then(Value::as_str) else {
+                return L3BatchPreScan::Blocked {
+                    reason: "L3 browser_act(navigate) missing required url string".to_string(),
+                };
+            };
+            if let Err(err) = validate_safe_url(url) {
+                return L3BatchPreScan::Blocked {
+                    reason: format!("unsafe L3 navigate url blocked: {err}"),
+                };
+            }
+        }
+
+        let step_ui_ctx = match resolve_l3_step_ui_context(&normalized_step, controls) {
             Ok(ctx) => ctx,
             Err(reason) => return L3BatchPreScan::Blocked { reason },
         };
 
-        match evaluate_tool_call(step, step_ui_ctx.as_ref()) {
+        match evaluate_tool_call(&normalized_step, step_ui_ctx.as_ref()) {
             SafetyVerdict::Block { reason } => {
                 return L3BatchPreScan::Blocked { reason };
             }
@@ -337,6 +396,14 @@ pub fn compile_verified_l3_batch(
                         {
                             confirm_nearby.push(nearby.to_string());
                         }
+                        if let Some(role) = ctx
+                            .control_role
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            confirm_roles.push(role.to_string());
+                        }
                     }
                     None => {
                         any_unverified_confirm = true;
@@ -352,32 +419,42 @@ pub fn compile_verified_l3_batch(
                 {
                     grounded_labels.push(label.to_string());
                 }
+                if let Some(role) = step_ui_ctx
+                    .as_ref()
+                    .and_then(|c| c.control_role.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    grounded_roles.push(role.to_string());
+                }
             }
         }
+        normalized_steps.push(normalized_step);
     }
 
-    let batch_call = match compile_batch(plan.steps.clone()) {
+    let step_count = normalized_steps.len();
+    let batch_call = match compile_batch(normalized_steps) {
         Ok(call) => call,
         Err(reason) => return L3BatchPreScan::Blocked { reason },
     };
 
-    let step_count = plan.steps.len();
     let summary = redact_and_sanitize_summary(plan.summary.as_deref(), step_count);
 
     if let Some(category) = confirm_category {
         // Never fall back to unrelated `Allow` step labels when a confirmation-requiring
         // step had no `TargetUiContext` (e.g., `desktop_act` click or `fs_write(overwrite)`),
         // because `safety::evaluate_recursive` applies the batch `ui_ctx` to every step.
-        let ui_ctx =
-            if any_unverified_confirm || (confirm_labels.is_empty() && confirm_nearby.is_empty()) {
-                None
-            } else {
-                Some(TargetUiContext {
-                    control_label: (!confirm_labels.is_empty()).then(|| confirm_labels.join(" | ")),
-                    nearby_text: (!confirm_nearby.is_empty()).then(|| confirm_nearby.join(" | ")),
-                    ..Default::default()
-                })
-            };
+        let ui_ctx = if any_unverified_confirm
+            || (confirm_labels.is_empty() && confirm_nearby.is_empty() && confirm_roles.is_empty())
+        {
+            None
+        } else {
+            Some(TargetUiContext {
+                control_label: (!confirm_labels.is_empty()).then(|| confirm_labels.join(" | ")),
+                nearby_text: (!confirm_nearby.is_empty()).then(|| confirm_nearby.join(" | ")),
+                control_role: (!confirm_roles.is_empty()).then(|| confirm_roles.join(" | ")),
+            })
+        };
         return L3BatchPreScan::RequireConfirmation {
             batch_call,
             step_count,
@@ -388,13 +465,13 @@ pub fn compile_verified_l3_batch(
         };
     }
 
-    let ui_ctx = if grounded_labels.is_empty() {
+    let ui_ctx = if grounded_labels.is_empty() && grounded_roles.is_empty() {
         None
     } else {
         Some(TargetUiContext {
-            control_label: Some(grounded_labels.join(" | ")),
+            control_label: (!grounded_labels.is_empty()).then(|| grounded_labels.join(" | ")),
             nearby_text: None,
-            ..Default::default()
+            control_role: (!grounded_roles.is_empty()).then(|| grounded_roles.join(" | ")),
         })
     };
 
