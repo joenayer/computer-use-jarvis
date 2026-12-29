@@ -780,7 +780,7 @@ pub(crate) fn looks_like_unquoted_compound_step(raw: &str) -> bool {
             let tail_clean = tail.trim_end_matches(['.', '!', '?', ',', ';']);
             if COMPOUND_STEP_VERBS.iter().any(|verb| {
                 tail.strip_prefix(verb)
-                    .is_some_and(|rest| rest.starts_with(' '))
+                    .is_some_and(|rest| rest.starts_with([' ', ',', ';']))
             }) || COMPOUND_TRAILING_VERBS.contains(&tail_clean)
             {
                 return true;

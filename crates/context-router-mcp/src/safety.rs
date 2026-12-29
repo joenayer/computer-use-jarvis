@@ -141,6 +141,56 @@ pub fn compute_action_fingerprint(call: &McpToolCall, ui_ctx: Option<&TargetUiCo
     compute_origin_bound_fingerprint(call, ui_ctx, None, None, None)
 }
 
+fn canonicalize_fingerprint_arguments(tool: &str, arguments: &Value, depth: usize) -> Value {
+    let Value::Object(map) = arguments else {
+        return arguments.clone();
+    };
+    let mut canonical = map.clone();
+    if let Some(Value::String(action)) = canonical.get("action") {
+        canonical.insert(
+            "action".to_string(),
+            Value::String(action.trim().to_ascii_lowercase()),
+        );
+    }
+    if tool == "batch"
+        && depth < MAX_BATCH_DEPTH
+        && let Some(Value::Array(steps)) = canonical.get("steps")
+    {
+        let canonical_steps: Vec<Value> = steps
+            .iter()
+            .map(|step| {
+                let Value::Object(step_map) = step else {
+                    return step.clone();
+                };
+                let mut next_step = step_map.clone();
+                let step_tool = next_step
+                    .get("tool")
+                    .and_then(Value::as_str)
+                    .map(|t| t.trim().to_ascii_lowercase());
+                if let Some(ref normalized_step_tool) = step_tool {
+                    next_step.insert(
+                        "tool".to_string(),
+                        Value::String(normalized_step_tool.clone()),
+                    );
+                    if let Some(step_args) = next_step.get("arguments") {
+                        next_step.insert(
+                            "arguments".to_string(),
+                            canonicalize_fingerprint_arguments(
+                                normalized_step_tool,
+                                step_args,
+                                depth + 1,
+                            ),
+                        );
+                    }
+                }
+                Value::Object(next_step)
+            })
+            .collect();
+        canonical.insert("steps".to_string(), Value::Array(canonical_steps));
+    }
+    Value::Object(canonical)
+}
+
 /// Compute an unambiguous canonical JSON array fingerprint also bound to
 /// foreground window, tab ID, and URL origin.
 #[must_use]
@@ -151,13 +201,15 @@ pub fn compute_origin_bound_fingerprint(
     active_tab_id: Option<&str>,
     url: Option<&str>,
 ) -> String {
+    let tool = call.tool.trim().to_ascii_lowercase();
+    let arguments = canonicalize_fingerprint_arguments(&tool, &call.arguments, 0);
     let label = ui_ctx
         .and_then(|c| c.control_label.as_deref())
         .map(str::trim);
     let nearby = ui_ctx.and_then(|c| c.nearby_text.as_deref()).map(str::trim);
     serde_json::to_string(&json!([
-        call.tool,
-        call.arguments,
+        tool,
+        arguments,
         label,
         nearby,
         active_window,
@@ -405,8 +457,13 @@ const SENSITIVE_TEXT_FIELD_PHRASES: &[&str] = &[
     "pass phrase",
 ];
 
+fn is_ui_act_tool(call: &McpToolCall) -> bool {
+    let tool = call.tool.trim();
+    tool.eq_ignore_ascii_case("browser_act") || tool.eq_ignore_ascii_case("desktop_act")
+}
+
 fn is_text_entry_ui_action(call: &McpToolCall) -> bool {
-    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+    if !is_ui_act_tool(call) {
         return false;
     }
     let action = call
@@ -414,8 +471,23 @@ fn is_text_entry_ui_action(call: &McpToolCall) -> bool {
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     matches!(action.as_str(), "fill" | "type" | "select")
+}
+
+fn is_navigate_ui_action(call: &McpToolCall) -> bool {
+    if !is_ui_act_tool(call) {
+        return false;
+    }
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    action == "navigate"
 }
 
 fn split_sensitive_tokens(text: &str) -> Vec<String> {
@@ -468,7 +540,7 @@ fn detect_sensitive_text_field(text: &str) -> Option<&'static str> {
 }
 
 fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
-    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+    if !is_ui_act_tool(call) {
         return false;
     }
     let action = call
@@ -497,7 +569,7 @@ fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
 }
 
 fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
-    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+    if !is_ui_act_tool(call) {
         return false;
     }
     let action = call
@@ -505,6 +577,7 @@ fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     matches!(
         action.as_str(),
@@ -534,7 +607,54 @@ fn evaluate_recursive(
         };
     }
 
-    if call.tool == "batch" {
+    let tool = call.tool.trim().to_ascii_lowercase();
+
+    if tool == "browser_eval" {
+        return SafetyVerdict::Block {
+            reason: "browser_eval is blocked from voice execution".to_string(),
+        };
+    }
+
+    if tool == "browser_tabs"
+        && let Some(url_val) = call.arguments.get("url")
+    {
+        let Some(url) = url_val.as_str() else {
+            return SafetyVerdict::Block {
+                reason: "browser_tabs url must be a valid string".to_string(),
+            };
+        };
+        if let Err(err) = crate::url_resolver::validate_safe_url(url) {
+            return SafetyVerdict::Block {
+                reason: format!("unsafe browser_tabs url blocked: {err}"),
+            };
+        }
+    }
+
+    if tool == "browser_inspect" {
+        let action = call
+            .arguments
+            .get("action")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        let explicit_fetch = call.arguments.get("fetch_url");
+        if action == "fetch_url" || explicit_fetch.is_some() {
+            let url_val = explicit_fetch.or_else(|| call.arguments.get("url"));
+            let Some(url) = url_val.and_then(Value::as_str) else {
+                return SafetyVerdict::Block {
+                    reason: "browser_inspect(fetch_url) missing required url string".to_string(),
+                };
+            };
+            if let Err(err) = crate::url_resolver::validate_safe_url(url) {
+                return SafetyVerdict::Block {
+                    reason: format!("unsafe browser_inspect url blocked: {err}"),
+                };
+            }
+        }
+    }
+
+    if tool == "batch" {
         let Some(steps) = call.arguments.get("steps").and_then(Value::as_array) else {
             return SafetyVerdict::Block {
                 reason: "malformed batch payload: missing steps array".to_string(),
@@ -573,13 +693,18 @@ fn evaluate_recursive(
         return SafetyVerdict::Allow;
     }
 
-    if call.tool == "shell_exec" {
-        let cmd = call
-            .arguments
-            .get("command")
-            .and_then(Value::as_str)
-            .map(normalize_shell_whitespace)
-            .unwrap_or_default();
+    if tool == "shell_exec" {
+        let Some(raw_cmd) = call.arguments.get("command").and_then(Value::as_str) else {
+            return SafetyVerdict::Block {
+                reason: "shell_exec missing required command string".to_string(),
+            };
+        };
+        let cmd = normalize_shell_whitespace(raw_cmd);
+        if cmd.is_empty() {
+            return SafetyVerdict::Block {
+                reason: "shell_exec command must not be empty".to_string(),
+            };
+        }
         for pat in BLOCKED_SHELL_PATTERNS {
             if cmd.contains(pat) {
                 return SafetyVerdict::Block {
@@ -589,12 +714,13 @@ fn evaluate_recursive(
         }
     }
 
-    if call.tool == "fs_write" {
+    if tool == "fs_write" {
         let action = call
             .arguments
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("")
+            .trim()
             .to_ascii_lowercase();
         if matches!(action.as_str(), "delete" | "unlink" | "truncate") {
             return SafetyVerdict::Block {
@@ -611,7 +737,20 @@ fn evaluate_recursive(
         }
     }
 
-    if matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+    if matches!(tool.as_str(), "browser_act" | "desktop_act") {
+        if is_navigate_ui_action(call) {
+            let Some(url) = call.arguments.get("url").and_then(Value::as_str) else {
+                return SafetyVerdict::Block {
+                    reason: format!("{tool}(navigate) missing required url string"),
+                };
+            };
+            if let Err(err) = crate::url_resolver::validate_safe_url(url) {
+                return SafetyVerdict::Block {
+                    reason: format!("unsafe navigate url blocked: {err}"),
+                };
+            }
+            return SafetyVerdict::Allow;
+        }
         let label = ui_ctx
             .and_then(|c| c.control_label.as_deref())
             .map(str::trim)
