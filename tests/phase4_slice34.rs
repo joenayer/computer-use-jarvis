@@ -696,5 +696,180 @@ fn binary_cli_enforces_absolute_floor_peak_drawdown_and_latest_transport_gates()
         "stderr: {peak_stderr}"
     );
 
+    // Binary CLI --max-peak-pass-all-drop fails on 25pp drawdown with limit 10 and passes with limit 25
+    let peak_all_fail = Command::new(bin)
+        .args([
+            "--bench-trend",
+            r1.to_str().unwrap(),
+            f_peak.to_str().unwrap(),
+            f_mid.to_str().unwrap(),
+            "--max-peak-pass-all-drop",
+            "10",
+        ])
+        .output()
+        .expect("run peak pass-all drawdown fail");
+    assert!(
+        !peak_all_fail.status.success(),
+        "expected peak Pass^2 drawdown failure"
+    );
+    let peak_all_stderr = String::from_utf8_lossy(&peak_all_fail.stderr);
+    assert!(
+        peak_all_stderr.contains("peak Pass^2 drawdown"),
+        "stderr: {peak_all_stderr}"
+    );
+    let peak_all_pass = Command::new(bin)
+        .args([
+            "--bench-trend",
+            r1.to_str().unwrap(),
+            f_peak.to_str().unwrap(),
+            f_mid.to_str().unwrap(),
+            "--max-peak-pass-all-drop",
+            "25",
+        ])
+        .output()
+        .expect("run peak pass-all drawdown pass");
+    assert!(
+        peak_all_pass.status.success(),
+        "expected peak Pass^2 drawdown pass, stderr: {}",
+        String::from_utf8_lossy(&peak_all_pass.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_suite_additions_eps_boundaries_and_non_finite_points_fail_closed() {
+    let dir = unique_temp_dir("suite-eps-nan");
+
+    // 1. Single-suite LiveBenchReport: added_tasks emits bare task IDs and added_suites is empty
+    let s1 = make_suite_report(
+        "single",
+        vec![make_task("t1", BenchCategory::Work, true, true, 100, 10)],
+        100,
+        100,
+        0,
+    );
+    let s2 = make_suite_report(
+        "single",
+        vec![
+            make_task("t1", BenchCategory::Work, true, true, 100, 10),
+            make_task("t2", BenchCategory::Safety, true, true, 100, 10),
+        ],
+        100,
+        100,
+        0,
+    );
+    let sf1 = dir.join("s1.json");
+    let sf2 = dir.join("s2.json");
+    fs::write(&sf1, serde_json::to_string_pretty(&s1).unwrap()).unwrap();
+    fs::write(&sf2, serde_json::to_string_pretty(&s2).unwrap()).unwrap();
+    let suite_report =
+        analyze_bench_trend_files(&[sf1.as_path(), sf2.as_path()]).expect("suite trend");
+    assert!(suite_report.added_suites.is_empty());
+    assert_eq!(suite_report.added_categories, vec!["Safety"]);
+    assert_eq!(suite_report.added_tasks, vec!["t2"]);
+
+    // 2. TREND_FLOAT_EPS (1e-6) boundary checks for all 4 floor & peak gates
+    let eps_report = BenchTrendReport {
+        artifact_kind: TrendArtifactKind::Pack,
+        run_count: 3,
+        trials: 2,
+        points: vec![
+            BenchTrendPoint {
+                index: 0,
+                label: "r1".to_string(),
+                total_tasks: 4,
+                pass_at_1_pct: 50.0,
+                pass_all_pct: 50.0,
+                p50_latency_us: 100,
+                p95_latency_us: 100,
+                total_vision_tokens: 40,
+                total_transport_errors: 0,
+            },
+            BenchTrendPoint {
+                index: 1,
+                label: "r2".to_string(),
+                total_tasks: 4,
+                pass_at_1_pct: 90.0,
+                pass_all_pct: 90.0,
+                p50_latency_us: 100,
+                p95_latency_us: 100,
+                total_vision_tokens: 40,
+                total_transport_errors: 0,
+            },
+            BenchTrendPoint {
+                index: 2,
+                label: "r3".to_string(),
+                total_tasks: 4,
+                pass_at_1_pct: 80.0 - 5e-7,
+                pass_all_pct: 80.0 - 5e-7,
+                p50_latency_us: 100,
+                p95_latency_us: 100,
+                total_vision_tokens: 40,
+                total_transport_errors: 0,
+            },
+        ],
+        pass_at_1_delta_pp: 30.0,
+        pass_all_delta_pp: 30.0,
+        p50_latency_delta_us: 0,
+        p95_latency_delta_us: 0,
+        vision_tokens_delta: 0,
+        transport_errors_delta: 0,
+        min_pass_at_1_pct: 50.0,
+        max_pass_at_1_pct: 90.0,
+        min_p95_latency_us: 100,
+        max_p95_latency_us: 100,
+        peak_pass_at_1_drop_pp: 10.0 + 5e-7,
+        peak_pass_all_drop_pp: 10.0 + 5e-7,
+        flaky_tasks: Vec::new(),
+        category_trends: Vec::new(),
+        suite_trends: Vec::new(),
+        removed_suites: Vec::new(),
+        removed_categories: Vec::new(),
+        removed_tasks: Vec::new(),
+        added_suites: Vec::new(),
+        added_categories: Vec::new(),
+        added_tasks: Vec::new(),
+    };
+    let eps_gates = TrendGateThresholds {
+        min_latest_pass_at_1_pct: Some(80.0),
+        min_latest_pass_all_pct: Some(80.0),
+        max_peak_pass_at_1_drop_pp: Some(10.0),
+        max_peak_pass_all_drop_pp: Some(10.0),
+        ..Default::default()
+    };
+    assert!(
+        evaluate_bench_trend_gates(&eps_report, &eps_gates)
+            .expect("within eps")
+            .is_empty()
+    );
+
+    let mut beyond_eps = eps_report.clone();
+    beyond_eps.points[2].pass_at_1_pct = 80.0 - 2e-6;
+    beyond_eps.points[2].pass_all_pct = 80.0 - 2e-6;
+    let beyond_v = evaluate_bench_trend_gates(&beyond_eps, &eps_gates).expect("beyond eps");
+    assert_eq!(
+        beyond_v.len(),
+        4,
+        "expected 4 eps breaches, got {beyond_v:?}"
+    );
+
+    // 3. Non-finite pass percentages in report.points fail closed with Err
+    for bad_val in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut bad_latest = eps_report.clone();
+        bad_latest.points[2].pass_at_1_pct = bad_val;
+        assert!(
+            evaluate_bench_trend_gates(&bad_latest, &eps_gates).is_err(),
+            "expected fail-closed Err for latest pass_at_1_pct={bad_val}"
+        );
+
+        let mut bad_mid = eps_report.clone();
+        bad_mid.points[1].pass_all_pct = bad_val;
+        assert!(
+            evaluate_bench_trend_gates(&bad_mid, &eps_gates).is_err(),
+            "expected fail-closed Err for mid pass_all_pct={bad_val}"
+        );
+    }
+
     let _ = fs::remove_dir_all(&dir);
 }

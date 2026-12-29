@@ -378,6 +378,13 @@ pub fn evaluate_bench_trend_gates(
             "trend report must contain at least 2 points".to_string(),
         ));
     }
+    for (idx, p) in report.points.iter().enumerate() {
+        if !p.pass_at_1_pct.is_finite() || !p.pass_all_pct.is_finite() {
+            return Err(BenchDiffError::IncompatibleReports(format!(
+                "trend report point[{idx}] contains non-finite pass percentage"
+            )));
+        }
+    }
     let mut violations = Vec::new();
     if let Some(limit) = gates.max_flaky_tasks
         && report.flaky_tasks.len() > limit
@@ -618,43 +625,33 @@ pub fn evaluate_bench_trend_gates(
             report.removed_tasks.len()
         ));
     }
-    if let Some(last) = report.points.last() {
-        if let Some(min_p1) = gates.min_latest_pass_at_1_pct
-            && last.pass_at_1_pct + TREND_FLOAT_EPS < min_p1
-        {
-            violations.push(format!(
-                "latest Pass@1 {:.1}% fell below minimum floor {:.1}%",
-                last.pass_at_1_pct, min_p1
-            ));
-        }
-        if let Some(min_all) = gates.min_latest_pass_all_pct
-            && last.pass_all_pct + TREND_FLOAT_EPS < min_all
-        {
-            violations.push(format!(
-                "latest Pass^{} {:.1}% fell below minimum floor {:.1}%",
-                report.trials, last.pass_all_pct, min_all
-            ));
-        }
-        if let Some(max_err) = gates.max_latest_transport_errors
-            && last.total_transport_errors > max_err
-        {
-            violations.push(format!(
-                "latest transport errors {} exceeded max {}",
-                last.total_transport_errors, max_err
-            ));
-        }
+    let last = &report.points[report.points.len() - 1];
+    if let Some(min_p1) = gates.min_latest_pass_at_1_pct
+        && last.pass_at_1_pct + TREND_FLOAT_EPS < min_p1
+    {
+        violations.push(format!(
+            "latest Pass@1 {:.1}% fell below minimum floor {:.1}%",
+            last.pass_at_1_pct, min_p1
+        ));
+    }
+    if let Some(min_all) = gates.min_latest_pass_all_pct
+        && last.pass_all_pct + TREND_FLOAT_EPS < min_all
+    {
+        violations.push(format!(
+            "latest Pass^{} {:.1}% fell below minimum floor {:.1}%",
+            report.trials, last.pass_all_pct, min_all
+        ));
+    }
+    if let Some(max_err) = gates.max_latest_transport_errors
+        && last.total_transport_errors > max_err
+    {
+        violations.push(format!(
+            "latest transport errors {} exceeded max {}",
+            last.total_transport_errors, max_err
+        ));
     }
     if let Some(max_peak_p1) = gates.max_peak_pass_at_1_drop_pp {
-        let peak_drop = if let Some(last) = report.points.last() {
-            let peak = report
-                .points
-                .iter()
-                .map(|p| p.pass_at_1_pct)
-                .fold(last.pass_at_1_pct, f64::max);
-            (peak - last.pass_at_1_pct).max(0.0)
-        } else {
-            report.peak_pass_at_1_drop_pp.max(0.0)
-        };
+        let peak_drop = peak_drawdown_for(&report.points, |p| p.pass_at_1_pct);
         if peak_drop > max_peak_p1 + TREND_FLOAT_EPS {
             violations.push(format!(
                 "peak Pass@1 drawdown {:.1}pp exceeded max {:.1}pp",
@@ -663,16 +660,7 @@ pub fn evaluate_bench_trend_gates(
         }
     }
     if let Some(max_peak_all) = gates.max_peak_pass_all_drop_pp {
-        let peak_drop = if let Some(last) = report.points.last() {
-            let peak = report
-                .points
-                .iter()
-                .map(|p| p.pass_all_pct)
-                .fold(last.pass_all_pct, f64::max);
-            (peak - last.pass_all_pct).max(0.0)
-        } else {
-            report.peak_pass_all_drop_pp.max(0.0)
-        };
+        let peak_drop = peak_drawdown_for(&report.points, |p| p.pass_all_pct);
         if peak_drop > max_peak_all + TREND_FLOAT_EPS {
             violations.push(format!(
                 "peak Pass^{} drawdown {:.1}pp exceeded max {:.1}pp",
@@ -681,6 +669,15 @@ pub fn evaluate_bench_trend_gates(
         }
     }
     Ok(violations)
+}
+
+fn peak_drawdown_for(points: &[BenchTrendPoint], metric: impl Fn(&BenchTrendPoint) -> f64) -> f64 {
+    let Some(last) = points.last() else {
+        return 0.0;
+    };
+    let latest = metric(last);
+    let peak = points.iter().map(&metric).fold(latest, f64::max);
+    (peak - latest).max(0.0)
 }
 
 fn format_sanitized_preview(items: &[String], max_shown: usize) -> String {
