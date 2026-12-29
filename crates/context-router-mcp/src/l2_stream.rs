@@ -32,9 +32,10 @@ c <ref> | dc <ref> | rc <ref> | h <ref> | sv <ref> | clr <ref> | t <ref> \"<text
 fn is_invisible_tag_char(ch: char) -> bool {
     matches!(
         ch,
-        '\0' | '\x01'..='\x08'
+        '\x00'..='\x08'
             | '\x0E'..='\x1F'
             | '\x7F'
+            | '\u{0080}'..='\u{009F}'
             | '\u{200B}'
             | '\u{200C}'
             | '\u{200D}'

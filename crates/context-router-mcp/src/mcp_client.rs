@@ -3,6 +3,7 @@
 //! gating, and pre-action focus/idempotency verification.
 
 use crate::config::McpEndpointConfig;
+use crate::live_common::validate_bearer_api_key;
 use crate::safety::{
     ConfirmationChallenge, ConfirmationGate, SafetyVerdict, TargetUiContext,
     compute_action_fingerprint, compute_origin_bound_fingerprint, evaluate_tool_call,
@@ -134,26 +135,7 @@ impl fmt::Debug for RmcpConnectOptions {
 }
 
 fn validate_bearer_token(raw: &str) -> Result<String, McpError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(McpError::InvalidArguments(
-            "MCP auth token must not be empty".to_string(),
-        ));
-    }
-    if trimmed
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
-    {
-        return Err(McpError::InvalidArguments(
-            "MCP auth token must omit the `Bearer ` prefix".to_string(),
-        ));
-    }
-    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(McpError::InvalidArguments(
-            "MCP auth token contains forbidden whitespace or control characters".to_string(),
-        ));
-    }
-    Ok(trimmed.to_string())
+    validate_bearer_api_key("MCP", raw).map_err(McpError::InvalidArguments)
 }
 
 /// Build a hardened `reqwest::Client` with DNS-pinned connect-time addresses,
@@ -164,6 +146,16 @@ pub fn build_pinned_http_client(
     connect_timeout: Duration,
     read_timeout: Duration,
 ) -> Result<reqwest::Client, McpError> {
+    if connect_timeout.is_zero() {
+        return Err(McpError::InvalidArguments(
+            "connect_timeout must be > 0".to_string(),
+        ));
+    }
+    if read_timeout.is_zero() {
+        return Err(McpError::InvalidArguments(
+            "read_timeout must be > 0".to_string(),
+        ));
+    }
     reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_proxy()
@@ -195,7 +187,22 @@ impl RmcpStreamableClient {
         uri: impl Into<String>,
         options: RmcpConnectOptions,
     ) -> Result<Self, McpError> {
-        let uri_str = uri.into();
+        let uri_str = uri.into().trim().to_string();
+        if uri_str.is_empty() {
+            return Err(McpError::InvalidArguments(
+                "MCP endpoint URL must not be empty".to_string(),
+            ));
+        }
+        if options.connect_timeout.is_zero() {
+            return Err(McpError::InvalidArguments(
+                "connect_timeout must be > 0".to_string(),
+            ));
+        }
+        if options.request_timeout.is_zero() {
+            return Err(McpError::InvalidArguments(
+                "request_timeout must be > 0".to_string(),
+            ));
+        }
         let validated_token = match options.auth_token.as_deref() {
             Some(raw) if !raw.trim().is_empty() => Some(validate_bearer_token(raw)?),
             _ => None,

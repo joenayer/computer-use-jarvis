@@ -32,6 +32,8 @@ pub(crate) fn validate_bearer_api_key(layer: &str, raw: &str) -> Result<String, 
     Ok(trimmed.to_string())
 }
 
+/// Poll `abort_signal` every 20 ms until triggered; paired with `biased;` in `tokio::select!`
+/// so an already-triggered signal resolves immediately without sleeping.
 pub(crate) async fn wait_for_abort(abort_signal: &AbortSignal) {
     while !abort_signal.is_aborted() {
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -54,7 +56,7 @@ pub(crate) fn remaining_budget(
 /// Read and sanitize the first chunk of a non-2xx HTTP error body while honoring
 /// `abort_signal`, the overall `deadline`, and `read_timeout.min(MAX_ERROR_BODY_READ_TIMEOUT)`.
 ///
-/// Returns `Err(())` if `abort_signal` fired while reading the error body.
+/// Returns `None` if `abort_signal` fired before or while reading the error body.
 pub(crate) async fn read_http_error_snippet(
     response: &mut reqwest::Response,
     deadline: tokio::time::Instant,
@@ -62,27 +64,32 @@ pub(crate) async fn read_http_error_snippet(
     custom_mask_patterns: &[&str],
     api_key: Option<&str>,
     abort_signal: &AbortSignal,
-) -> Result<String, ()> {
+) -> Option<String> {
+    if abort_signal.is_aborted() {
+        return None;
+    }
     let mut err_snippet = String::new();
     let max_err_timeout = read_timeout.min(MAX_ERROR_BODY_READ_TIMEOUT);
     if let Some(err_budget) = remaining_budget(deadline, max_err_timeout) {
         let err_chunk = tokio::select! {
             biased;
-            () = wait_for_abort(abort_signal) => return Err(()),
+            () = wait_for_abort(abort_signal) => return None,
             res = tokio::time::timeout(err_budget, response.chunk()) => res.ok(),
         };
         if let Some(Ok(Some(chunk))) = err_chunk {
             err_snippet = sanitize_error_snippet(&chunk, custom_mask_patterns, api_key);
         }
     }
-    Ok(err_snippet)
+    Some(err_snippet)
 }
 
 /// Sanitize and redact an upstream HTTP error body snippet.
 ///
-/// Redacts built-in secret patterns, caller `custom_mask_patterns`, and any
-/// literal occurrence of the caller's `api_key` before truncating cleanly on a
-/// UTF-8 character boundary to [`MAX_ERROR_SNIPPET_CHARS`] characters.
+/// Scans at most the first [`MAX_ERROR_SNIPPET_SCAN_BYTES`] (2048) raw bytes to
+/// bound CPU/memory on adversarial error bodies, redacts built-in secret patterns,
+/// caller `custom_mask_patterns`, and any literal occurrence of the caller's
+/// `api_key`, then truncates cleanly on a UTF-8 character boundary to
+/// [`MAX_ERROR_SNIPPET_CHARS`] characters.
 pub(crate) fn sanitize_error_snippet(
     raw: &[u8],
     custom_mask_patterns: &[&str],
