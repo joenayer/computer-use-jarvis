@@ -812,7 +812,7 @@ fn score_search_control(control: &VisibleControl) -> u8 {
 }
 
 fn ground_select_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
-    let trimmed = utterance.trim().trim_end_matches(['.', '?']).trim();
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
     let lower = trimmed.to_lowercase();
     if is_negated_utterance(&lower) {
         return None;

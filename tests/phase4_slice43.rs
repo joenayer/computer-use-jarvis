@@ -220,7 +220,15 @@ fn l2_ril_opcodes_cover_hover_scroll_into_view_clear_and_select() {
     assert_eq!(clear.tool, "browser_act");
     assert_eq!(clear.arguments["action"], "fill");
     assert_eq!(clear.arguments["index"], 7);
-    assert_eq!(clear.arguments["value"], "");
+    assert_eq!(clear.arguments["text"], "");
+    assert!(clear.arguments.get("value").is_none());
+
+    let fill = compile_ril("t 7 \"ada@example.com\"").expect("fill compiles");
+    assert_eq!(fill.tool, "browser_act");
+    assert_eq!(fill.arguments["action"], "fill");
+    assert_eq!(fill.arguments["index"], 7);
+    assert_eq!(fill.arguments["text"], "ada@example.com");
+    assert!(fill.arguments.get("value").is_none());
 
     let select = compile_ril("sel 9 \"Canada\"").expect("select compiles");
     assert_eq!(select.tool, "browser_act");
@@ -228,12 +236,39 @@ fn l2_ril_opcodes_cover_hover_scroll_into_view_clear_and_select() {
     assert_eq!(select.arguments["index"], 9);
     assert_eq!(select.arguments["value"], "Canada");
 
+    // Tab and multi-space delimiters must compile identically.
+    assert_eq!(compile_ril("h\t12").expect("tab hover"), hover);
+    assert_eq!(compile_ril("h   12").expect("multi-space hover"), hover);
+    assert_eq!(compile_ril("sv\t15").expect("tab sv"), scroll_iv);
+    assert_eq!(compile_ril("clr\t7").expect("tab clr"), clear);
+    assert_eq!(
+        compile_ril("t\t7\t\"ada@example.com\"").expect("tab t"),
+        fill
+    );
+    assert_eq!(
+        compile_ril("t 7\t\"ada@example.com\"").expect("mixed tab t"),
+        fill
+    );
+    assert_eq!(compile_ril("sel\t9\t\"Canada\"").expect("tab sel"), select);
+    assert_eq!(
+        compile_ril("sel 9\t\"Canada\"").expect("mixed tab sel"),
+        select
+    );
+
+    // Escaped quotes inside `sel` value compile cleanly.
+    let escaped = compile_ril(r#"sel 9 "Say \"hi\"""#).expect("escaped sel compiles");
+    assert_eq!(escaped.arguments["value"], r#"Say "hi""#);
+
     // Malformed opcodes must fail closed.
     assert!(compile_ril("h nope").is_err());
+    assert!(compile_ril("h 12 extra").is_err());
+    assert!(compile_ril("h 4294967296").is_err());
     assert!(compile_ril("sv -1").is_err());
     assert!(compile_ril("clr").is_err());
+    assert!(compile_ril("clr 7 extra").is_err());
     assert!(compile_ril("sel 9 \"\"").is_err());
     assert!(compile_ril("sel 9 \"   \"").is_err());
+    assert!(compile_ril("sel 9 \"\\t\\n\"").is_err());
     assert!(compile_ril("sel 9 unterminated").is_err());
     assert!(compile_ril("sel 9 \"Canada\" extra").is_err());
 
@@ -282,7 +317,8 @@ fn l2_stream_accumulator_gates_new_ril_opcodes_with_ui_context_and_safety() {
         L2StreamEvent::CompiledCall { call, .. } => {
             assert_eq!(call.arguments["action"], "fill");
             assert_eq!(call.arguments["index"], 11);
-            assert_eq!(call.arguments["value"], "");
+            assert_eq!(call.arguments["text"], "");
+            assert!(call.arguments.get("value").is_none());
         }
         other => panic!("expected CompiledCall for clr 11, got {other:?}"),
     }
@@ -308,4 +344,120 @@ fn l2_stream_accumulator_gates_new_ril_opcodes_with_ui_context_and_safety() {
         }
         other => panic!("expected RequireConfirmation(UnverifiedTarget) for sel 99, got {other:?}"),
     }
+}
+
+#[test]
+fn round2_edge_cases_leadin_fixed_point_unicode_punctuation_and_l1_l2_fill_parity() {
+    let snapshot = r#"
+[1] button "Save"
+[2] button "Delete"
+[5] button "Settings"
+[6] combobox "Country"
+[7] textbox "Email"
+[8] checkbox "Dark Mode"
+[11] textbox "Notes"
+"#;
+    let controls = parse_snapshot_controls(snapshot);
+    let policy = StreamingPolicy::default();
+
+    // Mid-phrase punctuation, tabs, em-dash, semicolon, and Unicode right after lead-ins.
+    assert_eq!(
+        strip_voice_lead_in("hey, jarvis, scroll down"),
+        "scroll down"
+    );
+    assert_eq!(
+        strip_voice_lead_in("ok, jarvis: open github"),
+        "open github"
+    );
+    assert_eq!(
+        strip_voice_lead_in("can you, please, open github?"),
+        "open github?"
+    );
+    assert_eq!(
+        strip_voice_lead_in("hey\tjarvis,\tscroll down"),
+        "scroll down"
+    );
+    assert_eq!(strip_voice_lead_in("jarvis—click Save"), "click Save");
+    assert_eq!(strip_voice_lead_in("ok jarvis; click Save"), "click Save");
+    assert_eq!(strip_voice_lead_in("jarvis, café"), "café");
+    assert_eq!(contains_barge_in("hey jarvis, 停止"), Some("停止"));
+    assert_eq!(contains_barge_in("please стоп"), Some("стоп"));
+
+    // Fixed-point lead-in stripping (>6 chained fillers cannot bypass negation or routing).
+    let long_negated = "please please please please please please please don't click Delete";
+    assert_eq!(strip_voice_lead_in(long_negated), "don't click Delete");
+    assert!(matches!(
+        policy.evaluate(
+            &TranscriptChunk {
+                text: long_negated.to_string(),
+                is_final: true,
+                stability_ms: 400,
+            },
+            &controls,
+        ),
+        StreamingDecision::Abort { .. }
+    ));
+
+    // Dangling partial with lead-in holds until final.
+    assert!(matches!(
+        policy.evaluate(
+            &TranscriptChunk {
+                text: "hey jarvis, click on".to_string(),
+                is_final: false,
+                stability_ms: 400,
+            },
+            &controls,
+        ),
+        StreamingDecision::HoldUntilFinal { .. }
+    ));
+
+    // Bare lead-ins fail cleanly across all entry points.
+    assert_eq!(contains_barge_in("hey jarvis"), None);
+    assert_eq!(match_reflex("hey jarvis"), None);
+    assert_eq!(resolve_voice_url("hey jarvis", None), Ok(None));
+    assert_eq!(
+        ground_voice_command("hey jarvis", &controls),
+        GroundingResult::NoMatch
+    );
+
+    // Trailing `!` on select and `?` on hover/clear/scroll_to/toggle.
+    match ground_voice_command("please select Canada from Country!", &controls) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["action"], "select");
+            assert_eq!(action.tool_call.arguments["index"], 6);
+            assert_eq!(action.tool_call.arguments["value"], "Canada");
+        }
+        other => panic!("expected Grounded select with trailing `!`, got {other:?}"),
+    }
+    assert!(matches!(
+        ground_voice_command("could you hover Settings?", &controls),
+        GroundingResult::Grounded(a) if a.tool_call.arguments["action"] == "hover"
+    ));
+    assert!(matches!(
+        ground_voice_command("could you clear Notes?", &controls),
+        GroundingResult::Grounded(a) if a.tool_call.arguments["action"] == "fill" && a.tool_call.arguments["text"] == ""
+    ));
+    assert!(matches!(
+        ground_voice_command("could you scroll to Settings?", &controls),
+        GroundingResult::Grounded(a) if a.tool_call.arguments["action"] == "scroll_into_view"
+    ));
+    assert!(matches!(
+        ground_voice_command("could you check Dark Mode?", &controls),
+        GroundingResult::Grounded(a) if a.tool_call.arguments["action"] == "click" && a.tool_call.arguments["index"] == 8
+    ));
+
+    // L1 grounding and L2 RIL emit identical canonical `browser_act(fill)` payloads (`"text"`).
+    let l1_fill = match ground_voice_command("fill Email with ada@example.com", &controls) {
+        GroundingResult::Grounded(a) => a.tool_call,
+        other => panic!("expected L1 fill, got {other:?}"),
+    };
+    let l2_fill = compile_ril("t 7 \"ada@example.com\"").expect("L2 fill compiles");
+    assert_eq!(l1_fill, l2_fill);
+
+    let l1_clear = match ground_voice_command("clear Notes", &controls) {
+        GroundingResult::Grounded(a) => a.tool_call,
+        other => panic!("expected L1 clear, got {other:?}"),
+    };
+    let l2_clear = compile_ril("clr 11").expect("L2 clear compiles");
+    assert_eq!(l1_clear, l2_clear);
 }

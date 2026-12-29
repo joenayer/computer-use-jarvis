@@ -175,8 +175,6 @@ const VOICE_LEAD_IN_PHRASES: &[&[&str]] = &[
     &["please"],
 ];
 
-const MAX_LEAD_IN_PASSES: usize = 6;
-
 fn is_lead_in_delimiter(c: char) -> bool {
     matches!(c, ',' | ':' | ';' | '!' | '?' | '.' | '—')
 }
@@ -185,7 +183,8 @@ fn strip_leading_phrase<'a>(input: &'a str, words: &[&str]) -> Option<&'a str> {
     let mut rest = input.trim_start();
     for (idx, word) in words.iter().enumerate() {
         if idx > 0 {
-            let trimmed = rest.trim_start();
+            let trimmed =
+                rest.trim_start_matches(|c: char| c.is_whitespace() || is_lead_in_delimiter(c));
             if trimmed.len() == rest.len() {
                 return None;
             }
@@ -199,7 +198,11 @@ fn strip_leading_phrase<'a>(input: &'a str, words: &[&str]) -> Option<&'a str> {
         }
         rest = &rest[word.len()..];
         if idx + 1 < words.len() {
-            if !rest.chars().next().is_some_and(char::is_whitespace) {
+            if !rest
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_whitespace() || is_lead_in_delimiter(c))
+            {
                 return None;
             }
         } else if let Some(next_ch) = rest.chars().next()
@@ -218,10 +221,12 @@ fn strip_leading_phrase<'a>(input: &'a str, words: &[&str]) -> Option<&'a str> {
 #[must_use]
 pub fn strip_voice_lead_in(raw: &str) -> &str {
     let mut current = raw.trim();
-    for _ in 0..MAX_LEAD_IN_PASSES {
+    loop {
         let mut matched = false;
         for phrase in VOICE_LEAD_IN_PHRASES {
-            if let Some(rest) = strip_leading_phrase(current, phrase) {
+            if let Some(rest) = strip_leading_phrase(current, phrase)
+                && rest.len() < current.len()
+            {
                 current = rest;
                 matched = true;
                 break;

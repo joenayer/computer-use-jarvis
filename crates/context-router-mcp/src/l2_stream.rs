@@ -206,7 +206,7 @@ impl SseRilAccumulator {
         };
         let probe_call = McpToolCall::new(
             "browser_act",
-            json!({ "action": "fill", "index": index, "value": partial_text }),
+            json!({ "action": "fill", "index": index, "text": partial_text }),
         );
         evaluate_tool_call(&probe_call, Some(&ui_ctx)) == SafetyVerdict::Allow
     }
