@@ -121,6 +121,60 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+r" }),
         ),
+        "hard refresh" | "hard reload" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+shift+r" }),
+        ),
+        "focus address bar" | "address bar" | "url bar" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+l" }),
+        ),
+        "open history" | "show history" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+h" }),
+        ),
+        "open downloads" | "show downloads" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+j" }),
+        ),
+        "bookmark page" | "bookmark this page" | "add bookmark" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+d" }),
+        ),
+        "fullscreen" | "full screen" | "toggle fullscreen" | "toggle full screen" => {
+            McpToolCall::new(
+                "browser_act",
+                json!({ "action": "press_key", "key": "f11" }),
+            )
+        }
+        "arrow up" | "up arrow" | "press up arrow" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "arrowup" }),
+        ),
+        "arrow down" | "down arrow" | "press down arrow" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "arrowdown" }),
+        ),
+        "arrow left" | "left arrow" | "press left arrow" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "arrowleft" }),
+        ),
+        "arrow right" | "right arrow" | "press right arrow" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "arrowright" }),
+        ),
+        "delete key" | "press delete key" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "delete" }),
+        ),
+        "home key" | "press home key" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "home" }),
+        ),
+        "end key" | "press end key" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "end" }),
+        ),
         "copy" => McpToolCall::new(
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+c" }),

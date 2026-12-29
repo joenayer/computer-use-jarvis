@@ -154,7 +154,7 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
             ))
         }
         "k" => {
-            if rest.is_empty() || rest.contains(' ') {
+            if rest.is_empty() || rest.chars().any(char::is_whitespace) {
                 return Err(format!("invalid key argument: {rest}"));
             }
             Ok(McpToolCall::new(
@@ -176,6 +176,9 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
                     .map_err(|_| format!("invalid scroll amount: {a}"))?,
                 None => 400,
             };
+            if let Some(extra) = parts.next() {
+                return Err(format!("unexpected trailing scroll argument: {extra}"));
+            }
             Ok(McpToolCall::new(
                 "browser_act",
                 json!({ "action": "scroll", "direction": dir, "amount": amount }),
@@ -196,7 +199,7 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
             ))
         }
         "b" => {
-            if rest.is_empty() || rest.contains(' ') {
+            if rest.is_empty() || rest.chars().any(char::is_whitespace) {
                 return Err(format!("invalid tab id: {rest}"));
             }
             Ok(McpToolCall::new(
@@ -212,10 +215,13 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
 /// Enables live typing before the closing quote arrives.
 #[must_use]
 pub fn compile_ril_stream_chunk(partial: &str) -> Option<(u32, String)> {
-    let rest = partial.trim_start().strip_prefix("t ")?;
-    let (ref_str, after_ref) = rest.split_once(' ')?;
+    let (op, rest) = split_first_ws(partial.trim_start())?;
+    if op != "t" {
+        return None;
+    }
+    let (ref_str, after_ref) = split_first_ws(rest)?;
     let index: u32 = ref_str.parse().ok()?;
-    let body = after_ref.trim_start().strip_prefix('"')?;
+    let body = after_ref.strip_prefix('"')?;
     let clean = body.strip_suffix('"').unwrap_or(body);
     if clean.is_empty() {
         return None;
