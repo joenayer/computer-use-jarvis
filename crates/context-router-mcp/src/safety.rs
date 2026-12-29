@@ -353,6 +353,69 @@ fn detect_irreversible_category(text: &str) -> Option<IrreversibleCategory> {
     best
 }
 
+const SENSITIVE_TEXT_FIELD_WORDS: &[&str] = &[
+    "password",
+    "passcode",
+    "passphrase",
+    "cvv",
+    "cvc",
+    "ssn",
+    "otp",
+    "2fa",
+    "pin",
+];
+
+const SENSITIVE_TEXT_FIELD_PHRASES: &[&str] = &[
+    "social security",
+    "credit card",
+    "card number",
+    "routing number",
+    "bank account",
+    "secret key",
+    "api key",
+    "private key",
+    "access token",
+    "seed phrase",
+    "recovery phrase",
+    "verification code",
+    "security code",
+];
+
+fn is_text_entry_ui_action(call: &McpToolCall) -> bool {
+    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+        return false;
+    }
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(action.as_str(), "fill" | "type")
+}
+
+fn detect_sensitive_text_field(text: &str) -> Option<&'static str> {
+    let normalized = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    for phrase in SENSITIVE_TEXT_FIELD_PHRASES {
+        if normalized.contains(phrase) {
+            return Some(phrase);
+        }
+    }
+    for token in normalized
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        if let Some(&matched) = SENSITIVE_TEXT_FIELD_WORDS.iter().find(|&&w| w == token) {
+            return Some(matched);
+        }
+    }
+    None
+}
+
 fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
     if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
         return false;
@@ -477,6 +540,18 @@ fn evaluate_recursive(
             .and_then(|c| c.nearby_text.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+
+        if is_text_entry_ui_action(call) {
+            for field in [label, nearby].into_iter().flatten() {
+                if let Some(term) = detect_sensitive_text_field(field) {
+                    return SafetyVerdict::Block {
+                        reason: format!(
+                            "voice text entry into sensitive field `{field}` (`{term}`) is blocked fail-closed"
+                        ),
+                    };
+                }
+            }
+        }
 
         let mut worst: Option<(IrreversibleCategory, &str)> = None;
         for field in [label, nearby].into_iter().flatten() {

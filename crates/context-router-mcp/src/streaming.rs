@@ -41,13 +41,19 @@ const UI_TARGETED_PREFIXES: &[&str] = &[
     "focus on ",
     "focus ",
     "hit ",
+    "type ",
+    "enter ",
+    "put ",
+    "fill ",
+    "set ",
+    "search ",
 ];
 
 const NEGATION_LEADERS: &[&str] = &["don't ", "dont ", "do not ", "never "];
 
 const DANGLING_TAIL_WORDS: &[&str] = &[
     "and", "then", "or", "but", "not", "don't", "dont", "except", "instead", "to", "the", "on",
-    "in",
+    "in", "into", "with", "for",
 ];
 
 /// Streaming transcript update emitted by `audio-stt`.
