@@ -30,6 +30,8 @@ const FILL_VALUE_FIRST_PREFIXES: &[&str] = &["type ", "enter ", "put "];
 const FILL_FIELD_WITH_PREFIXES: &[&str] = &["fill out ", "fill in ", "fill "];
 const FILL_FIELD_TO_PREFIXES: &[&str] = &["set "];
 const SEARCH_PREFIXES: &[&str] = &["search for ", "search "];
+const SELECT_PREFIXES: &[&str] = &["select ", "choose ", "pick "];
+const TOGGLE_PREFIXES: &[&str] = &["check ", "uncheck ", "toggle ", "enable ", "disable "];
 
 const FILLABLE_ROLES: &[&str] = &[
     "textbox",
@@ -45,7 +47,28 @@ const FILLABLE_ROLES: &[&str] = &[
     "password",
 ];
 
+const SELECTABLE_ROLES: &[&str] = &["combobox", "listbox", "select", "menu", "textbox"];
+
+const TOGGLE_ROLES: &[&str] = &[
+    "checkbox",
+    "switch",
+    "radio",
+    "menuitemcheckbox",
+    "menuitemradio",
+];
+
 const FIELD_SUFFIXES: &[&str] = &[" textbox", " field", " input", " box", " bar"];
+const SELECT_SUFFIXES: &[&str] = &[
+    " dropdown",
+    " listbox",
+    " combobox",
+    " select",
+    " menu",
+    " list",
+    " field",
+    " box",
+];
+const TOGGLE_SUFFIXES: &[&str] = &[" checkbox", " switch", " toggle", " radio", " option"];
 
 const SEARCH_LABEL_WORDS: &[&str] = &["search", "find", "query"];
 
@@ -197,7 +220,99 @@ fn is_negated_utterance(lower: &str) -> bool {
     NEGATION_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
-fn extract_target_query(utterance: &str) -> Option<String> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OrdinalSelector {
+    Index(usize),
+    Last,
+}
+
+const ORDINAL_PREFIXES: &[(&str, OrdinalSelector)] = &[
+    ("first ", OrdinalSelector::Index(0)),
+    ("1st ", OrdinalSelector::Index(0)),
+    ("second ", OrdinalSelector::Index(1)),
+    ("2nd ", OrdinalSelector::Index(1)),
+    ("third ", OrdinalSelector::Index(2)),
+    ("3rd ", OrdinalSelector::Index(2)),
+    ("fourth ", OrdinalSelector::Index(3)),
+    ("4th ", OrdinalSelector::Index(3)),
+    ("fifth ", OrdinalSelector::Index(4)),
+    ("5th ", OrdinalSelector::Index(4)),
+    ("last ", OrdinalSelector::Last),
+];
+
+fn strip_leading_ordinal(text: &str) -> (Option<OrdinalSelector>, &str) {
+    let trimmed = text.trim();
+    for (prefix, ord) in ORDINAL_PREFIXES {
+        if let Some(rest) = trimmed.strip_prefix(prefix) {
+            let rest = rest.trim();
+            if !rest.is_empty() {
+                return (Some(*ord), rest);
+            }
+        }
+    }
+    (None, trimmed)
+}
+
+enum OrdinalSelection {
+    Selected(VisibleControl),
+    Ambiguous(Vec<VisibleControl>),
+    NoMatch,
+}
+
+fn select_match_with_ordinal(
+    mut best_matches: Vec<VisibleControl>,
+    ordinal: Option<OrdinalSelector>,
+) -> OrdinalSelection {
+    if best_matches.is_empty() {
+        return OrdinalSelection::NoMatch;
+    }
+    if let Some(ord) = ordinal {
+        return match ord {
+            OrdinalSelector::Index(idx) => {
+                if idx < best_matches.len() {
+                    OrdinalSelection::Selected(best_matches.swap_remove(idx))
+                } else {
+                    OrdinalSelection::NoMatch
+                }
+            }
+            OrdinalSelector::Last => best_matches
+                .pop()
+                .map_or(OrdinalSelection::NoMatch, OrdinalSelection::Selected),
+        };
+    }
+    if best_matches.len() == 1 {
+        OrdinalSelection::Selected(best_matches.remove(0))
+    } else {
+        OrdinalSelection::Ambiguous(best_matches)
+    }
+}
+
+fn finish_grounded(
+    selection: OrdinalSelection,
+    match_score: u8,
+    build_tool_call: impl FnOnce(&VisibleControl) -> McpToolCall,
+) -> GroundingResult {
+    match selection {
+        OrdinalSelection::Selected(control) => {
+            let tool_call = build_tool_call(&control);
+            let ui_ctx = TargetUiContext {
+                control_label: Some(control.label.clone()),
+                nearby_text: control.nearby_text.clone(),
+                control_role: control.role.clone(),
+            };
+            GroundingResult::Grounded(GroundedAction {
+                tool_call,
+                ui_ctx,
+                control,
+                match_score,
+            })
+        }
+        OrdinalSelection::Ambiguous(candidates) => GroundingResult::Ambiguous { candidates },
+        OrdinalSelection::NoMatch => GroundingResult::NoMatch,
+    }
+}
+
+fn extract_target_query(utterance: &str) -> Option<(Option<OrdinalSelector>, String)> {
     let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
     let lower = trimmed.to_lowercase();
     if is_negated_utterance(&lower) {
@@ -209,14 +324,17 @@ fn extract_target_query(utterance: &str) -> Option<String> {
             if is_negated_utterance(rest_trimmed) {
                 return None;
             }
-            let cleaned = rest_trimmed
+            let after_the = rest_trimmed
                 .strip_prefix("the ")
                 .unwrap_or(rest_trimmed)
+                .trim();
+            let (ordinal, after_ord) = strip_leading_ordinal(after_the);
+            let cleaned = after_ord
                 .trim_end_matches(" button")
                 .trim_end_matches(" link")
                 .trim();
             if !cleaned.is_empty() {
-                return Some(normalize_text(cleaned));
+                return Some((ordinal, normalize_text(cleaned)));
             }
         }
     }
@@ -265,6 +383,22 @@ fn is_fillable_control(control: &VisibleControl) -> bool {
     }
 }
 
+fn is_selectable_control(control: &VisibleControl) -> bool {
+    match control.role.as_deref() {
+        None => true,
+        Some(role) => SELECTABLE_ROLES
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(role)),
+    }
+}
+
+fn is_toggle_control(control: &VisibleControl) -> bool {
+    match control.role.as_deref() {
+        None => true,
+        Some(role) => TOGGLE_ROLES.iter().any(|r| r.eq_ignore_ascii_case(role)),
+    }
+}
+
 fn strip_prefix_ascii_ci<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
     if raw.len() >= prefix.len() && raw.is_char_boundary(prefix.len()) {
         let head = &raw[..prefix.len()];
@@ -275,16 +409,28 @@ fn strip_prefix_ascii_ci<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
     None
 }
 
+fn is_apostrophe_at(raw: &str, idx: usize) -> bool {
+    let prev_alnum = raw[..idx]
+        .chars()
+        .next_back()
+        .is_some_and(char::is_alphanumeric);
+    let next_alnum = raw[idx + 1..]
+        .chars()
+        .next()
+        .is_some_and(char::is_alphanumeric);
+    prev_alnum && next_alnum
+}
+
 fn split_first_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'a str)> {
     let mut in_quote: Option<char> = None;
     for (idx, ch) in raw.char_indices() {
         if let Some(q) = in_quote {
-            if ch == q {
+            if ch == q && (q != '\'' || !is_apostrophe_at(raw, idx)) {
                 in_quote = None;
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        if ch == '"' || (ch == '\'' && !is_apostrophe_at(raw, idx)) {
             in_quote = Some(ch);
             continue;
         }
@@ -304,12 +450,12 @@ fn split_last_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'
     let mut in_quote: Option<char> = None;
     for (idx, ch) in raw.char_indices() {
         if let Some(q) = in_quote {
-            if ch == q {
+            if ch == q && (q != '\'' || !is_apostrophe_at(raw, idx)) {
                 in_quote = None;
             }
             continue;
         }
-        if ch == '"' || ch == '\'' {
+        if ch == '"' || (ch == '\'' && !is_apostrophe_at(raw, idx)) {
             in_quote = Some(ch);
             continue;
         }
@@ -324,15 +470,34 @@ fn split_last_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'
     found
 }
 
-fn strip_matching_quotes(raw: &str) -> &str {
+fn is_single_quoted_span(raw: &str) -> bool {
     let bytes = raw.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
-        return &raw[1..raw.len() - 1];
+    if bytes.len() < 2 {
+        return false;
     }
-    raw
+    let quote = match bytes[0] {
+        b'"' if bytes[bytes.len() - 1] == b'"' => '"',
+        b'\'' if bytes[bytes.len() - 1] == b'\'' => '\'',
+        _ => return false,
+    };
+    let last_idx = raw.len() - 1;
+    for (idx, ch) in raw.char_indices().skip(1) {
+        if idx == last_idx {
+            return ch == quote;
+        }
+        if ch == quote && (quote != '\'' || !is_apostrophe_at(raw, idx)) {
+            return false;
+        }
+    }
+    false
+}
+
+fn strip_matching_quotes(raw: &str) -> &str {
+    if is_single_quoted_span(raw) {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw
+    }
 }
 
 fn clean_fill_value(raw: &str) -> Option<String> {
@@ -346,16 +511,20 @@ fn clean_fill_value(raw: &str) -> Option<String> {
     }
 }
 
-fn clean_field_target(raw: &str) -> Option<String> {
+fn clean_target_with_suffixes(
+    raw: &str,
+    suffixes: &[&str],
+) -> Option<(Option<OrdinalSelector>, String)> {
     let trimmed = raw.trim().trim_end_matches(['.', '!', '?']).trim();
     let lower = trimmed.to_lowercase();
     if is_negated_utterance(&lower) {
         return None;
     }
-    let mut cleaned = lower.strip_prefix("the ").unwrap_or(&lower).trim();
+    let after_the = lower.strip_prefix("the ").unwrap_or(&lower).trim();
+    let (ordinal, mut cleaned) = strip_leading_ordinal(after_the);
     loop {
         let mut stripped_any = false;
-        for suffix in FIELD_SUFFIXES {
+        for suffix in suffixes {
             if let Some(stripped) = cleaned.strip_suffix(suffix) {
                 let candidate = stripped.trim();
                 if !candidate.is_empty() {
@@ -372,13 +541,23 @@ fn clean_field_target(raw: &str) -> Option<String> {
     if cleaned.is_empty() {
         None
     } else {
-        Some(normalize_text(cleaned))
+        Some((ordinal, normalize_text(cleaned)))
     }
 }
 
+fn clean_field_target(raw: &str) -> Option<(Option<OrdinalSelector>, String)> {
+    clean_target_with_suffixes(raw, FIELD_SUFFIXES)
+}
+
 enum ParsedFillCommand {
-    Targeted { field_query: String, value: String },
-    Search { value: String },
+    Targeted {
+        ordinal: Option<OrdinalSelector>,
+        field_query: String,
+        value: String,
+    },
+    Search {
+        value: String,
+    },
 }
 
 const COMPOUND_STEP_MARKERS: &[&str] = &[
@@ -394,8 +573,15 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " and put ",
     " and set ",
     " and search ",
+    " and select ",
+    " and choose ",
+    " and pick ",
+    " and check ",
+    " and uncheck ",
+    " and toggle ",
     " then click ",
     " then press ",
+    " then tap ",
     " then open ",
     " then submit ",
     " then type ",
@@ -404,15 +590,17 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " then put ",
     " then set ",
     " then search ",
+    " then select ",
+    " then choose ",
+    " then pick ",
+    " then check ",
+    " then uncheck ",
+    " then toggle ",
 ];
 
 fn looks_like_unquoted_compound_step(raw: &str) -> bool {
     let trimmed = raw.trim();
-    let bytes = trimmed.as_bytes();
-    if bytes.len() >= 2
-        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-    {
+    if is_single_quoted_span(trimmed) {
         return false;
     }
     let lower = trimmed.to_lowercase();
@@ -439,8 +627,12 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
                     return None;
                 }
                 let value = clean_fill_value(raw_val)?;
-                let field_query = clean_field_target(raw_field)?;
-                return Some(ParsedFillCommand::Targeted { field_query, value });
+                let (ordinal, field_query) = clean_field_target(raw_field)?;
+                return Some(ParsedFillCommand::Targeted {
+                    ordinal,
+                    field_query,
+                    value,
+                });
             }
             return None;
         }
@@ -454,9 +646,13 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
             {
                 return None;
             }
-            let field_query = clean_field_target(raw_field)?;
+            let (ordinal, field_query) = clean_field_target(raw_field)?;
             let value = clean_fill_value(raw_val)?;
-            return Some(ParsedFillCommand::Targeted { field_query, value });
+            return Some(ParsedFillCommand::Targeted {
+                ordinal,
+                field_query,
+                value,
+            });
         }
     }
 
@@ -468,9 +664,13 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
             {
                 return None;
             }
-            let field_query = clean_field_target(raw_field)?;
+            let (ordinal, field_query) = clean_field_target(raw_field)?;
             let value = clean_fill_value(raw_val)?;
-            return Some(ParsedFillCommand::Targeted { field_query, value });
+            return Some(ParsedFillCommand::Targeted {
+                ordinal,
+                field_query,
+                value,
+            });
         }
     }
 
@@ -507,10 +707,108 @@ fn score_search_control(control: &VisibleControl) -> u8 {
     0
 }
 
+fn ground_select_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+    let rest = SELECT_PREFIXES
+        .iter()
+        .find_map(|p| strip_prefix_ascii_ci(trimmed, p))?;
+    let (raw_val, raw_field) = split_last_delimiter_ci(rest, " from ")
+        .or_else(|| split_last_delimiter_ci(rest, " in "))?;
+    if looks_like_unquoted_compound_step(raw_val) || looks_like_unquoted_compound_step(raw_field) {
+        return Some(GroundingResult::NoMatch);
+    }
+    let value = match clean_fill_value(raw_val) {
+        Some(v) => v,
+        None => return Some(GroundingResult::NoMatch),
+    };
+    let (ordinal, field_query) = match clean_target_with_suffixes(raw_field, SELECT_SUFFIXES) {
+        Some(t) => t,
+        None => return Some(GroundingResult::NoMatch),
+    };
+    let query_words = tokenize_words(&field_query);
+    let mut best_score = 0u8;
+    let mut best_matches: Vec<VisibleControl> = Vec::new();
+    for ctrl in controls.iter().filter(|c| is_selectable_control(c)) {
+        let score = score_control(&field_query, &query_words, ctrl);
+        if score == 0 {
+            continue;
+        }
+        if score > best_score {
+            best_score = score;
+            best_matches.clear();
+            best_matches.push(ctrl.clone());
+        } else if score == best_score {
+            best_matches.push(ctrl.clone());
+        }
+    }
+    Some(finish_grounded(
+        select_match_with_ordinal(best_matches, ordinal),
+        best_score,
+        |control| {
+            McpToolCall::new(
+                "browser_act",
+                json!({ "action": "select", "index": control.index, "value": value }),
+            )
+        },
+    ))
+}
+
+fn ground_toggle_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+    let rest = TOGGLE_PREFIXES
+        .iter()
+        .find_map(|p| strip_prefix_ascii_ci(trimmed, p))?;
+    if looks_like_unquoted_compound_step(rest) {
+        return Some(GroundingResult::NoMatch);
+    }
+    let (ordinal, target_query) = match clean_target_with_suffixes(rest, TOGGLE_SUFFIXES) {
+        Some(t) => t,
+        None => return Some(GroundingResult::NoMatch),
+    };
+    let query_words = tokenize_words(&target_query);
+    let mut best_score = 0u8;
+    let mut best_matches: Vec<VisibleControl> = Vec::new();
+    for ctrl in controls.iter().filter(|c| is_toggle_control(c)) {
+        let score = score_control(&target_query, &query_words, ctrl);
+        if score == 0 {
+            continue;
+        }
+        if score > best_score {
+            best_score = score;
+            best_matches.clear();
+            best_matches.push(ctrl.clone());
+        } else if score == best_score {
+            best_matches.push(ctrl.clone());
+        }
+    }
+    Some(finish_grounded(
+        select_match_with_ordinal(best_matches, ordinal),
+        best_score,
+        |control| {
+            McpToolCall::new(
+                "browser_act",
+                json!({ "action": "click", "index": control.index }),
+            )
+        },
+    ))
+}
+
 fn ground_fill_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
     let parsed = extract_fill_command(utterance)?;
-    let (value, best_score, mut best_matches) = match parsed {
-        ParsedFillCommand::Targeted { field_query, value } => {
+    let (ordinal, value, best_score, best_matches) = match parsed {
+        ParsedFillCommand::Targeted {
+            ordinal,
+            field_query,
+            value,
+        } => {
             let query_words = tokenize_words(&field_query);
             let mut best_score = 0u8;
             let mut best_matches: Vec<VisibleControl> = Vec::new();
@@ -527,7 +825,7 @@ fn ground_fill_command(utterance: &str, controls: &[VisibleControl]) -> Option<G
                     best_matches.push(ctrl.clone());
                 }
             }
-            (value, best_score, best_matches)
+            (ordinal, value, best_score, best_matches)
         }
         ParsedFillCommand::Search { value } => {
             let mut best_score = 0u8;
@@ -545,46 +843,38 @@ fn ground_fill_command(utterance: &str, controls: &[VisibleControl]) -> Option<G
                     best_matches.push(ctrl.clone());
                 }
             }
-            (value, best_score, best_matches)
+            (None, value, best_score, best_matches)
         }
     };
 
-    let result = match best_matches.len() {
-        0 => GroundingResult::NoMatch,
-        1 => {
-            let control = best_matches.remove(0);
-            let tool_call = McpToolCall::new(
+    Some(finish_grounded(
+        select_match_with_ordinal(best_matches, ordinal),
+        best_score,
+        |control| {
+            McpToolCall::new(
                 "browser_act",
                 json!({ "action": "fill", "index": control.index, "text": value }),
-            );
-            let ui_ctx = TargetUiContext {
-                control_label: Some(control.label.clone()),
-                nearby_text: control.nearby_text.clone(),
-                control_role: control.role.clone(),
-            };
-            GroundingResult::Grounded(GroundedAction {
-                tool_call,
-                ui_ctx,
-                control,
-                match_score: best_score,
-            })
-        }
-        _ => GroundingResult::Ambiguous {
-            candidates: best_matches,
+            )
         },
-    };
-    Some(result)
+    ))
 }
 
 /// Ground a direct voice command (e.g. `"click Save"`, `"fill Email with ada@example.com"`,
-/// or `"search for rust"`) against visible snapshot controls without calling any LLM.
+/// `"select Canada from Country"`, `"check Dark Mode"`, or `"search for rust"`) against
+/// visible snapshot controls without calling any LLM.
 #[must_use]
 pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> GroundingResult {
+    if let Some(select_result) = ground_select_command(utterance, controls) {
+        return select_result;
+    }
     if let Some(fill_result) = ground_fill_command(utterance, controls) {
         return fill_result;
     }
+    if let Some(toggle_result) = ground_toggle_command(utterance, controls) {
+        return toggle_result;
+    }
 
-    let Some(query_norm) = extract_target_query(utterance) else {
+    let Some((ordinal, query_norm)) = extract_target_query(utterance) else {
         return GroundingResult::NoMatch;
     };
     let query_words = tokenize_words(&query_norm);
@@ -606,28 +896,14 @@ pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> Gro
         }
     }
 
-    match best_matches.len() {
-        0 => GroundingResult::NoMatch,
-        1 => {
-            let control = best_matches.remove(0);
-            let tool_call = McpToolCall::new(
+    finish_grounded(
+        select_match_with_ordinal(best_matches, ordinal),
+        best_score,
+        |control| {
+            McpToolCall::new(
                 "browser_act",
                 json!({ "action": "click", "index": control.index }),
-            );
-            let ui_ctx = TargetUiContext {
-                control_label: Some(control.label.clone()),
-                nearby_text: control.nearby_text.clone(),
-                control_role: control.role.clone(),
-            };
-            GroundingResult::Grounded(GroundedAction {
-                tool_call,
-                ui_ctx,
-                control,
-                match_score: best_score,
-            })
-        }
-        _ => GroundingResult::Ambiguous {
-            candidates: best_matches,
+            )
         },
-    }
+    )
 }

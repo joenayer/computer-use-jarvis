@@ -38,6 +38,13 @@ const UI_TARGETED_PREFIXES: &[&str] = &[
     "tap on ",
     "tap ",
     "select ",
+    "choose ",
+    "pick ",
+    "check ",
+    "uncheck ",
+    "toggle ",
+    "enable ",
+    "disable ",
     "focus on ",
     "focus ",
     "hit ",
@@ -53,7 +60,7 @@ const NEGATION_LEADERS: &[&str] = &["don't ", "dont ", "do not ", "never "];
 
 const DANGLING_TAIL_WORDS: &[&str] = &[
     "and", "then", "or", "but", "not", "don't", "dont", "except", "instead", "to", "the", "on",
-    "in", "into", "with", "for",
+    "in", "into", "with", "for", "from",
 ];
 
 /// Streaming transcript update emitted by `audio-stt`.

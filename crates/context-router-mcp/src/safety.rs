@@ -397,7 +397,9 @@ const SENSITIVE_TEXT_FIELD_PHRASES: &[&str] = &[
     "recovery phrase",
     "verification code",
     "security code",
-    "one time",
+    "one time code",
+    "one time password",
+    "one time passcode",
     "pass code",
     "pass phrase",
 ];
@@ -412,7 +414,7 @@ fn is_text_entry_ui_action(call: &McpToolCall) -> bool {
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_ascii_lowercase();
-    matches!(action.as_str(), "fill" | "type")
+    matches!(action.as_str(), "fill" | "type" | "select")
 }
 
 fn split_sensitive_tokens(text: &str) -> Vec<String> {
@@ -476,7 +478,7 @@ fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
         .to_ascii_lowercase();
     matches!(
         action.as_str(),
-        "click" | "double_click" | "right_click" | "submit" | "drag" | "fill" | "type"
+        "click" | "double_click" | "right_click" | "submit" | "drag" | "fill" | "type" | "select"
     )
 }
 
@@ -631,7 +633,7 @@ fn evaluate_recursive(
         if label.is_none() && nearby.is_none() && is_side_effecting_ui_action(call) {
             return SafetyVerdict::RequireConfirmation {
                 category: IrreversibleCategory::UnverifiedTarget,
-                reason: "missing or unnamed UI target requires confirmation before clicking"
+                reason: "missing or unnamed UI target requires confirmation before interacting"
                     .to_string(),
             };
         }
