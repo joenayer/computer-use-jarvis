@@ -182,3 +182,218 @@ fn verifier_rejects_timestamp_regression_and_same_seq_mutation_and_trims_tab_id(
         PostActionVerdict::VerifiedChanged
     );
 }
+
+#[test]
+fn round2_captcha_blocks_invisible_char_evasion_percent_encoded_urls_and_fixes_precedence_and_false_positives()
+ {
+    // P0: invisible/zero-width-only snapshot MUST fail closed on try_resume
+    let mut handoff = CaptchaHandoff::new();
+    assert!(
+        handoff
+            .inspect(
+                Some("https://challenges.cloudflare.com/turnstile"),
+                "loading"
+            )
+            .is_some()
+    );
+    assert!(!handoff.is_automation_allowed());
+    for invisible in [
+        "\u{200B}",
+        "\u{FEFF}\u{200C}\u{200D}\u{2060}\u{00AD}",
+        "  \u{200B}\n  ",
+    ] {
+        assert!(
+            handoff
+                .try_resume(Some("https://example.com/ok"), invisible)
+                .is_err(),
+            "invisible-only snapshot must not resume automation: {invisible:?}"
+        );
+        assert!(!handoff.is_automation_allowed());
+    }
+
+    // P1: embedded zero-width chars inside challenge text MUST still be detected
+    let zw_cf = detect_captcha(None, "heading \"Verify\u{200B} you are human\"")
+        .expect("zero-width inside Cloudflare prompt must be detected");
+    assert_eq!(zw_cf.kind, CaptchaKind::CloudflareTurnstile);
+
+    let zw_recap = detect_captcha(None, "checkbox \"I\u{2018}m not\u{200D} a robot\"")
+        .expect("zero-width + left single quote reCAPTCHA must be detected");
+    assert_eq!(zw_recap.kind, CaptchaKind::ReCaptcha);
+
+    let mod_letter_recap = detect_captcha(None, "checkbox \"I\u{02BC}m not a robot\"")
+        .expect("U+02BC modifier letter apostrophe reCAPTCHA must be detected");
+    assert_eq!(mod_letter_recap.kind, CaptchaKind::ReCaptcha);
+
+    let zw_px = detect_captcha(
+        None,
+        "button \"Press\u{200B} & Hold\" to verify you are human",
+    )
+    .expect("zero-width PerimeterX prompt must be detected");
+    assert_eq!(zw_px.kind, CaptchaKind::GenericHumanVerification);
+
+    // P1: percent-encoded & tab/newline-embedded URLs detected; benign query strings do NOT false-positive
+    let pct_cf = detect_captcha(
+        Some("https://example.com/cdn-cgi%2Fchallenge-platform/h/b"),
+        "loading",
+    )
+    .expect("percent-encoded Cloudflare challenge URL must be detected");
+    assert_eq!(pct_cf.kind, CaptchaKind::CloudflareTurnstile);
+
+    let tab_recap = detect_captcha(
+        Some("https://www.google.com/re\tcaptcha/api2/anchor"),
+        "loading",
+    )
+    .expect("tab-embedded reCAPTCHA URL must be detected");
+    assert_eq!(tab_recap.kind, CaptchaKind::ReCaptcha);
+
+    let pct_arkose = detect_captcha(Some("https://client-api.arkoselabs.com/fc/gc/"), "loading")
+        .expect("arkoselabs URL must be detected");
+    assert_eq!(pct_arkose.kind, CaptchaKind::ArkoseFunCaptcha);
+
+    assert!(
+        detect_captcha(
+            Some("https://example.com/search?q=arkoselabs+recaptcha"),
+            "heading \"Search results\""
+        )
+        .is_none(),
+        "benign search query mentioning providers must not false-positive"
+    );
+
+    // P1: provider-specific markers take precedence over generic "Verify you are human"
+    let recap_with_verify = detect_captcha(
+        Some("https://example.com/login"),
+        "heading \"Verify you are human\" <div class=\"g-recaptcha\"></div>",
+    )
+    .expect("reCAPTCHA with generic heading must be detected");
+    assert_eq!(recap_with_verify.kind, CaptchaKind::ReCaptcha);
+
+    let hcap_with_verify = detect_captcha(
+        Some("https://example.com/login"),
+        "heading \"Verify you are human\" <div class=\"h-captcha\"></div>",
+    )
+    .expect("hCaptcha with generic heading must be detected");
+    assert_eq!(hcap_with_verify.kind, CaptchaKind::HCaptcha);
+
+    let px_with_verify = detect_captcha(
+        Some("https://example.com/checkout"),
+        "heading \"Verify you are human\" <div id=\"px-captcha\"></div>",
+    )
+    .expect("PerimeterX with generic heading must be detected");
+    assert_eq!(px_with_verify.kind, CaptchaKind::GenericHumanVerification);
+
+    // P1: tightened snapshot heuristics reject benign everyday web text
+    for (url, snap) in [
+        (
+            Some("https://example.com/voice"),
+            "button \"Press and hold to record a voice message\"",
+        ),
+        (
+            Some("https://example.com/settings"),
+            "button \"Press & hold to delete item\"",
+        ),
+        (
+            Some("https://example.com/support"),
+            "text \"Just a moment while we connect you to a human agent\"",
+        ),
+        (
+            Some("https://example.com/geology"),
+            "paragraph \"Arkose is a detrital sedimentary rock rich in feldspar.\"",
+        ),
+        (
+            Some("https://example.com/docs"),
+            "paragraph \"Pass the data-sitekey attribute when embedding widgets.\"",
+        ),
+        (
+            Some("https://example.com/signup"),
+            "footer \"This site is protected by reCAPTCHA and the Google Privacy Policy applies.\"",
+        ),
+    ] {
+        assert!(
+            detect_captcha(url, snap).is_none(),
+            "benign page must not false-positive: `{snap}`"
+        );
+    }
+
+    // Active HTML attribute data-sitekey="..." still triggers
+    let sitekey_attr = detect_captcha(None, "<div data-sitekey=\"abc123\"></div>")
+        .expect("active data-sitekey= attribute must still trigger");
+    assert_eq!(sitekey_attr.kind, CaptchaKind::GenericHumanVerification);
+}
+
+#[test]
+fn round2_verifier_normalizes_empty_and_padded_fields_and_trims_action_key() {
+    let mut verifier = ActionVerifier::new(500);
+    let base = UiFrameSnapshot {
+        frame_seq: 20,
+        active_window: "Chrome - Checkout".to_string(),
+        active_tab_id: None,
+        url: Some("https://example.com/checkout".to_string()),
+        dom_hash: "hash-1".to_string(),
+        captured_at_ms: 20_000,
+    };
+
+    // P1: active_tab_id None vs Some("   ") is NOT a UI change
+    let blank_tab_after = UiFrameSnapshot {
+        frame_seq: 21,
+        active_tab_id: Some("   ".to_string()),
+        captured_at_ms: 20_050,
+        ..base.clone()
+    };
+    assert_eq!(
+        verifier.verify_post_action(&base, &blank_tab_after, true),
+        PostActionVerdict::NoChangeRetryAllowed
+    );
+    assert_eq!(
+        verifier.verify_post_action(&base, &blank_tab_after, false),
+        PostActionVerdict::UncertainNoRetry
+    );
+
+    // P1: whitespace padding drift on url, active_window, and dom_hash is NOT a UI change
+    let padded_noop_after = UiFrameSnapshot {
+        frame_seq: 21,
+        active_window: "  Chrome - Checkout  ".to_string(),
+        active_tab_id: Some("".to_string()),
+        url: Some("  https://example.com/checkout  ".to_string()),
+        dom_hash: "  hash-1  ".to_string(),
+        captured_at_ms: 20_050,
+    };
+    assert_eq!(
+        verifier.verify_post_action(&base, &padded_noop_after, true),
+        PostActionVerdict::NoChangeRetryAllowed
+    );
+
+    // P1: url None vs Some("   ") is NOT a UI change
+    let no_url_before = UiFrameSnapshot {
+        url: None,
+        ..base.clone()
+    };
+    let blank_url_after = UiFrameSnapshot {
+        frame_seq: 21,
+        url: Some("   ".to_string()),
+        captured_at_ms: 20_050,
+        ..base.clone()
+    };
+    assert_eq!(
+        verifier.verify_post_action(&no_url_before, &blank_url_after, false),
+        PostActionVerdict::UncertainNoRetry
+    );
+
+    // P1: trimmed action_key deduplication blocks padded non-idempotent replays
+    let expected = FocusExpectation {
+        window_title: Some("Checkout".to_string()),
+        tab_id: None,
+    };
+    assert_eq!(
+        verifier.check_pre_action(&expected, &base, 20_100, "  pay:order-7  ", false),
+        Ok(())
+    );
+    verifier.record_non_idempotent_dispatch("  pay:order-7  ");
+    assert!(matches!(
+        verifier.check_pre_action(&expected, &base, 20_150, "pay:order-7", false),
+        Err(PreActionFailure::DuplicateNonIdempotent { .. })
+    ));
+    assert!(matches!(
+        verifier.check_pre_action(&expected, &base, 20_150, "\tpay:order-7\n", false),
+        Err(PreActionFailure::DuplicateNonIdempotent { .. })
+    ));
+}
