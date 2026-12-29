@@ -142,7 +142,7 @@ impl ActionVerifier {
                     reason: "tab_id expectation cannot be empty".to_string(),
                 });
             }
-            if current.active_tab_id.as_deref() != Some(trimmed) {
+            if current.active_tab_id.as_deref().map(str::trim) != Some(trimmed) {
                 return Err(PreActionFailure::TabMismatch {
                     expected: expected_tab.clone(),
                     actual: current.active_tab_id.clone(),
@@ -150,9 +150,10 @@ impl ActionVerifier {
             }
         }
 
-        if !idempotent && self.dispatched_non_idempotent.contains(action_key) {
+        let normalized_key = action_key.trim();
+        if !idempotent && self.dispatched_non_idempotent.contains(normalized_key) {
             return Err(PreActionFailure::DuplicateNonIdempotent {
-                action_key: action_key.to_string(),
+                action_key: normalized_key.to_string(),
             });
         }
 
@@ -169,7 +170,9 @@ impl ActionVerifier {
 
     /// Record a non-idempotent action key as dispatched so it cannot double-fire.
     pub fn record_non_idempotent_dispatch(&mut self, action_key: impl Into<String>) {
-        self.dispatched_non_idempotent.insert(action_key.into());
+        let key = action_key.into();
+        self.dispatched_non_idempotent
+            .insert(key.trim().to_string());
     }
 
     /// Verify whether the UI changed after dispatching an action.
@@ -180,14 +183,21 @@ impl ActionVerifier {
         after: &UiFrameSnapshot,
         idempotent: bool,
     ) -> PostActionVerdict {
-        if after.frame_seq < before.frame_seq {
+        if after.frame_seq < before.frame_seq || after.captured_at_ms < before.captured_at_ms {
             return PostActionVerdict::UncertainNoRetry;
         }
-        let changed = before.dom_hash != after.dom_hash
-            || before.url != after.url
-            || before.active_window != after.active_window
-            || before.active_tab_id != after.active_tab_id;
+        fn norm_opt(val: Option<&str>) -> Option<&str> {
+            val.map(str::trim).filter(|s| !s.is_empty())
+        }
+        let changed = before.dom_hash.trim() != after.dom_hash.trim()
+            || norm_opt(before.url.as_deref()) != norm_opt(after.url.as_deref())
+            || before.active_window.trim() != after.active_window.trim()
+            || norm_opt(before.active_tab_id.as_deref())
+                != norm_opt(after.active_tab_id.as_deref());
         if changed {
+            if after.frame_seq == before.frame_seq {
+                return PostActionVerdict::UncertainNoRetry;
+            }
             PostActionVerdict::VerifiedChanged
         } else if idempotent {
             PostActionVerdict::NoChangeRetryAllowed
