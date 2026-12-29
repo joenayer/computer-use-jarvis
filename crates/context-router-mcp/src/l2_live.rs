@@ -351,6 +351,9 @@ impl L2LiveClient {
                 }
                 let is_done = matches!(ev, L2StreamEvent::Done);
                 on_event(&ev);
+                if abort_signal.is_aborted() {
+                    return Err(L2LiveError::Aborted);
+                }
                 collected.push(ev);
                 if is_done {
                     *reached_done = true;

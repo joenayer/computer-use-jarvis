@@ -1,11 +1,16 @@
 //! Shared internal helpers for live DNS-pinned L2 and L3 HTTP clients.
 
+use crate::l2_stream::is_invisible_tag_char;
 use crate::privacy::redact_sensitive_snapshot;
 use jarvis_hotkey_abort::AbortSignal;
 use std::time::Duration;
 
 /// Maximum raw error-body bytes inspected for redaction before truncating to 256 chars.
 const MAX_ERROR_SNIPPET_SCAN_BYTES: usize = 2048;
+
+/// Extra bounded scan padding (up to 512 bytes) added when a caller `api_key` is present so
+/// a literal key straddling [`MAX_ERROR_SNIPPET_SCAN_BYTES`] is still matched and redacted.
+const MAX_API_KEY_STRADDLE_PAD_BYTES: usize = 512;
 
 /// Maximum characters emitted in sanitized HTTP error snippets.
 const MAX_ERROR_SNIPPET_CHARS: usize = 256;
@@ -80,30 +85,39 @@ pub(crate) async fn read_http_error_snippet(
             err_snippet = sanitize_error_snippet(&chunk, custom_mask_patterns, api_key);
         }
     }
+    if abort_signal.is_aborted() {
+        return None;
+    }
     Some(err_snippet)
 }
 
 /// Sanitize and redact an upstream HTTP error body snippet.
 ///
-/// Scans at most the first [`MAX_ERROR_SNIPPET_SCAN_BYTES`] (2048) raw bytes to
-/// bound CPU/memory on adversarial error bodies, redacts built-in secret patterns,
-/// caller `custom_mask_patterns`, and any literal occurrence of the caller's
-/// `api_key`, then truncates cleanly on a UTF-8 character boundary to
-/// [`MAX_ERROR_SNIPPET_CHARS`] characters.
+/// Scans at most the first [`MAX_ERROR_SNIPPET_SCAN_BYTES`] (2048) raw bytes—plus up to
+/// [`MAX_API_KEY_STRADDLE_PAD_BYTES`] (512) extra bytes when `api_key` is set so a key
+/// straddling the 2048-byte boundary is still redacted—to bound CPU/memory on adversarial
+/// error bodies, redacts built-in secret patterns, caller `custom_mask_patterns`, and any
+/// literal occurrence of `api_key`, strips invisible/bidi formatting characters and maps
+/// remaining control characters to ASCII spaces, then truncates cleanly on a UTF-8 character
+/// boundary to [`MAX_ERROR_SNIPPET_CHARS`] characters.
 pub(crate) fn sanitize_error_snippet(
     raw: &[u8],
     custom_mask_patterns: &[&str],
     api_key: Option<&str>,
 ) -> String {
-    let bounded = &raw[..raw.len().min(MAX_ERROR_SNIPPET_SCAN_BYTES)];
+    let trimmed_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    let straddle_pad = trimmed_key.map_or(0, |k| k.len().min(MAX_API_KEY_STRADDLE_PAD_BYTES));
+    let scan_limit = MAX_ERROR_SNIPPET_SCAN_BYTES.saturating_add(straddle_pad);
+    let bounded = &raw[..raw.len().min(scan_limit)];
     let decoded = String::from_utf8_lossy(bounded);
-    let key_scrubbed = match api_key.map(str::trim).filter(|k| !k.is_empty()) {
+    let key_scrubbed = match trimmed_key {
         Some(key) => decoded.replace(key, "[REDACTED]"),
         None => decoded.into_owned(),
     };
     let (redacted, _) = redact_sensitive_snapshot(&key_scrubbed, custom_mask_patterns);
     redacted
         .chars()
+        .filter(|&c| !is_invisible_tag_char(c))
         .map(|c| if c.is_control() { ' ' } else { c })
         .take(MAX_ERROR_SNIPPET_CHARS)
         .collect::<String>()
