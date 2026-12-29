@@ -616,6 +616,14 @@ fn category_floor_and_peak_gates_catch_masked_single_category_degradation() {
     // Removed category must be skipped by latest/peak gates (handled by fail_on_removed_category)
     let mut r_removed = report.clone();
     r_removed.removed_categories = vec!["Work".to_string()];
+    if let Some(work) = r_removed
+        .category_trends
+        .iter_mut()
+        .find(|c| c.category == "Work")
+    {
+        work.present_in_latest = false;
+        work.runs_observed = r_removed.points.len() - 1;
+    }
     let v_removed = evaluate_bench_trend_gates(&r_removed, &strict).expect("eval removed cat");
     assert!(
         !v_removed.iter().any(|v| v.contains("category 'Work'")),
@@ -781,6 +789,14 @@ fn suite_floor_peak_and_latest_transport_error_gates_enforce_bounds() {
     // Removed suite must be skipped by latest/peak/transport gates
     let mut r_removed = report.clone();
     r_removed.removed_suites = vec!["suite_a".to_string()];
+    if let Some(suite_a) = r_removed
+        .suite_trends
+        .iter_mut()
+        .find(|s| s.suite_name == "suite_a")
+    {
+        suite_a.present_in_latest = false;
+        suite_a.runs_observed = r_removed.points.len() - 1;
+    }
     let v_removed = evaluate_bench_trend_gates(&r_removed, &gates).expect("eval removed suite");
     assert!(
         !v_removed.iter().any(|v| v.contains("suite 'suite_a'")),

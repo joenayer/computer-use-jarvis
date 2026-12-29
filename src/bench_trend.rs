@@ -44,6 +44,17 @@ pub const MAX_TREND_DIR_SCAN: usize = 1_024;
 pub const TREND_FLOAT_EPS: f64 = 1e-6;
 
 /// Optional trend-level drift and flake quality gates evaluated over a [`BenchTrendReport`].
+///
+/// Scoped gate semantics:
+/// - Historical delta/ratio gates (`max_{category,suite}_pass_*_drop_pp`, `max_{category,suite}_p95_ratio`,
+///   `max_{category,suite}_vision_tokens_increase`, `max_suite_transport_errors_increase`) evaluate all
+///   categories/suites with `runs_observed >= 2`.
+/// - Latest-snapshot gates (`min_{category,suite}_latest_*`, `max_{category,suite}_peak_*`,
+///   `max_suite_latest_transport_errors`, `max_{category,suite}_latest_{p95_latency_us,vision_tokens}`)
+///   evaluate only entries present in the latest run (`present_in_latest && !removed`).
+/// - Upfront validation rejects inconsistent `present_in_latest`/`runs_observed`/`removed_*` combinations;
+///   full cross-point integrity of intermediate-only entries requires re-analyzing raw artifacts via
+///   [`analyze_bench_trend_files`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TrendGateThresholds {
@@ -500,8 +511,21 @@ pub fn evaluate_bench_trend_gates(
             "trend report must contain at least 2 points".to_string(),
         ));
     }
+    if report.run_count != report.points.len() {
+        return Err(BenchDiffError::IncompatibleReports(format!(
+            "trend report run_count ({}) does not match points.len() ({})",
+            report.run_count,
+            report.points.len()
+        )));
+    }
     let is_valid_pct = |v: f64| v.is_finite() && (0.0..=100.0).contains(&v);
     let is_valid_delta_pp = |v: f64| v.is_finite() && (-100.0..=100.0).contains(&v);
+    if !is_valid_delta_pp(report.pass_at_1_delta_pp) || !is_valid_delta_pp(report.pass_all_delta_pp)
+    {
+        return Err(BenchDiffError::IncompatibleReports(
+            "trend report contains non-finite or out-of-range top-level pass delta".to_string(),
+        ));
+    }
     for (idx, p) in report.points.iter().enumerate() {
         if !is_valid_pct(p.pass_at_1_pct) || !is_valid_pct(p.pass_all_pct) {
             return Err(BenchDiffError::IncompatibleReports(format!(
@@ -509,7 +533,24 @@ pub fn evaluate_bench_trend_gates(
             )));
         }
     }
+    let removed_categories_set: BTreeSet<&str> = report
+        .removed_categories
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let removed_suites_set: BTreeSet<&str> =
+        report.removed_suites.iter().map(String::as_str).collect();
     for (idx, ct) in report.category_trends.iter().enumerate() {
+        if ct.runs_observed == 0
+            || ct.runs_observed > report.points.len()
+            || (ct.runs_observed >= report.points.len() && !ct.present_in_latest)
+            || (removed_categories_set.contains(ct.category.as_str()) && ct.present_in_latest)
+        {
+            return Err(BenchDiffError::IncompatibleReports(format!(
+                "trend report category_trends[{idx}] ('{}') has inconsistent runs_observed/present_in_latest/removed state",
+                sanitize_hud_text(&ct.category)
+            )));
+        }
         if !is_valid_pct(ct.first_pass_at_1_pct)
             || !is_valid_pct(ct.latest_pass_at_1_pct)
             || !is_valid_pct(ct.first_pass_all_pct)
@@ -528,6 +569,16 @@ pub fn evaluate_bench_trend_gates(
         }
     }
     for (idx, st) in report.suite_trends.iter().enumerate() {
+        if st.runs_observed == 0
+            || st.runs_observed > report.points.len()
+            || (st.runs_observed >= report.points.len() && !st.present_in_latest)
+            || (removed_suites_set.contains(st.suite_name.as_str()) && st.present_in_latest)
+        {
+            return Err(BenchDiffError::IncompatibleReports(format!(
+                "trend report suite_trends[{idx}] ('{}') has inconsistent runs_observed/present_in_latest/removed state",
+                sanitize_hud_text(&st.suite_name)
+            )));
+        }
         if !is_valid_pct(st.first_pass_at_1_pct)
             || !is_valid_pct(st.latest_pass_at_1_pct)
             || !is_valid_pct(st.first_pass_all_pct)
@@ -554,20 +605,24 @@ pub fn evaluate_bench_trend_gates(
             report.flaky_tasks.len()
         ));
     }
+    let first_point = &report.points[0];
+    let last_point = &report.points[report.points.len() - 1];
+    let effective_pass_at_1_delta_pp = last_point.pass_at_1_pct - first_point.pass_at_1_pct;
+    let effective_pass_all_delta_pp = last_point.pass_all_pct - first_point.pass_all_pct;
     if let Some(limit) = gates.max_pass_at_1_drop_pp
-        && report.pass_at_1_delta_pp < -(limit + TREND_FLOAT_EPS)
+        && effective_pass_at_1_delta_pp < -(limit + TREND_FLOAT_EPS)
     {
         violations.push(format!(
             "Pass@1 dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
-            report.pass_at_1_delta_pp, report.run_count
+            effective_pass_at_1_delta_pp, report.run_count
         ));
     }
     if let Some(limit) = gates.max_pass_all_drop_pp
-        && report.pass_all_delta_pp < -(limit + TREND_FLOAT_EPS)
+        && effective_pass_all_delta_pp < -(limit + TREND_FLOAT_EPS)
     {
         violations.push(format!(
             "Pass^{} dropped {:+.2}pp across {} runs (max allowed drop -{limit:.2}pp)",
-            report.trials, report.pass_all_delta_pp, report.run_count
+            report.trials, effective_pass_all_delta_pp, report.run_count
         ));
     }
     if let Some(limit) = gates.max_p95_ratio {
@@ -828,13 +883,6 @@ pub fn evaluate_bench_trend_gates(
             ));
         }
     }
-    let removed_categories_set: BTreeSet<&str> = report
-        .removed_categories
-        .iter()
-        .map(String::as_str)
-        .collect();
-    let removed_suites_set: BTreeSet<&str> =
-        report.removed_suites.iter().map(String::as_str).collect();
     if let Some(min_cat_p1) = gates.min_category_latest_pass_at_1_pct {
         for ct in &report.category_trends {
             if ct.present_in_latest

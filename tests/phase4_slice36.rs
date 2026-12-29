@@ -254,16 +254,53 @@ fn cli_parses_all_eight_slice36_flags_for_both_trend_commands() {
             "expected duplicate error for {flag}"
         );
 
-        let bad = vec![
+        for bad_val in ["-1", "abc", "", "99999999999999999999999999"] {
+            let bad = vec![
+                "--bench-trend".to_string(),
+                "a.json".to_string(),
+                "b.json".to_string(),
+                flag.to_string(),
+                bad_val.to_string(),
+            ];
+            assert!(
+                parse_cli_args(&bad).is_err(),
+                "expected invalid value error for {flag}={bad_val:?}"
+            );
+        }
+
+        let missing = vec![
             "--bench-trend".to_string(),
             "a.json".to_string(),
             "b.json".to_string(),
             flag.to_string(),
-            "-1".to_string(),
         ];
         assert!(
-            parse_cli_args(&bad).is_err(),
-            "expected invalid value error for {flag}"
+            parse_cli_args(&missing).is_err(),
+            "expected missing value error for {flag}"
+        );
+
+        let dup_dir = vec![
+            "--bench-trend-dir".to_string(),
+            "runs".to_string(),
+            flag.to_string(),
+            "1".to_string(),
+            flag.to_string(),
+            "2".to_string(),
+        ];
+        assert!(
+            parse_cli_args(&dup_dir).is_err(),
+            "expected --bench-trend-dir duplicate error for {flag}"
+        );
+
+        let bad_dir = vec![
+            "--bench-trend-dir".to_string(),
+            "runs".to_string(),
+            flag.to_string(),
+            "not-a-number".to_string(),
+        ];
+        assert!(
+            parse_cli_args(&bad_dir).is_err(),
+            "expected --bench-trend-dir invalid value error for {flag}"
         );
     }
 }
@@ -720,6 +757,183 @@ fn backward_compatible_deserialization_defaults_slice36_fields() {
     )
     .expect("legacy suite summary");
     assert!(legacy_suite.present_in_latest);
+
+    let legacy_report: BenchTrendReport = serde_json::from_str(
+        r#"{
+            "artifact_kind": "suite",
+            "run_count": 2,
+            "trials": 2,
+            "points": [
+                {
+                    "index": 0,
+                    "label": "r1",
+                    "total_tasks": 1,
+                    "pass_at_1_pct": 100.0,
+                    "pass_all_pct": 100.0,
+                    "p50_latency_us": 50,
+                    "p95_latency_us": 100,
+                    "total_vision_tokens": 0,
+                    "total_transport_errors": 0
+                },
+                {
+                    "index": 1,
+                    "label": "r2",
+                    "total_tasks": 1,
+                    "pass_at_1_pct": 100.0,
+                    "pass_all_pct": 100.0,
+                    "p50_latency_us": 50,
+                    "p95_latency_us": 100,
+                    "total_vision_tokens": 0,
+                    "total_transport_errors": 0
+                }
+            ],
+            "pass_at_1_delta_pp": 0.0,
+            "pass_all_delta_pp": 0.0,
+            "p50_latency_delta_us": 0,
+            "p95_latency_delta_us": 0,
+            "vision_tokens_delta": 0,
+            "transport_errors_delta": 0,
+            "min_pass_at_1_pct": 100.0,
+            "max_pass_at_1_pct": 100.0,
+            "min_p95_latency_us": 100,
+            "max_p95_latency_us": 100,
+            "flaky_tasks": []
+        }"#,
+    )
+    .expect("legacy bench trend report");
+    assert_eq!(legacy_report.consecutive_pass_at_1_drops, 0);
+    assert_eq!(legacy_report.consecutive_pass_all_drops, 0);
+
+    assert!(
+        serde_json::from_str::<TrendGateThresholds>(r#"{"max_latest_p95_latency_ms": 100}"#)
+            .is_err(),
+        "unknown Slice 36 policy key must be rejected"
+    );
+}
+
+#[test]
+fn evaluate_gates_rejects_tampered_present_in_latest_run_count_and_top_level_deltas() {
+    let base_points = vec![
+        BenchTrendPoint {
+            index: 0,
+            label: "r1".to_string(),
+            total_tasks: 2,
+            pass_at_1_pct: 100.0,
+            pass_all_pct: 100.0,
+            p50_latency_us: 50,
+            p95_latency_us: 100,
+            total_vision_tokens: 0,
+            total_transport_errors: 0,
+        },
+        BenchTrendPoint {
+            index: 1,
+            label: "r2".to_string(),
+            total_tasks: 2,
+            pass_at_1_pct: 50.0,
+            pass_all_pct: 50.0,
+            p50_latency_us: 50,
+            p95_latency_us: 100,
+            total_vision_tokens: 0,
+            total_transport_errors: 0,
+        },
+    ];
+    let make_base = || BenchTrendReport {
+        artifact_kind: TrendArtifactKind::Pack,
+        run_count: 2,
+        trials: 2,
+        points: base_points.clone(),
+        pass_at_1_delta_pp: -50.0,
+        pass_all_delta_pp: -50.0,
+        p50_latency_delta_us: 0,
+        p95_latency_delta_us: 0,
+        vision_tokens_delta: 0,
+        transport_errors_delta: 0,
+        min_pass_at_1_pct: 50.0,
+        max_pass_at_1_pct: 100.0,
+        min_p95_latency_us: 100,
+        max_p95_latency_us: 100,
+        flaky_tasks: Vec::new(),
+        category_trends: Vec::new(),
+        suite_trends: Vec::new(),
+        removed_suites: Vec::new(),
+        removed_categories: Vec::new(),
+        removed_tasks: Vec::new(),
+        added_suites: Vec::new(),
+        added_categories: Vec::new(),
+        added_tasks: Vec::new(),
+        peak_pass_at_1_drop_pp: 50.0,
+        peak_pass_all_drop_pp: 50.0,
+        consecutive_pass_at_1_drops: 1,
+        consecutive_pass_all_drops: 1,
+    };
+
+    // 1. Spoofed present_in_latest=false when runs_observed == points.len() must fail closed
+    let mut spoofed_cat = make_base();
+    spoofed_cat.category_trends.push(TrendCategorySummary {
+        category: "Work".to_string(),
+        runs_observed: 2,
+        present_in_latest: false,
+        ..Default::default()
+    });
+    assert!(
+        evaluate_bench_trend_gates(&spoofed_cat, &TrendGateThresholds::default()).is_err(),
+        "runs_observed == points.len() with present_in_latest=false must fail closed"
+    );
+
+    // 2. Spoofed present_in_latest=true when listed in removed_suites must fail closed
+    let mut removed_present_suite = make_base();
+    removed_present_suite.removed_suites.push("s1".to_string());
+    removed_present_suite.suite_trends.push(TrendSuiteSummary {
+        suite_name: "s1".to_string(),
+        runs_observed: 1,
+        present_in_latest: true,
+        ..Default::default()
+    });
+    assert!(
+        evaluate_bench_trend_gates(&removed_present_suite, &TrendGateThresholds::default())
+            .is_err(),
+        "removed suite with present_in_latest=true must fail closed"
+    );
+
+    // 3. runs_observed == 0 or > points.len() must fail closed
+    let mut zero_obs = make_base();
+    zero_obs.suite_trends.push(TrendSuiteSummary {
+        suite_name: "s1".to_string(),
+        runs_observed: 0,
+        ..Default::default()
+    });
+    assert!(evaluate_bench_trend_gates(&zero_obs, &TrendGateThresholds::default()).is_err());
+
+    let mut over_obs = make_base();
+    over_obs.category_trends.push(TrendCategorySummary {
+        category: "Work".to_string(),
+        runs_observed: 3,
+        ..Default::default()
+    });
+    assert!(evaluate_bench_trend_gates(&over_obs, &TrendGateThresholds::default()).is_err());
+
+    // 4. run_count != points.len() must fail closed
+    let mut bad_run_count = make_base();
+    bad_run_count.run_count = 99;
+    assert!(evaluate_bench_trend_gates(&bad_run_count, &TrendGateThresholds::default()).is_err());
+
+    // 5. Non-finite top-level delta must fail closed
+    let mut nan_delta = make_base();
+    nan_delta.pass_at_1_delta_pp = f64::NAN;
+    assert!(evaluate_bench_trend_gates(&nan_delta, &TrendGateThresholds::default()).is_err());
+
+    // 6. Tampered top-level delta (0.0 despite 100 -> 50 drop in points) cannot bypass drop gates
+    let mut tampered_delta = make_base();
+    tampered_delta.pass_at_1_delta_pp = 0.0;
+    tampered_delta.pass_all_delta_pp = 0.0;
+    let delta_gates = TrendGateThresholds {
+        max_pass_at_1_drop_pp: Some(10.0),
+        max_pass_all_drop_pp: Some(10.0),
+        ..Default::default()
+    };
+    let violations =
+        evaluate_bench_trend_gates(&tampered_delta, &delta_gates).expect("evaluate tampered delta");
+    assert_eq!(violations.len(), 2, "violations: {violations:?}");
 }
 
 #[test]
@@ -830,6 +1044,60 @@ fn binary_cli_enforces_slice36_ceilings_and_streaks_for_bench_trend_and_bench_tr
         "expected exit 0, stderr: {}",
         String::from_utf8_lossy(&ok_dir.stderr)
     );
+
+    // Pack-report binary CLI failure-path for --max-suite-latest-p95-latency-us and --max-suite-latest-vision-tokens
+    let pack_dir = unique_temp_dir("bin_cli_pack");
+    let pk0 = pack_dir.join("01_pack.json");
+    let pk1 = pack_dir.join("02_pack.json");
+    write_json(
+        &pk0,
+        &make_pack_report(vec![
+            make_suite_report(
+                "fast",
+                vec![make_task("f1", BenchCategory::Work, true, true, 100, 0)],
+            ),
+            make_suite_report(
+                "slow",
+                vec![make_task("s1", BenchCategory::Work, true, true, 200, 0)],
+            ),
+        ]),
+    );
+    write_json(
+        &pk1,
+        &make_pack_report(vec![
+            make_suite_report(
+                "fast",
+                vec![make_task("f1", BenchCategory::Work, true, true, 100, 0)],
+            ),
+            make_suite_report(
+                "slow",
+                vec![make_task("s1", BenchCategory::Work, true, true, 1200, 6)],
+            ),
+        ]),
+    );
+    let fail_pack = Command::new(bin)
+        .args([
+            "--bench-trend",
+            pk0.to_str().unwrap(),
+            pk1.to_str().unwrap(),
+            "--max-suite-latest-p95-latency-us",
+            "500",
+            "--max-suite-latest-vision-tokens",
+            "5",
+        ])
+        .output()
+        .expect("run pack --bench-trend");
+    assert!(!fail_pack.status.success());
+    let pack_stderr = String::from_utf8_lossy(&fail_pack.stderr);
+    assert!(
+        pack_stderr.contains("max_suite_latest_p95_latency_us"),
+        "pack_stderr: {pack_stderr}"
+    );
+    assert!(
+        pack_stderr.contains("max_suite_latest_vision_tokens"),
+        "pack_stderr: {pack_stderr}"
+    );
+    let _ = fs::remove_dir_all(&pack_dir);
 
     let help = Command::new(bin)
         .arg("--help")
