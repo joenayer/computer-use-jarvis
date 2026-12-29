@@ -567,10 +567,12 @@ fn looks_like_bare_domain_candidate(candidate: &str) -> bool {
 }
 
 fn is_ipv6_with_optional_zone(candidate: &str) -> bool {
-    candidate
-        .split('%')
-        .next()
-        .is_some_and(|addr| addr.parse::<Ipv6Addr>().is_ok())
+    match candidate.split_once('%') {
+        Some((addr, zone)) => {
+            addr.parse::<Ipv6Addr>().is_ok() && !zone.chars().any(char::is_whitespace)
+        }
+        None => candidate.parse::<Ipv6Addr>().is_ok(),
+    }
 }
 
 fn extract_host_candidate(token: &str) -> &str {

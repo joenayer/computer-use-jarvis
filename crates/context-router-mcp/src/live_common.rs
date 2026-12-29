@@ -15,7 +15,10 @@ pub(crate) fn validate_bearer_api_key(layer: &str, raw: &str) -> Result<String, 
     if trimmed.is_empty() {
         return Err(format!("{layer} API key must not be empty"));
     }
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("bearer ") {
+    if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+    {
         return Err(format!("{layer} API key must omit the `Bearer ` prefix"));
     }
     if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
