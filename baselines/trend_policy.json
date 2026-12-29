@@ -30,5 +30,13 @@
   "min_suite_latest_pass_all_pct": 90.0,
   "max_suite_peak_pass_at_1_drop_pp": 0.0,
   "max_suite_peak_pass_all_drop_pp": 0.0,
-  "max_suite_latest_transport_errors": 0
+  "max_suite_latest_transport_errors": 0,
+  "max_latest_p95_latency_us": 5000000,
+  "max_latest_vision_tokens": 0,
+  "max_category_latest_p95_latency_us": 5000000,
+  "max_category_latest_vision_tokens": 0,
+  "max_suite_latest_p95_latency_us": 5000000,
+  "max_suite_latest_vision_tokens": 0,
+  "max_consecutive_pass_at_1_drops": 0,
+  "max_consecutive_pass_all_drops": 0
 }
