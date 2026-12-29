@@ -152,6 +152,12 @@ fn canonicalize_fingerprint_arguments(tool: &str, arguments: &Value, depth: usiz
             Value::String(action.trim().to_ascii_lowercase()),
         );
     }
+    if let Some(Value::String(key)) = canonical.get("key") {
+        canonical.insert(
+            "key".to_string(),
+            Value::String(key.trim().to_ascii_lowercase()),
+        );
+    }
     if tool == "batch"
         && depth < MAX_BATCH_DEPTH
         && let Some(Value::Array(steps)) = canonical.get("steps")

@@ -571,15 +571,28 @@ fn extract_host_candidate(token: &str) -> &str {
     if let Some(after_open) = authority.strip_prefix('[') {
         return after_open.split(']').next().unwrap_or(after_open);
     }
+    if authority.parse::<Ipv6Addr>().is_ok() {
+        return authority;
+    }
     authority.split(':').next().unwrap_or(authority)
+}
+
+fn starts_with_bracketed_ipv6(token: &str) -> bool {
+    token
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']'))
+        .is_some_and(|(inner, _)| inner.parse::<Ipv6Addr>().is_ok())
 }
 
 fn strip_token_wrappers(raw_token: &str) -> &str {
     let mut token = raw_token.trim();
     loop {
-        let next = token
+        let mut next = token
             .trim_start_matches(['"', '\'', '(', '<', '`', '{'])
             .trim_end_matches(['"', '\'', ')', '>', '`', '}', ',', ';', '.', '!', '?']);
+        if !starts_with_bracketed_ipv6(next) {
+            next = next.trim_start_matches('[').trim_end_matches(']');
+        }
         if next.len() == token.len() {
             break;
         }
