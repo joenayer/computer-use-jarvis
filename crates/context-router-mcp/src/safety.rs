@@ -406,7 +406,7 @@ const SENSITIVE_TEXT_FIELD_PHRASES: &[&str] = &[
 ];
 
 fn is_text_entry_ui_action(call: &McpToolCall) -> bool {
-    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+    if !matches!(call.tool.trim(), "browser_act" | "desktop_act") {
         return false;
     }
     let action = call
@@ -414,8 +414,23 @@ fn is_text_entry_ui_action(call: &McpToolCall) -> bool {
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     matches!(action.as_str(), "fill" | "type" | "select")
+}
+
+fn is_navigate_ui_action(call: &McpToolCall) -> bool {
+    if !matches!(call.tool.trim(), "browser_act" | "desktop_act") {
+        return false;
+    }
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    action == "navigate"
 }
 
 fn split_sensitive_tokens(text: &str) -> Vec<String> {
@@ -468,7 +483,7 @@ fn detect_sensitive_text_field(text: &str) -> Option<&'static str> {
 }
 
 fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
-    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+    if !matches!(call.tool.trim(), "browser_act" | "desktop_act") {
         return false;
     }
     let action = call
@@ -497,7 +512,7 @@ fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
 }
 
 fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
-    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+    if !matches!(call.tool.trim(), "browser_act" | "desktop_act") {
         return false;
     }
     let action = call
@@ -505,6 +520,7 @@ fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     matches!(
         action.as_str(),
@@ -534,7 +550,9 @@ fn evaluate_recursive(
         };
     }
 
-    if call.tool == "batch" {
+    let tool = call.tool.trim();
+
+    if tool == "batch" {
         let Some(steps) = call.arguments.get("steps").and_then(Value::as_array) else {
             return SafetyVerdict::Block {
                 reason: "malformed batch payload: missing steps array".to_string(),
@@ -573,7 +591,7 @@ fn evaluate_recursive(
         return SafetyVerdict::Allow;
     }
 
-    if call.tool == "shell_exec" {
+    if tool == "shell_exec" {
         let cmd = call
             .arguments
             .get("command")
@@ -589,12 +607,13 @@ fn evaluate_recursive(
         }
     }
 
-    if call.tool == "fs_write" {
+    if tool == "fs_write" {
         let action = call
             .arguments
             .get("action")
             .and_then(Value::as_str)
             .unwrap_or("")
+            .trim()
             .to_ascii_lowercase();
         if matches!(action.as_str(), "delete" | "unlink" | "truncate") {
             return SafetyVerdict::Block {
@@ -611,7 +630,19 @@ fn evaluate_recursive(
         }
     }
 
-    if matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+    if matches!(tool, "browser_act" | "desktop_act") {
+        if is_navigate_ui_action(call) {
+            let Some(url) = call.arguments.get("url").and_then(Value::as_str) else {
+                return SafetyVerdict::Block {
+                    reason: "browser_act(navigate) missing required url string".to_string(),
+                };
+            };
+            if let Err(err) = crate::url_resolver::validate_safe_url(url) {
+                return SafetyVerdict::Block {
+                    reason: format!("unsafe navigate url blocked: {err}"),
+                };
+            }
+        }
         let label = ui_ctx
             .and_then(|c| c.control_label.as_deref())
             .map(str::trim)

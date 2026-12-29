@@ -574,11 +574,30 @@ fn extract_host_candidate(token: &str) -> &str {
     authority.split(':').next().unwrap_or(authority)
 }
 
+fn strip_token_wrappers(raw_token: &str) -> &str {
+    let mut token = raw_token.trim();
+    loop {
+        let next = token.trim_end_matches([',', ';', '.', '!', '?']);
+        let next = next
+            .strip_prefix('"')
+            .and_then(|s| s.strip_suffix('"'))
+            .or_else(|| next.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+            .or_else(|| next.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
+            .or_else(|| next.strip_prefix('<').and_then(|s| s.strip_suffix('>')))
+            .unwrap_or(next);
+        if next.len() == token.len() {
+            break;
+        }
+        token = next;
+    }
+    token
+}
+
 fn validate_compound_url_token(
     raw_token: &str,
     is_nav_position: bool,
 ) -> Result<(), UrlResolveError> {
-    let token = raw_token.trim_end_matches([',', ';', '.', '!', '?']);
+    let token = strip_token_wrappers(raw_token);
     if token.is_empty() {
         return Ok(());
     }
@@ -614,8 +633,16 @@ fn validate_compound_url_token(
 fn validate_compound_target_tokens(target: &str) -> Result<(), UrlResolveError> {
     let tokens: Vec<&str> = target.split_whitespace().collect();
     for (idx, token) in tokens.iter().enumerate() {
-        let prev = idx.checked_sub(1).map(|i| tokens[i].to_ascii_lowercase());
-        let prev2 = idx.checked_sub(2).map(|i| tokens[i].to_ascii_lowercase());
+        let prev = idx.checked_sub(1).map(|i| {
+            tokens[i]
+                .trim_end_matches([',', ';', '.', '!', '?'])
+                .to_ascii_lowercase()
+        });
+        let prev2 = idx.checked_sub(2).map(|i| {
+            tokens[i]
+                .trim_end_matches([',', ';', '.', '!', '?'])
+                .to_ascii_lowercase()
+        });
         let is_nav_position = idx == 0
             || matches!(prev.as_deref(), Some("open" | "visit"))
             || (prev.as_deref() == Some("to")
