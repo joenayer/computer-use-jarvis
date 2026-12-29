@@ -577,14 +577,9 @@ fn extract_host_candidate(token: &str) -> &str {
 fn strip_token_wrappers(raw_token: &str) -> &str {
     let mut token = raw_token.trim();
     loop {
-        let next = token.trim_end_matches([',', ';', '.', '!', '?']);
-        let next = next
-            .strip_prefix('"')
-            .and_then(|s| s.strip_suffix('"'))
-            .or_else(|| next.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-            .or_else(|| next.strip_prefix('(').and_then(|s| s.strip_suffix(')')))
-            .or_else(|| next.strip_prefix('<').and_then(|s| s.strip_suffix('>')))
-            .unwrap_or(next);
+        let next = token
+            .trim_start_matches(['"', '\'', '(', '<'])
+            .trim_end_matches(['"', '\'', ')', '>', ',', ';', '.', '!', '?']);
         if next.len() == token.len() {
             break;
         }

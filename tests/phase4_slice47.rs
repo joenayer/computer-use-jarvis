@@ -1,7 +1,8 @@
 use jarvis_context_router_mcp::McpToolCall;
 use jarvis_context_router_mcp::ril::compile_ril;
 use jarvis_context_router_mcp::safety::{
-    IrreversibleCategory, SafetyVerdict, TargetUiContext, evaluate_tool_call, guard_tool_call,
+    IrreversibleCategory, SafetyVerdict, TargetUiContext, compute_action_fingerprint,
+    compute_origin_bound_fingerprint, evaluate_tool_call, guard_tool_call,
 };
 use jarvis_context_router_mcp::url_resolver::{UrlResolveError, resolve_voice_url};
 use serde_json::json;
@@ -201,4 +202,212 @@ fn compound_url_tokens_handle_wrapped_schemes_and_punctuated_nav_verbs() {
         resolve_voice_url("open Settings and type ada@example.com into Email", None),
         Ok(None)
     );
+}
+
+#[test]
+fn safety_normalizes_case_variant_tools_and_guards_alternative_browser_surfaces() {
+    // Mixed-case tool names must never bypass shell_exec, fs_write, batch, or browser/desktop guards.
+    let upper_shell = McpToolCall::new("SHELL_EXEC", json!({ "command": "rm -rf /tmp/x" }));
+    assert!(matches!(
+        evaluate_tool_call(&upper_shell, None),
+        SafetyVerdict::Block { .. }
+    ));
+
+    let mixed_fs = McpToolCall::new(
+        "Fs_Write",
+        json!({ "action": "delete", "path": "important.txt" }),
+    );
+    assert!(matches!(
+        evaluate_tool_call(&mixed_fs, None),
+        SafetyVerdict::Block { .. }
+    ));
+
+    let mixed_nav = McpToolCall::new(
+        "Browser_Act",
+        json!({ "action": "navigate", "url": "javascript:alert(1)" }),
+    );
+    assert!(matches!(
+        evaluate_tool_call(&mixed_nav, None),
+        SafetyVerdict::Block { .. }
+    ));
+
+    let upper_batch = McpToolCall::new(
+        " BATCH ",
+        json!({
+            "steps": [
+                { "tool": "Desktop_Act", "arguments": { "action": "navigate", "url": "http://localhost:9222/json" } }
+            ]
+        }),
+    );
+    assert!(matches!(
+        evaluate_tool_call(&upper_batch, None),
+        SafetyVerdict::Block { .. }
+    ));
+
+    // Padded " batch " aggregating RequireConfirmation (not just Block).
+    let confirm_batch = McpToolCall::new(
+        " batch ",
+        json!({
+            "steps": [
+                { "tool": "fs_write", "arguments": { "action": "overwrite", "path": "notes.txt" } }
+            ]
+        }),
+    );
+    assert!(matches!(
+        evaluate_tool_call(&confirm_batch, None),
+        SafetyVerdict::RequireConfirmation {
+            category: IrreversibleCategory::Delete,
+            ..
+        }
+    ));
+
+    // desktop_act(navigate) missing url reports desktop_act(navigate) and blocks fail-closed.
+    let desktop_missing = McpToolCall::new("desktop_act", json!({ "action": "navigate" }));
+    match evaluate_tool_call(&desktop_missing, None) {
+        SafetyVerdict::Block { reason } => {
+            assert!(
+                reason.contains("desktop_act(navigate)"),
+                "expected desktop_act(navigate) in reason, got: {reason}"
+            );
+        }
+        other => panic!("expected Block for desktop_act missing url, got {other:?}"),
+    }
+
+    // Missing or non-string shell_exec command fails closed.
+    for bad_args in [
+        json!({}),
+        json!({ "command": 42 }),
+        json!({ "command": "   " }),
+    ] {
+        let call = McpToolCall::new("shell_exec", bad_args);
+        assert!(matches!(
+            evaluate_tool_call(&call, None),
+            SafetyVerdict::Block { .. }
+        ));
+    }
+
+    // Alternative browser surfaces: browser_tabs(url), browser_inspect(fetch_url), browser_eval.
+    let bad_tab = McpToolCall::new(
+        "browser_tabs",
+        json!({ "action": "new", "url": "javascript:alert(1)" }),
+    );
+    assert!(matches!(
+        evaluate_tool_call(&bad_tab, None),
+        SafetyVerdict::Block { .. }
+    ));
+    let non_string_tab = McpToolCall::new("browser_tabs", json!({ "action": "new", "url": 9222 }));
+    assert!(matches!(
+        evaluate_tool_call(&non_string_tab, None),
+        SafetyVerdict::Block { .. }
+    ));
+    let blank_tab = McpToolCall::new("browser_tabs", json!({ "action": "new" }));
+    assert_eq!(evaluate_tool_call(&blank_tab, None), SafetyVerdict::Allow);
+    let safe_tab = McpToolCall::new(
+        "browser_tabs",
+        json!({ "action": "new", "url": "https://example.com" }),
+    );
+    assert_eq!(evaluate_tool_call(&safe_tab, None), SafetyVerdict::Allow);
+
+    let bad_fetch = McpToolCall::new(
+        "browser_inspect",
+        json!({ "action": "fetch_url", "fetch_url": "http://169.254.169.254/latest/meta-data" }),
+    );
+    assert!(matches!(
+        evaluate_tool_call(&bad_fetch, None),
+        SafetyVerdict::Block { .. }
+    ));
+    let missing_fetch = McpToolCall::new("browser_inspect", json!({ "action": "fetch_url" }));
+    assert!(matches!(
+        evaluate_tool_call(&missing_fetch, None),
+        SafetyVerdict::Block { .. }
+    ));
+    let safe_fetch = McpToolCall::new(
+        "browser_inspect",
+        json!({ "action": "fetch_url", "fetch_url": "https://example.com/docs" }),
+    );
+    assert_eq!(evaluate_tool_call(&safe_fetch, None), SafetyVerdict::Allow);
+
+    let eval_call = McpToolCall::new("Browser_Eval", json!({ "script": "document.cookie" }));
+    assert!(matches!(
+        evaluate_tool_call(&eval_call, None),
+        SafetyVerdict::Block { .. }
+    ));
+}
+
+#[test]
+fn safety_navigate_ignores_stale_ui_ctx_and_fingerprints_are_canonical() {
+    let delete_ctx = TargetUiContext {
+        control_label: Some("Delete Account".to_string()),
+        nearby_text: None,
+        control_role: Some("button".to_string()),
+    };
+
+    // Safe navigate remains Allow even when stale irreversible ui_ctx is present.
+    let safe_nav = McpToolCall::new(
+        "browser_act",
+        json!({ "action": "navigate", "url": "https://example.com" }),
+    );
+    assert_eq!(
+        evaluate_tool_call(&safe_nav, Some(&delete_ctx)),
+        SafetyVerdict::Allow
+    );
+
+    // Unsafe navigate still Blocks even when ui_ctx is present.
+    let unsafe_nav = McpToolCall::new(
+        "desktop_act",
+        json!({ "action": " navigate ", "url": "file:///etc/passwd" }),
+    );
+    assert!(matches!(
+        evaluate_tool_call(&unsafe_nav, Some(&delete_ctx)),
+        SafetyVerdict::Block { .. }
+    ));
+
+    // Canonical fingerprint: whitespace-padded / mixed-case tool & action match canonical call.
+    let canonical = McpToolCall::new("browser_act", json!({ "action": "click", "index": 3 }));
+    let padded = McpToolCall::new(" Browser_Act ", json!({ "action": " CLICK ", "index": 3 }));
+    assert_eq!(
+        compute_action_fingerprint(&canonical, Some(&delete_ctx)),
+        compute_action_fingerprint(&padded, Some(&delete_ctx))
+    );
+    assert_eq!(
+        compute_origin_bound_fingerprint(
+            &canonical,
+            Some(&delete_ctx),
+            Some("Chrome"),
+            Some("t1"),
+            Some("https://example.com"),
+        ),
+        compute_origin_bound_fingerprint(
+            &padded,
+            Some(&delete_ctx),
+            Some("Chrome"),
+            Some("t1"),
+            Some("https://example.com"),
+        )
+    );
+}
+
+#[test]
+fn compound_url_tokens_reject_asymmetric_wrappers_and_wrapped_ipv6_debug_ports() {
+    // Unmatched/asymmetric leading wrappers must not bypass forbidden scheme or loopback port checks.
+    assert_eq!(
+        resolve_voice_url("open Settings and visit \"javascript:alert(1)", None),
+        Err(UrlResolveError::ForbiddenScheme("javascript".to_string()))
+    );
+    assert_eq!(
+        resolve_voice_url("open Settings and visit (javascript:alert(1)\"", None),
+        Err(UrlResolveError::ForbiddenScheme("javascript".to_string()))
+    );
+    assert!(matches!(
+        resolve_voice_url("open Settings and visit (localhost:9222", None),
+        Err(UrlResolveError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        resolve_voice_url("open Settings and visit ([::1]:9222", None),
+        Err(UrlResolveError::InvalidUrl(_))
+    ));
+    assert!(matches!(
+        resolve_voice_url("open Settings and visit ([::1]:9222),", None),
+        Err(UrlResolveError::InvalidUrl(_))
+    ));
 }
