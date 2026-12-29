@@ -33,6 +33,7 @@ pub(crate) fn is_invisible_tag_char(ch: char) -> bool {
     matches!(
         ch,
         '\x00'..='\x08'
+            | '\x0B'..='\x0C'
             | '\x0E'..='\x1F'
             | '\x7F'
             | '\u{0080}'..='\u{009F}'

@@ -58,8 +58,9 @@ pub(crate) fn remaining_budget(
     }
 }
 
-/// Read and sanitize the first chunk of a non-2xx HTTP error body while honoring
-/// `abort_signal`, the overall `deadline`, and `read_timeout.min(MAX_ERROR_BODY_READ_TIMEOUT)`.
+/// Read and sanitize up to the bounded scan window of a non-2xx HTTP error body
+/// across multiple chunks while honoring `abort_signal`, the overall `deadline`,
+/// and `read_timeout.min(MAX_ERROR_BODY_READ_TIMEOUT)`.
 ///
 /// Returns `None` if `abort_signal` fired before or while reading the error body.
 pub(crate) async fn read_http_error_snippet(
@@ -73,22 +74,48 @@ pub(crate) async fn read_http_error_snippet(
     if abort_signal.is_aborted() {
         return None;
     }
-    let mut err_snippet = String::new();
     let max_err_timeout = read_timeout.min(MAX_ERROR_BODY_READ_TIMEOUT);
-    if let Some(err_budget) = remaining_budget(deadline, max_err_timeout) {
+    let Some(err_budget) = remaining_budget(deadline, max_err_timeout) else {
+        return Some(String::new());
+    };
+    let err_deadline = tokio::time::Instant::now() + err_budget;
+    let has_key = api_key.map(str::trim).is_some_and(|k| !k.is_empty());
+    let max_bytes = if has_key {
+        MAX_ERROR_SNIPPET_SCAN_BYTES.saturating_add(MAX_API_KEY_STRADDLE_PAD_BYTES)
+    } else {
+        MAX_ERROR_SNIPPET_SCAN_BYTES
+    };
+    let mut raw_buf = Vec::new();
+    while raw_buf.len() < max_bytes {
+        let Some(step_budget) = remaining_budget(err_deadline, err_budget) else {
+            break;
+        };
         let err_chunk = tokio::select! {
             biased;
             () = wait_for_abort(abort_signal) => return None,
-            res = tokio::time::timeout(err_budget, response.chunk()) => res.ok(),
+            res = tokio::time::timeout(step_budget, response.chunk()) => res.ok(),
         };
-        if let Some(Ok(Some(chunk))) = err_chunk {
-            err_snippet = sanitize_error_snippet(&chunk, custom_mask_patterns, api_key);
+        match err_chunk {
+            Some(Ok(Some(chunk))) => {
+                let remaining = max_bytes - raw_buf.len();
+                let take = chunk.len().min(remaining);
+                raw_buf.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
         }
     }
     if abort_signal.is_aborted() {
         return None;
     }
-    Some(err_snippet)
+    if raw_buf.is_empty() {
+        Some(String::new())
+    } else {
+        Some(sanitize_error_snippet(
+            &raw_buf,
+            custom_mask_patterns,
+            api_key,
+        ))
+    }
 }
 
 fn decode_bounded_prefix(raw: &[u8]) -> String {
@@ -96,9 +123,9 @@ fn decode_bounded_prefix(raw: &[u8]) -> String {
     String::from_utf8_lossy(bounded).into_owned()
 }
 
-/// Trim a trailing incomplete UTF-8 multi-byte sequence (1–3 bytes) caused by
-/// slicing a byte buffer at a fixed byte cap so `String::from_utf8_lossy` does
-/// not synthesize a trailing `\u{FFFD}` that would defeat prefix redaction.
+/// Trim a trailing incomplete valid RFC 3629 UTF-8 multi-byte sequence (1–3 bytes)
+/// caused by slicing a byte buffer at a fixed byte cap so `String::from_utf8_lossy`
+/// does not synthesize a trailing `\u{FFFD}` that would defeat prefix redaction.
 fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
     let len = bytes.len();
     if len == 0 {
@@ -110,22 +137,9 @@ fn trim_trailing_incomplete_utf8(bytes: &[u8]) -> &[u8] {
         lead_idx -= 1;
         steps += 1;
     }
-    let lead = bytes[lead_idx];
-    let expected_len = if lead < 0x80 {
-        1
-    } else if (lead & 0xE0) == 0xC0 {
-        2
-    } else if (lead & 0xF0) == 0xE0 {
-        3
-    } else if (lead & 0xF8) == 0xF0 {
-        4
-    } else {
-        return bytes;
-    };
-    if len - lead_idx < expected_len {
-        &bytes[..lead_idx]
-    } else {
-        bytes
+    match std::str::from_utf8(&bytes[lead_idx..]) {
+        Err(err) if err.valid_up_to() == 0 && err.error_len().is_none() => &bytes[..lead_idx],
+        _ => bytes,
     }
 }
 
@@ -254,4 +268,65 @@ pub(crate) fn sanitize_error_snippet(
         .collect::<String>()
         .trim()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::trim_trailing_incomplete_utf8;
+
+    #[test]
+    fn trim_trailing_incomplete_utf8_handles_complete_and_empty_inputs() {
+        assert_eq!(trim_trailing_incomplete_utf8(b""), b"");
+        assert_eq!(trim_trailing_incomplete_utf8(b"hello"), b"hello");
+        // Complete 2-byte (U+00E9), 3-byte (U+200B), and 4-byte (U+E0001) sequences.
+        assert_eq!(
+            trim_trailing_incomplete_utf8("café".as_bytes()),
+            "café".as_bytes()
+        );
+        assert_eq!(
+            trim_trailing_incomplete_utf8("a\u{200B}".as_bytes()),
+            "a\u{200B}".as_bytes()
+        );
+        assert_eq!(
+            trim_trailing_incomplete_utf8("a\u{E0001}".as_bytes()),
+            "a\u{E0001}".as_bytes()
+        );
+    }
+
+    #[test]
+    fn trim_trailing_incomplete_utf8_trims_valid_incomplete_multibyte_tails() {
+        // 1-of-2 (0xC3 from U+00E9 = C3 A9)
+        assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xC3]), b"a");
+        // 1-of-3 and 2-of-3 (from U+200B = E2 80 8B)
+        assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xE2]), b"a");
+        assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xE2, 0x80]), b"a");
+        // 1-of-4, 2-of-4, 3-of-4 (from U+E0001 = F3 A0 80 81)
+        assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xF3]), b"a");
+        assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xF3, 0xA0]), b"a");
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0xF3, 0xA0, 0x80]),
+            b"a"
+        );
+    }
+
+    #[test]
+    fn trim_trailing_incomplete_utf8_preserves_invalid_leads_and_lone_continuations() {
+        // Lone continuation byte and 4+ continuation bytes are not incomplete valid sequences.
+        assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0x80]), &[b'a', 0x80]);
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0x80, 0x80, 0x80, 0x80]),
+            &[b'a', 0x80, 0x80, 0x80, 0x80]
+        );
+        // RFC 3629 forbids overlong 2-byte leads 0xC0..=0xC1 and >U+10FFFF leads 0xF5..=0xF7.
+        assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xC0]), &[b'a', 0xC0]);
+        assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xC1]), &[b'a', 0xC1]);
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0xF5, 0x80]),
+            &[b'a', 0xF5, 0x80]
+        );
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0xF7, 0x80, 0x80]),
+            &[b'a', 0xF7, 0x80, 0x80]
+        );
+    }
 }
