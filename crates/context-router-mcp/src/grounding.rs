@@ -26,6 +26,29 @@ const ACTION_PREFIXES: &[&str] = &[
     "hit ",
 ];
 
+const FILL_VALUE_FIRST_PREFIXES: &[&str] = &["type ", "enter ", "put "];
+const FILL_FIELD_WITH_PREFIXES: &[&str] = &["fill out ", "fill in ", "fill "];
+const FILL_FIELD_TO_PREFIXES: &[&str] = &["set "];
+const SEARCH_PREFIXES: &[&str] = &["search for ", "search "];
+
+const FILLABLE_ROLES: &[&str] = &[
+    "textbox",
+    "searchbox",
+    "input",
+    "textarea",
+    "combobox",
+    "spinbutton",
+    "email",
+    "tel",
+    "url",
+    "number",
+    "password",
+];
+
+const FIELD_SUFFIXES: &[&str] = &[" textbox", " field", " input", " box", " bar"];
+
+const SEARCH_LABEL_WORDS: &[&str] = &["search", "find", "query"];
+
 const NEGATION_PREFIXES: &[&str] = &["don't ", "dont ", "do not ", "never ", "not "];
 
 /// High-risk words that must NEVER be silently absorbed by a partial subset match
@@ -235,10 +258,332 @@ fn score_control(query_norm: &str, query_words: &[String], control: &VisibleCont
     0
 }
 
-/// Ground a direct voice command (e.g. `"click Save"`) against visible snapshot controls
-/// without calling any LLM.
+fn is_fillable_control(control: &VisibleControl) -> bool {
+    match control.role.as_deref() {
+        None => true,
+        Some(role) => FILLABLE_ROLES.iter().any(|r| r.eq_ignore_ascii_case(role)),
+    }
+}
+
+fn strip_prefix_ascii_ci<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    if raw.len() >= prefix.len() && raw.is_char_boundary(prefix.len()) {
+        let head = &raw[..prefix.len()];
+        if head.eq_ignore_ascii_case(prefix) {
+            return Some(&raw[prefix.len()..]);
+        }
+    }
+    None
+}
+
+fn split_first_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'a str)> {
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in raw.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            continue;
+        }
+        let end = idx + delim.len();
+        if end <= raw.len()
+            && raw.is_char_boundary(end)
+            && raw[idx..end].eq_ignore_ascii_case(delim)
+        {
+            return Some((&raw[..idx], &raw[end..]));
+        }
+    }
+    None
+}
+
+fn split_last_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'a str)> {
+    let mut found = None;
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in raw.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            continue;
+        }
+        let end = idx + delim.len();
+        if end <= raw.len()
+            && raw.is_char_boundary(end)
+            && raw[idx..end].eq_ignore_ascii_case(delim)
+        {
+            found = Some((&raw[..idx], &raw[end..]));
+        }
+    }
+    found
+}
+
+fn strip_matching_quotes(raw: &str) -> &str {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        return &raw[1..raw.len() - 1];
+    }
+    raw
+}
+
+fn clean_fill_value(raw: &str) -> Option<String> {
+    let no_ctrl: String = raw.chars().filter(|c| !c.is_control()).collect();
+    let trimmed = no_ctrl.trim();
+    let unquoted = strip_matching_quotes(trimmed).trim();
+    if unquoted.is_empty() {
+        None
+    } else {
+        Some(unquoted.to_string())
+    }
+}
+
+fn clean_field_target(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+    let mut cleaned = lower.strip_prefix("the ").unwrap_or(&lower).trim();
+    loop {
+        let mut stripped_any = false;
+        for suffix in FIELD_SUFFIXES {
+            if let Some(stripped) = cleaned.strip_suffix(suffix) {
+                let candidate = stripped.trim();
+                if !candidate.is_empty() {
+                    cleaned = candidate;
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_any {
+            break;
+        }
+    }
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(normalize_text(cleaned))
+    }
+}
+
+enum ParsedFillCommand {
+    Targeted { field_query: String, value: String },
+    Search { value: String },
+}
+
+const COMPOUND_STEP_MARKERS: &[&str] = &[
+    " and then ",
+    " and click ",
+    " and press ",
+    " and tap ",
+    " and open ",
+    " and submit ",
+    " and type ",
+    " and fill ",
+    " and enter ",
+    " and put ",
+    " and set ",
+    " and search ",
+    " then click ",
+    " then press ",
+    " then open ",
+    " then submit ",
+    " then type ",
+    " then fill ",
+    " then enter ",
+    " then put ",
+    " then set ",
+    " then search ",
+];
+
+fn looks_like_unquoted_compound_step(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        return false;
+    }
+    let lower = trimmed.to_lowercase();
+    lower.starts_with("and ")
+        || lower.starts_with("then ")
+        || COMPOUND_STEP_MARKERS.iter().any(|m| lower.contains(m))
+}
+
+fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+
+    for prefix in FILL_VALUE_FIRST_PREFIXES {
+        if let Some(rest) = strip_prefix_ascii_ci(trimmed, prefix) {
+            let split = split_last_delimiter_ci(rest, " into ")
+                .or_else(|| split_last_delimiter_ci(rest, " in "));
+            if let Some((raw_val, raw_field)) = split {
+                if looks_like_unquoted_compound_step(raw_val)
+                    || looks_like_unquoted_compound_step(raw_field)
+                {
+                    return None;
+                }
+                let value = clean_fill_value(raw_val)?;
+                let field_query = clean_field_target(raw_field)?;
+                return Some(ParsedFillCommand::Targeted { field_query, value });
+            }
+            return None;
+        }
+    }
+
+    for prefix in FILL_FIELD_WITH_PREFIXES {
+        if let Some(rest) = strip_prefix_ascii_ci(trimmed, prefix) {
+            let (raw_field, raw_val) = split_first_delimiter_ci(rest, " with ")?;
+            if looks_like_unquoted_compound_step(raw_field)
+                || looks_like_unquoted_compound_step(raw_val)
+            {
+                return None;
+            }
+            let field_query = clean_field_target(raw_field)?;
+            let value = clean_fill_value(raw_val)?;
+            return Some(ParsedFillCommand::Targeted { field_query, value });
+        }
+    }
+
+    for prefix in FILL_FIELD_TO_PREFIXES {
+        if let Some(rest) = strip_prefix_ascii_ci(trimmed, prefix) {
+            let (raw_field, raw_val) = split_first_delimiter_ci(rest, " to ")?;
+            if looks_like_unquoted_compound_step(raw_field)
+                || looks_like_unquoted_compound_step(raw_val)
+            {
+                return None;
+            }
+            let field_query = clean_field_target(raw_field)?;
+            let value = clean_fill_value(raw_val)?;
+            return Some(ParsedFillCommand::Targeted { field_query, value });
+        }
+    }
+
+    for prefix in SEARCH_PREFIXES {
+        if let Some(rest) = strip_prefix_ascii_ci(trimmed, prefix) {
+            if (*prefix == "search " && rest.trim().eq_ignore_ascii_case("for"))
+                || looks_like_unquoted_compound_step(rest)
+            {
+                return None;
+            }
+            let value = clean_fill_value(rest)?;
+            return Some(ParsedFillCommand::Search { value });
+        }
+    }
+
+    None
+}
+
+fn score_search_control(control: &VisibleControl) -> u8 {
+    if control
+        .role
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("searchbox"))
+    {
+        return 100;
+    }
+    let words = tokenize_words(&control.label);
+    if words
+        .iter()
+        .any(|w| SEARCH_LABEL_WORDS.contains(&w.as_str()))
+    {
+        return 80;
+    }
+    0
+}
+
+fn ground_fill_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
+    let parsed = extract_fill_command(utterance)?;
+    let (value, best_score, mut best_matches) = match parsed {
+        ParsedFillCommand::Targeted { field_query, value } => {
+            let query_words = tokenize_words(&field_query);
+            let mut best_score = 0u8;
+            let mut best_matches: Vec<VisibleControl> = Vec::new();
+            for ctrl in controls.iter().filter(|c| is_fillable_control(c)) {
+                let score = score_control(&field_query, &query_words, ctrl);
+                if score == 0 {
+                    continue;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_matches.clear();
+                    best_matches.push(ctrl.clone());
+                } else if score == best_score {
+                    best_matches.push(ctrl.clone());
+                }
+            }
+            (value, best_score, best_matches)
+        }
+        ParsedFillCommand::Search { value } => {
+            let mut best_score = 0u8;
+            let mut best_matches: Vec<VisibleControl> = Vec::new();
+            for ctrl in controls.iter().filter(|c| is_fillable_control(c)) {
+                let score = score_search_control(ctrl);
+                if score == 0 {
+                    continue;
+                }
+                if score > best_score {
+                    best_score = score;
+                    best_matches.clear();
+                    best_matches.push(ctrl.clone());
+                } else if score == best_score {
+                    best_matches.push(ctrl.clone());
+                }
+            }
+            (value, best_score, best_matches)
+        }
+    };
+
+    let result = match best_matches.len() {
+        0 => GroundingResult::NoMatch,
+        1 => {
+            let control = best_matches.remove(0);
+            let tool_call = McpToolCall::new(
+                "browser_act",
+                json!({ "action": "fill", "index": control.index, "text": value }),
+            );
+            let ui_ctx = TargetUiContext {
+                control_label: Some(control.label.clone()),
+                nearby_text: control.nearby_text.clone(),
+                control_role: control.role.clone(),
+            };
+            GroundingResult::Grounded(GroundedAction {
+                tool_call,
+                ui_ctx,
+                control,
+                match_score: best_score,
+            })
+        }
+        _ => GroundingResult::Ambiguous {
+            candidates: best_matches,
+        },
+    };
+    Some(result)
+}
+
+/// Ground a direct voice command (e.g. `"click Save"`, `"fill Email with ada@example.com"`,
+/// or `"search for rust"`) against visible snapshot controls without calling any LLM.
 #[must_use]
 pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> GroundingResult {
+    if let Some(fill_result) = ground_fill_command(utterance, controls) {
+        return fill_result;
+    }
+
     let Some(query_norm) = extract_target_query(utterance) else {
         return GroundingResult::NoMatch;
     };
@@ -272,6 +617,7 @@ pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> Gro
             let ui_ctx = TargetUiContext {
                 control_label: Some(control.label.clone()),
                 nearby_text: control.nearby_text.clone(),
+                control_role: control.role.clone(),
             };
             GroundingResult::Grounded(GroundedAction {
                 tool_call,

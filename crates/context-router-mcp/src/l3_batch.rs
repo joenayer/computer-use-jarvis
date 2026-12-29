@@ -234,6 +234,7 @@ fn resolve_l3_step_ui_context(
     Ok(Some(TargetUiContext {
         control_label: Some(ctrl.label.clone()),
         nearby_text: ctrl.nearby_text.clone(),
+        control_role: ctrl.role.clone(),
     }))
 }
 
@@ -374,6 +375,7 @@ pub fn compile_verified_l3_batch(
                 Some(TargetUiContext {
                     control_label: (!confirm_labels.is_empty()).then(|| confirm_labels.join(" | ")),
                     nearby_text: (!confirm_nearby.is_empty()).then(|| confirm_nearby.join(" | ")),
+                    ..Default::default()
                 })
             };
         return L3BatchPreScan::RequireConfirmation {
@@ -392,6 +394,7 @@ pub fn compile_verified_l3_batch(
         Some(TargetUiContext {
             control_label: Some(grounded_labels.join(" | ")),
             nearby_text: None,
+            ..Default::default()
         })
     };
 

@@ -87,11 +87,13 @@ impl IrreversibleCategory {
     }
 }
 
-/// Optional UI target metadata (control label + nearby screen text for unnamed buttons).
+/// Optional UI target metadata (control label, role, and nearby screen text for unnamed controls).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TargetUiContext {
     pub control_label: Option<String>,
     pub nearby_text: Option<String>,
+    #[serde(default)]
+    pub control_role: Option<String>,
 }
 
 /// Result of evaluating a compiled [`McpToolCall`] against the fail-closed safety policy.
@@ -353,6 +355,115 @@ fn detect_irreversible_category(text: &str) -> Option<IrreversibleCategory> {
     best
 }
 
+const SENSITIVE_TEXT_FIELD_WORDS: &[&str] = &[
+    "password",
+    "passcode",
+    "passphrase",
+    "cvv",
+    "cvv2",
+    "cvc",
+    "cvc2",
+    "cid",
+    "csc",
+    "ssn",
+    "otp",
+    "totp",
+    "2fa",
+    "mfa",
+    "pin",
+    "epin",
+    "mpin",
+    "tpin",
+    "secret",
+    "bearer",
+    "iban",
+    "swift",
+    "routing",
+];
+
+const SENSITIVE_TEXT_FIELD_PHRASES: &[&str] = &[
+    "social security",
+    "credit card",
+    "card number",
+    "routing number",
+    "bank account",
+    "account number",
+    "secret key",
+    "api key",
+    "private key",
+    "access token",
+    "auth token",
+    "seed phrase",
+    "recovery phrase",
+    "verification code",
+    "security code",
+    "one time",
+    "pass code",
+    "pass phrase",
+];
+
+fn is_text_entry_ui_action(call: &McpToolCall) -> bool {
+    if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
+        return false;
+    }
+    let action = call
+        .arguments
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    matches!(action.as_str(), "fill" | "type")
+}
+
+fn split_sensitive_tokens(text: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut current = String::new();
+
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current).to_ascii_lowercase());
+            }
+            continue;
+        }
+        if !current.is_empty() && ch.is_uppercase() {
+            let prev = chars[i - 1];
+            let next_is_lower = chars.get(i + 1).is_some_and(|n| n.is_lowercase());
+            if prev.is_lowercase() || (prev.is_uppercase() && next_is_lower) {
+                tokens.push(std::mem::take(&mut current).to_ascii_lowercase());
+            }
+        }
+        current.push(ch);
+    }
+    if !current.is_empty() {
+        tokens.push(current.to_ascii_lowercase());
+    }
+    tokens
+}
+
+fn detect_sensitive_text_field(text: &str) -> Option<&'static str> {
+    let tokens = split_sensitive_tokens(text);
+    if tokens.is_empty() {
+        return None;
+    }
+    let normalized = tokens.join(" ");
+    for phrase in SENSITIVE_TEXT_FIELD_PHRASES {
+        if normalized.contains(phrase) {
+            return Some(phrase);
+        }
+    }
+    for token in &tokens {
+        if let Some(&matched) = SENSITIVE_TEXT_FIELD_WORDS
+            .iter()
+            .find(|&&w| w == token.as_str())
+        {
+            return Some(matched);
+        }
+    }
+    None
+}
+
 fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
     if !matches!(call.tool.as_str(), "browser_act" | "desktop_act") {
         return false;
@@ -365,7 +476,7 @@ fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
         .to_ascii_lowercase();
     matches!(
         action.as_str(),
-        "click" | "double_click" | "right_click" | "submit" | "drag"
+        "click" | "double_click" | "right_click" | "submit" | "drag" | "fill" | "type"
     )
 }
 
@@ -477,6 +588,28 @@ fn evaluate_recursive(
             .and_then(|c| c.nearby_text.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
+        let role = ui_ctx
+            .and_then(|c| c.control_role.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        if is_text_entry_ui_action(call) {
+            if role.is_some_and(|r| r.eq_ignore_ascii_case("password")) {
+                return SafetyVerdict::Block {
+                    reason: "voice text entry into password-role control is blocked fail-closed"
+                        .to_string(),
+                };
+            }
+            for field in [label, nearby].into_iter().flatten() {
+                if let Some(term) = detect_sensitive_text_field(field) {
+                    return SafetyVerdict::Block {
+                        reason: format!(
+                            "voice text entry into sensitive field `{field}` (`{term}`) is blocked fail-closed"
+                        ),
+                    };
+                }
+            }
+        }
 
         let mut worst: Option<(IrreversibleCategory, &str)> = None;
         for field in [label, nearby].into_iter().flatten() {
@@ -534,6 +667,7 @@ mod tests {
         let benign = TargetUiContext {
             control_label: Some("Display Settings".to_string()),
             nearby_text: Some("Next page".to_string()),
+            ..Default::default()
         };
         assert_eq!(
             evaluate_tool_call(&click, Some(&benign)),
@@ -609,6 +743,7 @@ mod tests {
             let ctx = TargetUiContext {
                 control_label: Some(label.to_string()),
                 nearby_text: None,
+                ..Default::default()
             };
             match evaluate_tool_call(&click, Some(&ctx)) {
                 SafetyVerdict::RequireConfirmation { category, .. } => {
@@ -624,6 +759,7 @@ mod tests {
             Some(TargetUiContext {
                 control_label: None,
                 nearby_text: None,
+                ..Default::default()
             }),
         ] {
             assert!(matches!(
@@ -642,10 +778,12 @@ mod tests {
         let ctx_a = TargetUiContext {
             control_label: Some("a|b".to_string()),
             nearby_text: Some("c".to_string()),
+            ..Default::default()
         };
         let ctx_b = TargetUiContext {
             control_label: Some("a".to_string()),
             nearby_text: Some("b|c".to_string()),
+            ..Default::default()
         };
         assert_ne!(
             compute_action_fingerprint(&click, Some(&ctx_a)),

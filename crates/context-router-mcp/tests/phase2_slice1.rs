@@ -80,6 +80,7 @@ fn irreversible_ui_actions_require_confirmation_and_block_double_press() {
     let ui_ctx = TargetUiContext {
         control_label: Some("Pay $49.00".to_string()),
         nearby_text: Some("Complete checkout".to_string()),
+        ..Default::default()
     };
 
     match evaluate_tool_call(&click_pay, Some(&ui_ctx)) {
@@ -93,6 +94,7 @@ fn irreversible_ui_actions_require_confirmation_and_block_double_press() {
     let unnamed_btn = TargetUiContext {
         control_label: None,
         nearby_text: Some("Transfer Funds Now".to_string()),
+        ..Default::default()
     };
     match evaluate_tool_call(&click_pay, Some(&unnamed_btn)) {
         SafetyVerdict::RequireConfirmation { category, .. } => {
@@ -230,10 +232,12 @@ async fn guarded_mcp_client_blocks_cross_target_replay_and_wires_verifier() {
     let alice_ctx = TargetUiContext {
         control_label: Some("Send to Alice".to_string()),
         nearby_text: None,
+        ..Default::default()
     };
     let bob_ctx = TargetUiContext {
         control_label: Some("Send to Bob".to_string()),
         nearby_text: None,
+        ..Default::default()
     };
 
     let challenge = match client.dispatch(&send_alice, Some(&alice_ctx), None).await {
