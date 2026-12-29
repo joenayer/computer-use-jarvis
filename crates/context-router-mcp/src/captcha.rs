@@ -5,6 +5,7 @@
 //! automation immediately and refuses to resume until a non-empty fresh snapshot
 //! confirms the challenge has been cleared by the user.
 
+use crate::l2_stream::is_invisible_tag_char;
 use serde::{Deserialize, Serialize};
 
 /// Known human-verification / CAPTCHA challenge providers.
@@ -24,29 +25,11 @@ pub struct CaptchaChallenge {
     pub indicator: String,
 }
 
-fn is_invisible_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200B}'
-            | '\u{200C}'
-            | '\u{200D}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{FEFF}'
-            | '\u{2060}'
-            | '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{180E}'
-            | '\u{2061}'..='\u{2069}'
-    )
-}
-
 fn normalize_captcha_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut prev_ws = false;
     for ch in raw.chars() {
-        if is_invisible_format_char(ch) {
+        if is_invisible_tag_char(ch) {
             continue;
         }
         if ch.is_whitespace() {
@@ -81,7 +64,7 @@ fn normalize_captcha_url(page_url: Option<&str>) -> String {
     let raw = page_url.unwrap_or("");
     let cleaned: String = raw
         .chars()
-        .filter(|&ch| !matches!(ch, '\t' | '\r' | '\n') && !is_invisible_format_char(ch))
+        .filter(|&ch| !matches!(ch, '\t' | '\r' | '\n') && !is_invisible_tag_char(ch))
         .collect();
     let trimmed = cleaned.trim();
     // Ignore query strings and fragments so benign search URLs do not false-positive.
