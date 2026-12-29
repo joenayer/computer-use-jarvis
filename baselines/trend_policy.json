@@ -38,5 +38,12 @@
   "max_suite_latest_p95_latency_us": 5000000,
   "max_suite_latest_vision_tokens": 0,
   "max_consecutive_pass_at_1_drops": 0,
-  "max_consecutive_pass_all_drops": 0
+  "max_consecutive_pass_all_drops": 0,
+  "max_latest_p50_latency_us": 2500000,
+  "max_consecutive_p95_latency_increases": 3,
+  "max_consecutive_vision_tokens_increases": 0,
+  "max_category_consecutive_pass_at_1_drops": 0,
+  "max_category_consecutive_pass_all_drops": 0,
+  "max_suite_consecutive_pass_at_1_drops": 0,
+  "max_suite_consecutive_pass_all_drops": 0
 }

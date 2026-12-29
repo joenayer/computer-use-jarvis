@@ -385,6 +385,8 @@ fn evaluate_trend_gates_enforces_coverage_loss_and_suite_transport_gates() {
         peak_pass_all_drop_pp: 0.0,
         consecutive_pass_at_1_drops: 0,
         consecutive_pass_all_drops: 0,
+        consecutive_p95_latency_increases: 0,
+        consecutive_vision_tokens_increases: 0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: vec![
@@ -660,6 +662,8 @@ fn coverage_loss_preview_truncates_more_than_five_items() {
         peak_pass_all_drop_pp: 0.0,
         consecutive_pass_at_1_drops: 0,
         consecutive_pass_all_drops: 0,
+        consecutive_p95_latency_increases: 0,
+        consecutive_vision_tokens_increases: 0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: Vec::new(),

@@ -479,6 +479,8 @@ fn binary_cli_enforces_trend_policy_vision_and_category_latency_gates_and_ci_has
             &added_vision.to_string(),
             "--max-suite-latest-vision-tokens",
             &added_vision.to_string(),
+            "--max-consecutive-vision-tokens-increases",
+            "1",
             "--json",
         ])
         .output()
@@ -539,6 +541,8 @@ fn binary_cli_enforces_trend_policy_vision_and_category_latency_gates_and_ci_has
             &added_vision.to_string(),
             "--max-suite-latest-vision-tokens",
             &added_vision.to_string(),
+            "--max-consecutive-vision-tokens-increases",
+            "1",
         ])
         .output()
         .expect("run positional --bench-trend relaxed");
