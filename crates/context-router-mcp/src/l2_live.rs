@@ -150,9 +150,31 @@ impl L2LiveClient {
     /// Validate the endpoint URL, resolve and pin its DNS addresses against
     /// SSRF/DNS-rebinding, and construct a redirect-free pinned HTTP client.
     pub async fn connect(mut config: L2ClientConfig) -> Result<Self, L2LiveError> {
+        config.endpoint_url = config.endpoint_url.trim().to_string();
+        if config.endpoint_url.is_empty() {
+            return Err(L2LiveError::InvalidConfig(
+                "L2 endpoint_url must not be empty".to_string(),
+            ));
+        }
+        config.model = config.model.trim().to_string();
+        if config.model.is_empty() {
+            return Err(L2LiveError::InvalidConfig(
+                "L2 model must not be empty".to_string(),
+            ));
+        }
         if config.max_sse_bytes == 0 {
             return Err(L2LiveError::InvalidConfig(
                 "max_sse_bytes must be >= 1".to_string(),
+            ));
+        }
+        if config.connect_timeout.is_zero() {
+            return Err(L2LiveError::InvalidConfig(
+                "connect_timeout must be > 0".to_string(),
+            ));
+        }
+        if config.read_timeout.is_zero() {
+            return Err(L2LiveError::InvalidConfig(
+                "read_timeout must be > 0".to_string(),
             ));
         }
         if config.max_stream_duration.is_zero() {
@@ -263,17 +285,30 @@ impl L2LiveClient {
         let status = response.status();
         if !status.is_success() {
             let mut err_snippet = String::new();
-            if let Some(err_budget) = step_budget(Duration::from_secs(2))
-                && let Ok(Ok(Some(chunk))) =
-                    tokio::time::timeout(err_budget, response.chunk()).await
-            {
-                err_snippet = sanitize_error_snippet(
-                    &chunk,
-                    custom_mask_patterns,
-                    self.config.api_key.as_deref(),
-                );
+            if let Some(err_budget) = step_budget(Duration::from_secs(2)) {
+                let err_chunk = tokio::select! {
+                    biased;
+                    () = wait_for_abort(abort_signal) => return Err(L2LiveError::Aborted),
+                    res = tokio::time::timeout(err_budget, response.chunk()) => res.ok(),
+                };
+                if let Some(Ok(Some(chunk))) = err_chunk {
+                    err_snippet = sanitize_error_snippet(
+                        &chunk,
+                        custom_mask_patterns,
+                        self.config.api_key.as_deref(),
+                    );
+                }
             }
             return Err(L2LiveError::HttpStatus(status.as_u16(), err_snippet));
+        }
+
+        if let Some(content_len) = response.content_length()
+            && content_len > self.config.max_sse_bytes as u64
+        {
+            return Err(L2LiveError::StreamTooLarge {
+                received: usize::try_from(content_len).unwrap_or(usize::MAX),
+                limit: self.config.max_sse_bytes,
+            });
         }
 
         let mut acc = SseRilAccumulator::with_controls(controls.to_vec());
@@ -347,6 +382,23 @@ impl L2LiveClient {
 
         if abort_signal.is_aborted() {
             return Err(L2LiveError::Aborted);
+        }
+
+        if !reached_done && !line_buf.is_empty() {
+            if line_buf.last() == Some(&b'\r') {
+                line_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&line_buf);
+            let events = acc.push_sse_line(&line);
+            line_buf.clear();
+            for ev in events {
+                let is_done = matches!(ev, L2StreamEvent::Done);
+                on_event(&ev);
+                collected.push(ev);
+                if is_done {
+                    reached_done = true;
+                }
+            }
         }
 
         if !reached_done {
