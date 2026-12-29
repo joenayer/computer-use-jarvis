@@ -14,7 +14,8 @@
 use crate::grounding::VisibleControl;
 use crate::l2_stream::{L2StreamEvent, SseRilAccumulator, build_ril_chat_request};
 use crate::live_common::{
-    read_http_error_snippet, remaining_budget, validate_bearer_api_key, wait_for_abort,
+    read_http_error_snippet, record_chunk_progress, remaining_budget, validate_bearer_api_key,
+    wait_for_abort,
 };
 use crate::mcp_client::build_pinned_http_client;
 use crate::url_resolver::resolve_and_pin_endpoint_with_timeout;
@@ -331,6 +332,7 @@ impl L2LiveClient {
         let mut collected = Vec::new();
         let mut line_buf: Vec<u8> = Vec::new();
         let mut total_bytes: usize = 0;
+        let mut empty_chunks: usize = 0;
         let mut reached_done = false;
         let mut pending_cr = false;
 
@@ -381,6 +383,14 @@ impl L2LiveClient {
             };
             if abort_signal.is_aborted() {
                 return Err(L2LiveError::Aborted);
+            }
+            if !record_chunk_progress(&mut empty_chunks, chunk.len()) {
+                return Err(L2LiveError::Transport(
+                    "L2 SSE stream yielded too many consecutive empty chunks".to_string(),
+                ));
+            }
+            if chunk.is_empty() {
+                continue;
             }
             total_bytes = total_bytes.saturating_add(chunk.len());
             if total_bytes > self.config.max_sse_bytes {

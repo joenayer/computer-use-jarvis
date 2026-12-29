@@ -18,6 +18,24 @@ const MAX_ERROR_SNIPPET_CHARS: usize = 256;
 /// Upper bound on reading a non-2xx HTTP error response body snippet.
 pub(crate) const MAX_ERROR_BODY_READ_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Maximum consecutive zero-byte chunks tolerated from `reqwest::Response::chunk()`
+/// before breaking or failing closed against spin loops on broken HTTP adapters.
+pub(crate) const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
+
+/// Track consecutive zero-byte body chunks from `response.chunk()`.
+///
+/// Resets the counter on any non-empty chunk and returns `false` once consecutive
+/// empty chunks exceed [`MAX_CONSECUTIVE_EMPTY_CHUNKS`].
+pub(crate) fn record_chunk_progress(empty_chunks: &mut usize, chunk_len: usize) -> bool {
+    if chunk_len == 0 {
+        *empty_chunks = empty_chunks.saturating_add(1);
+        *empty_chunks <= MAX_CONSECUTIVE_EMPTY_CHUNKS
+    } else {
+        *empty_chunks = 0;
+        true
+    }
+}
+
 pub(crate) fn validate_bearer_api_key(layer: &str, raw: &str) -> Result<String, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -86,6 +104,7 @@ pub(crate) async fn read_http_error_snippet(
         MAX_ERROR_SNIPPET_SCAN_BYTES
     };
     let mut raw_buf = Vec::new();
+    let mut empty_chunks = 0usize;
     while raw_buf.len() < max_bytes {
         let Some(step_budget) = remaining_budget(err_deadline, err_budget) else {
             break;
@@ -97,6 +116,12 @@ pub(crate) async fn read_http_error_snippet(
         };
         match err_chunk {
             Some(Ok(Some(chunk))) => {
+                if !record_chunk_progress(&mut empty_chunks, chunk.len()) {
+                    break;
+                }
+                if chunk.is_empty() {
+                    continue;
+                }
                 let remaining = max_bytes - raw_buf.len();
                 let take = chunk.len().min(remaining);
                 raw_buf.extend_from_slice(&chunk[..take]);
@@ -272,7 +297,27 @@ pub(crate) fn sanitize_error_snippet(
 
 #[cfg(test)]
 mod tests {
-    use super::trim_trailing_incomplete_utf8;
+    use super::{
+        MAX_CONSECUTIVE_EMPTY_CHUNKS, record_chunk_progress, trim_trailing_incomplete_utf8,
+    };
+
+    #[test]
+    fn record_chunk_progress_resets_on_data_and_trips_after_limit() {
+        let mut empty_chunks = 0usize;
+        for _ in 0..MAX_CONSECUTIVE_EMPTY_CHUNKS {
+            assert!(record_chunk_progress(&mut empty_chunks, 0));
+        }
+        assert_eq!(empty_chunks, MAX_CONSECUTIVE_EMPTY_CHUNKS);
+        // Any non-empty chunk resets the consecutive empty-chunk counter.
+        assert!(record_chunk_progress(&mut empty_chunks, 1));
+        assert_eq!(empty_chunks, 0);
+
+        // Exceeding MAX_CONSECUTIVE_EMPTY_CHUNKS trips the guard.
+        for _ in 0..MAX_CONSECUTIVE_EMPTY_CHUNKS {
+            assert!(record_chunk_progress(&mut empty_chunks, 0));
+        }
+        assert!(!record_chunk_progress(&mut empty_chunks, 0));
+    }
 
     #[test]
     fn trim_trailing_incomplete_utf8_handles_complete_and_empty_inputs() {
@@ -311,15 +356,34 @@ mod tests {
 
     #[test]
     fn trim_trailing_incomplete_utf8_preserves_invalid_leads_and_lone_continuations() {
-        // Lone continuation byte and 4+ continuation bytes are not incomplete valid sequences.
+        // Lone continuation byte (including single-byte buffer) and 4+ continuation bytes
+        // are not incomplete valid sequences.
+        assert_eq!(trim_trailing_incomplete_utf8(&[0x80]), &[0x80]);
         assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0x80]), &[b'a', 0x80]);
         assert_eq!(
             trim_trailing_incomplete_utf8(&[b'a', 0x80, 0x80, 0x80, 0x80]),
             &[b'a', 0x80, 0x80, 0x80, 0x80]
         );
-        // RFC 3629 forbids overlong 2-byte leads 0xC0..=0xC1 and >U+10FFFF leads 0xF5..=0xF7.
+        // RFC 3629 forbids overlong 2-byte leads 0xC0..=0xC1, >U+10FFFF leads 0xF5..=0xF7,
+        // 5-byte leads (0xF8..), and invalid 2nd bytes for E0/ED/F0/F4.
         assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xC0]), &[b'a', 0xC0]);
         assert_eq!(trim_trailing_incomplete_utf8(&[b'a', 0xC1]), &[b'a', 0xC1]);
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0xE0, 0x80]),
+            &[b'a', 0xE0, 0x80]
+        );
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0xED, 0xA0]),
+            &[b'a', 0xED, 0xA0]
+        );
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0xF0, 0x80]),
+            &[b'a', 0xF0, 0x80]
+        );
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0xF4, 0x90]),
+            &[b'a', 0xF4, 0x90]
+        );
         assert_eq!(
             trim_trailing_incomplete_utf8(&[b'a', 0xF5, 0x80]),
             &[b'a', 0xF5, 0x80]
@@ -327,6 +391,10 @@ mod tests {
         assert_eq!(
             trim_trailing_incomplete_utf8(&[b'a', 0xF7, 0x80, 0x80]),
             &[b'a', 0xF7, 0x80, 0x80]
+        );
+        assert_eq!(
+            trim_trailing_incomplete_utf8(&[b'a', 0xF8, 0x80]),
+            &[b'a', 0xF8, 0x80]
         );
     }
 }

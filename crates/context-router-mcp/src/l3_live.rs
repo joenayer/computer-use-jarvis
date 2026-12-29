@@ -15,7 +15,8 @@
 use crate::DeltaContext;
 use crate::l3_batch::{L3BatchPlan, build_l3_delta_prompt, parse_l3_batch_json};
 use crate::live_common::{
-    read_http_error_snippet, remaining_budget, validate_bearer_api_key, wait_for_abort,
+    read_http_error_snippet, record_chunk_progress, remaining_budget, validate_bearer_api_key,
+    wait_for_abort,
 };
 use crate::mcp_client::build_pinned_http_client;
 use crate::url_resolver::resolve_and_pin_endpoint_with_timeout;
@@ -325,6 +326,7 @@ impl L3LiveClient {
         }
 
         let mut body_buf: Vec<u8> = Vec::new();
+        let mut empty_chunks: usize = 0;
         loop {
             let Some(chunk_budget) = remaining_budget(deadline, self.config.read_timeout) else {
                 return Err(L3LiveError::Transport(
@@ -345,6 +347,14 @@ impl L3LiveClient {
             if abort_signal.is_aborted() {
                 return Err(L3LiveError::Aborted);
             }
+            if !record_chunk_progress(&mut empty_chunks, chunk.len()) {
+                return Err(L3LiveError::Transport(
+                    "L3 response stream yielded too many consecutive empty chunks".to_string(),
+                ));
+            }
+            if chunk.is_empty() {
+                continue;
+            }
             let next_len = body_buf.len().saturating_add(chunk.len());
             if next_len > self.config.max_response_bytes {
                 return Err(L3LiveError::ResponseTooLarge {
@@ -359,7 +369,10 @@ impl L3LiveClient {
             return Err(L3LiveError::Aborted);
         }
 
-        let envelope: ChatCompletionResponse = serde_json::from_slice(&body_buf)
+        let json_bytes = body_buf
+            .strip_prefix(&[0xEF, 0xBB, 0xBF])
+            .unwrap_or(&body_buf);
+        let envelope: ChatCompletionResponse = serde_json::from_slice(json_bytes)
             .map_err(|e| L3LiveError::InvalidResponse(format!("malformed completion JSON: {e}")))?;
         let content = envelope
             .choices
