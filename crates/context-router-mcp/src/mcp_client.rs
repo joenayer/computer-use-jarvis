@@ -203,10 +203,11 @@ impl RmcpStreamableClient {
                 "request_timeout must be > 0".to_string(),
             ));
         }
-        let validated_token = match options.auth_token.as_deref() {
-            Some(raw) if !raw.trim().is_empty() => Some(validate_bearer_token(raw)?),
-            _ => None,
-        };
+        let validated_token = options
+            .auth_token
+            .as_deref()
+            .map(validate_bearer_token)
+            .transpose()?;
 
         let pinned = resolve_and_pin_endpoint_with_timeout(&uri_str, options.connect_timeout)
             .await
