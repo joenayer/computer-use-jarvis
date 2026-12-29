@@ -50,6 +50,22 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             "browser_act",
             json!({ "action": "scroll", "direction": "up", "amount": 200 }),
         ),
+        "scroll left a lot" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "left", "amount": 1200 }),
+        ),
+        "scroll right a lot" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "right", "amount": 1200 }),
+        ),
+        "scroll left a little" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "left", "amount": 200 }),
+        ),
+        "scroll right a little" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "right", "amount": 200 }),
+        ),
         "scroll to top"
         | "scroll to the top"
         | "scroll to top of page"
@@ -199,6 +215,28 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+f" }),
         ),
+        "find next" | "next match" => {
+            McpToolCall::new("browser_act", json!({ "action": "press_key", "key": "f3" }))
+        }
+        "find previous" | "previous match" | "prev match" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "shift+f3" }),
+        ),
+        "new window" | "open new window" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+n" }),
+        ),
+        "new incognito window"
+        | "open incognito window"
+        | "new private window"
+        | "open private window" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+shift+n" }),
+        ),
+        "open devtools" | "open dev tools" | "developer tools" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "f12" }),
+        ),
         "cut" => McpToolCall::new(
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+x" }),
@@ -267,7 +305,7 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             "browser_act",
             json!({ "action": "press_key", "key": "enter" }),
         ),
-        "escape" | "cancel" => McpToolCall::new(
+        "escape" | "esc" | "press escape" | "press esc" | "cancel" => McpToolCall::new(
             "browser_act",
             json!({ "action": "press_key", "key": "escape" }),
         ),
@@ -276,9 +314,21 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             json!({ "command": "pactl set-sink-mute @DEFAULT_SINK@ toggle" }),
         ),
         _ => {
-            if let Some(app) = normalized.strip_prefix("switch to ") {
-                let app = app.trim();
-                if app.is_empty() || app == "tab" || app.starts_with("tab ") {
+            if let Some(raw_app) = ["switch window to ", "focus window ", "switch to "]
+                .into_iter()
+                .find_map(|prefix| normalized.strip_prefix(prefix))
+            {
+                let raw_app = raw_app.trim();
+                if crate::grounding::looks_like_unquoted_compound_step(raw_app) {
+                    return None;
+                }
+                let app = raw_app.strip_prefix("the ").unwrap_or(raw_app).trim();
+                if app.is_empty()
+                    || app == "the"
+                    || app == "tab"
+                    || app.starts_with("tab ")
+                    || !app.chars().any(char::is_alphanumeric)
+                {
                     return None;
                 }
                 return Some(McpToolCall::new(

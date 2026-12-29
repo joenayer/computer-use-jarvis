@@ -368,6 +368,7 @@ const RESERVED_REFLEX_COMMANDS: &[&str] = &[
     "open find",
     "press enter",
     "press escape",
+    "press esc",
     "press tab",
     "press space",
     "press backspace",
@@ -376,7 +377,9 @@ const RESERVED_REFLEX_COMMANDS: &[&str] = &[
 fn extract_target_query(utterance: &str) -> Option<String> {
     let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
     let normalized = normalize_text(trimmed);
-    if is_negated_utterance(&normalized) || RESERVED_REFLEX_COMMANDS.contains(&normalized.as_str())
+    if is_negated_utterance(&normalized)
+        || RESERVED_REFLEX_COMMANDS.contains(&normalized.as_str())
+        || normalized.starts_with("focus window ")
     {
         return None;
     }
@@ -726,7 +729,7 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " then scroll ",
 ];
 
-fn looks_like_unquoted_compound_step(raw: &str) -> bool {
+pub(crate) fn looks_like_unquoted_compound_step(raw: &str) -> bool {
     let trimmed = raw.trim();
     if is_single_quoted_span(trimmed) {
         return false;
