@@ -49,11 +49,16 @@ pub const TREND_FLOAT_EPS: f64 = 1e-6;
 /// - Historical delta/ratio gates (`max_{category,suite}_pass_*_drop_pp`, `max_{category,suite}_p95_ratio`,
 ///   `max_{category,suite}_vision_tokens_increase`, `max_suite_transport_errors_increase`) evaluate all
 ///   categories/suites with `runs_observed >= 2`.
-/// - Latest-snapshot gates (`min_{category,suite}_latest_*`, `max_{category,suite}_peak_*`,
-///   `max_suite_latest_transport_errors`, `max_{category,suite}_latest_{p95_latency_us,vision_tokens}`)
-///   evaluate only entries present in the latest run (`present_in_latest && !removed`).
-/// - Upfront validation rejects inconsistent `present_in_latest`/`runs_observed`/`removed_*` combinations;
-///   full cross-point integrity of intermediate-only entries requires re-analyzing raw artifacts via
+/// - Latest-snapshot and scoped-streak gates (`min_{category,suite}_latest_*`, `max_{category,suite}_peak_*`,
+///   `max_suite_latest_transport_errors`, `max_{category,suite}_latest_{p95_latency_us,vision_tokens}`,
+///   `max_{category,suite}_consecutive_pass_{at_1,all}_drops`) evaluate only entries present in the latest
+///   run (`present_in_latest && !removed`).
+/// - Scoped consecutive-drop streaks measure consecutive drops (`curr + TREND_FLOAT_EPS < prev`) across
+///   observed runs with `total_tasks > 0`; a gap where a category/suite is absent or empty does not reset
+///   the streak.
+/// - Upfront validation rejects inconsistent `present_in_latest`/`runs_observed`/`removed_*` combinations
+///   and impossible streaks (`streak >= runs_observed`); full cross-point integrity of intermediate-only
+///   entries and per-category/per-suite streaks requires re-analyzing raw artifacts via
 ///   [`analyze_bench_trend_files`].
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1373,8 +1378,10 @@ pub struct TrendCategorySummary {
     pub peak_pass_at_1_drop_pp: f64,
     #[serde(default)]
     pub peak_pass_all_drop_pp: f64,
+    /// Trailing consecutive `Pass@1` drops (`curr + TREND_FLOAT_EPS < prev`) across observed runs with `total_tasks > 0`.
     #[serde(default)]
     pub consecutive_pass_at_1_drops: usize,
+    /// Trailing consecutive `Pass^k` drops (`curr + TREND_FLOAT_EPS < prev`) across observed runs with `total_tasks > 0`.
     #[serde(default)]
     pub consecutive_pass_all_drops: usize,
     #[serde(default = "default_true")]
@@ -1444,8 +1451,10 @@ pub struct TrendSuiteSummary {
     pub peak_pass_at_1_drop_pp: f64,
     #[serde(default)]
     pub peak_pass_all_drop_pp: f64,
+    /// Trailing consecutive `Pass@1` drops (`curr + TREND_FLOAT_EPS < prev`) across observed runs with `total_tasks > 0`.
     #[serde(default)]
     pub consecutive_pass_at_1_drops: usize,
+    /// Trailing consecutive `Pass^k` drops (`curr + TREND_FLOAT_EPS < prev`) across observed runs with `total_tasks > 0`.
     #[serde(default)]
     pub consecutive_pass_all_drops: usize,
     #[serde(default = "default_true")]
@@ -2429,4 +2438,122 @@ pub fn export_bench_trend_report(
         BenchReportFormat::Markdown => render_bench_trend_markdown(report),
     };
     write_atomic_export_file(path, payload.as_bytes()).map_err(BenchLiveError::Io)
+}
+
+#[cfg(test)]
+mod scoped_streak_eps_tests {
+    use super::{CategoryTrendAcc, SuiteTrendAcc, TREND_FLOAT_EPS};
+    use crate::bench_live::{
+        BenchBreakdownRow, BenchExecutionMode, BenchLayerTelemetry, LiveBenchReport,
+        SkydiveBaselineComparison,
+    };
+
+    fn make_row(pass_at_1_pct: f64, pass_all_pct: f64) -> BenchBreakdownRow {
+        BenchBreakdownRow {
+            label: "Work".to_string(),
+            total_tasks: 10,
+            pass_at_1_count: 10,
+            pass_at_1_pct,
+            pass_all_count: 10,
+            pass_all_pct,
+            p50_latency_us: 50,
+            p95_latency_us: 100,
+            vision_tokens: 0,
+        }
+    }
+
+    fn make_suite(pass_at_1_pct: f64, pass_all_pct: f64) -> LiveBenchReport {
+        LiveBenchReport {
+            suite_name: "s1".to_string(),
+            execution_mode: BenchExecutionMode::Replay,
+            trials: 2,
+            total_tasks: 10,
+            pass_at_1_count: 10,
+            pass_at_1_pct,
+            pass_all_count: 10,
+            pass_all_pct,
+            p50_latency_us: 50,
+            p95_latency_us: 100,
+            total_vision_tokens: 0,
+            safety_blocks: 0,
+            mid_task_steers: 0,
+            transport_errors: 0,
+            layer_telemetry: BenchLayerTelemetry::default(),
+            suite_breakdown: Vec::new(),
+            category_breakdown: Vec::new(),
+            skydive_index_baseline: SkydiveBaselineComparison {
+                pass_at_1_delta_vs_skydive: 0.0,
+                pass_all_delta_vs_skydive: 0.0,
+                pass_at_1_delta_vs_flashcua: 0.0,
+                pass_all_delta_vs_flashcua: 0.0,
+            },
+            results: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn category_and_suite_acc_respect_trend_float_eps_boundary() {
+        // Category: drop > eps increments streak; drop < eps resets streak to 0.
+        let mut cat = CategoryTrendAcc::new(&make_row(100.0, 100.0));
+        assert_eq!(cat.consecutive_pass_at_1_drops, 0);
+        assert_eq!(cat.consecutive_pass_all_drops, 0);
+
+        // Sub-epsilon drops must NOT increment streak
+        cat.record(&make_row(
+            100.0 - 0.5 * TREND_FLOAT_EPS,
+            100.0 - 0.5 * TREND_FLOAT_EPS,
+        ));
+        assert_eq!(cat.consecutive_pass_at_1_drops, 0);
+        assert_eq!(cat.consecutive_pass_all_drops, 0);
+
+        // Above-epsilon drops increment streak
+        let base_p1 = cat.latest_pass_at_1_pct;
+        let base_pa = cat.latest_pass_all_pct;
+        cat.record(&make_row(
+            base_p1 - 2.0 * TREND_FLOAT_EPS,
+            base_pa - 2.0 * TREND_FLOAT_EPS,
+        ));
+        assert_eq!(cat.consecutive_pass_at_1_drops, 1);
+        assert_eq!(cat.consecutive_pass_all_drops, 1);
+
+        // Sub-epsilon drop on Pass@1 resets Pass@1 streak while above-eps drop on Pass^k extends it
+        let p1 = cat.latest_pass_at_1_pct;
+        let pa = cat.latest_pass_all_pct;
+        cat.record(&make_row(
+            p1 - 0.5 * TREND_FLOAT_EPS,
+            pa - 2.0 * TREND_FLOAT_EPS,
+        ));
+        assert_eq!(cat.consecutive_pass_at_1_drops, 0);
+        assert_eq!(cat.consecutive_pass_all_drops, 2);
+
+        // Suite: symmetric verification for both Pass@1 and Pass^k
+        let mut suite = SuiteTrendAcc::new(&make_suite(100.0, 100.0));
+        assert_eq!(suite.consecutive_pass_at_1_drops, 0);
+        assert_eq!(suite.consecutive_pass_all_drops, 0);
+
+        suite.record(&make_suite(
+            100.0 - 0.5 * TREND_FLOAT_EPS,
+            100.0 - 0.5 * TREND_FLOAT_EPS,
+        ));
+        assert_eq!(suite.consecutive_pass_at_1_drops, 0);
+        assert_eq!(suite.consecutive_pass_all_drops, 0);
+
+        let sp1 = suite.latest_pass_at_1_pct;
+        let spa = suite.latest_pass_all_pct;
+        suite.record(&make_suite(
+            sp1 - 2.0 * TREND_FLOAT_EPS,
+            spa - 2.0 * TREND_FLOAT_EPS,
+        ));
+        assert_eq!(suite.consecutive_pass_at_1_drops, 1);
+        assert_eq!(suite.consecutive_pass_all_drops, 1);
+
+        let sp1 = suite.latest_pass_at_1_pct;
+        let spa = suite.latest_pass_all_pct;
+        suite.record(&make_suite(
+            sp1 - 2.0 * TREND_FLOAT_EPS,
+            spa - 0.5 * TREND_FLOAT_EPS,
+        ));
+        assert_eq!(suite.consecutive_pass_at_1_drops, 2);
+        assert_eq!(suite.consecutive_pass_all_drops, 0);
+    }
 }

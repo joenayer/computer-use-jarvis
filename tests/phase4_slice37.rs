@@ -10,7 +10,7 @@ use computer_use_jarvis::bench_live::{
 };
 use computer_use_jarvis::bench_pack::BenchPackReport;
 use computer_use_jarvis::bench_trend::{
-    BenchTrendPoint, BenchTrendReport, TREND_FLOAT_EPS, TrendArtifactKind, TrendCategorySummary,
+    BenchTrendPoint, BenchTrendReport, TrendArtifactKind, TrendCategorySummary,
     TrendGateThresholds, TrendSuiteSummary, analyze_bench_trend_files, evaluate_bench_trend_gates,
     load_trend_gate_thresholds_file, render_bench_trend_markdown, resolve_effective_trend_gates,
 };
@@ -273,13 +273,25 @@ fn cli_parses_all_seven_slice37_flags_and_rejects_invalid_on_both_commands() {
         ];
         assert!(parse_cli_args(&dup_dir).is_err(), "dir duplicate {flag}");
 
-        let bad_dir = vec![
+        for bad_val in ["-1", "abc", "", "99999999999999999999999999"] {
+            let bad_dir = vec![
+                "--bench-trend-dir".to_string(),
+                "runs".to_string(),
+                flag.to_string(),
+                bad_val.to_string(),
+            ];
+            assert!(
+                parse_cli_args(&bad_dir).is_err(),
+                "dir invalid {flag}={bad_val:?}"
+            );
+        }
+
+        let missing_dir = vec![
             "--bench-trend-dir".to_string(),
             "runs".to_string(),
             flag.to_string(),
-            "nope".to_string(),
         ];
-        assert!(parse_cli_args(&bad_dir).is_err(), "dir invalid {flag}");
+        assert!(parse_cli_args(&missing_dir).is_err(), "dir missing {flag}");
     }
 }
 
@@ -435,6 +447,179 @@ fn latency_vision_streaks_and_scoped_streaks_computed_and_rendered_in_markdown()
     assert!(
         cat_rows >= 4,
         "expected category table rows, got {cat_rows}"
+    );
+
+    // Verify Markdown cell sanitization keeps column counts intact on pipe/newline names
+    let mut dirty = report.clone();
+    dirty.suite_trends[0].suite_name = "suite|inject\nrow".to_string();
+    dirty.category_trends[0].category = "cat|inject\nrow".to_string();
+    let dirty_md = render_bench_trend_markdown(&dirty);
+    for line in dirty_md.lines() {
+        if line.contains("inject") {
+            let cols = line.matches('|').count() - 1;
+            assert!(
+                cols == 14 || cols == 13,
+                "pipe/newline broke table columns ({cols}): {line}"
+            );
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn single_suite_gap_and_runs_observed_one_scoped_streaks() {
+    let dir = unique_temp_dir("single_suite_gap");
+
+    // 1. Single-suite (non-pack) 3-run trend: Work drops 100% -> 50% -> 0% (streak 2),
+    //    p95 increases 100 -> 200 -> 300 (streak 2), vision increases 0 -> 2 -> 6 (streak 2),
+    //    and Form has a gap (present in run 0 at 100%, absent in run 1, present in run 2 at 0% => streak 1),
+    //    while Safety appears only in run 2 (runs_observed == 1 => streak 0).
+    let s0 = dir.join("01_suite.json");
+    let s1 = dir.join("02_suite.json");
+    let s2 = dir.join("03_suite.json");
+    write_json(
+        &s0,
+        &make_suite_report(
+            "single",
+            vec![
+                make_task("w1", BenchCategory::Work, true, true, 100, 0),
+                make_task("w2", BenchCategory::Work, true, true, 100, 0),
+                make_task("f1", BenchCategory::Form, true, true, 100, 0),
+            ],
+        ),
+    );
+    write_json(
+        &s1,
+        &make_suite_report(
+            "single",
+            vec![
+                make_task("w1", BenchCategory::Work, true, true, 200, 1),
+                make_task("w2", BenchCategory::Work, false, false, 200, 0),
+            ],
+        ),
+    );
+    write_json(
+        &s2,
+        &make_suite_report(
+            "single",
+            vec![
+                make_task("w1", BenchCategory::Work, false, false, 300, 2),
+                make_task("w2", BenchCategory::Work, false, false, 300, 1),
+                make_task("f1", BenchCategory::Form, false, false, 300, 0),
+                make_task("sf1", BenchCategory::Safety, false, false, 300, 0),
+            ],
+        ),
+    );
+
+    let report = analyze_bench_trend_files(&[s0.as_path(), s1.as_path(), s2.as_path()])
+        .expect("analyze single-suite trend");
+    assert_eq!(report.artifact_kind, TrendArtifactKind::Suite);
+    assert!(report.suite_trends.is_empty());
+    assert_eq!(report.consecutive_p95_latency_increases, 2);
+    assert_eq!(report.consecutive_vision_tokens_increases, 2);
+
+    let work = report
+        .category_trends
+        .iter()
+        .find(|c| c.category == "Work")
+        .expect("Work");
+    assert_eq!(work.consecutive_pass_at_1_drops, 2);
+    assert_eq!(work.consecutive_pass_all_drops, 2);
+
+    // Gap category: run 0 (100%) -> run 1 (absent) -> run 2 (0%) => streak 1 across observed runs
+    let form = report
+        .category_trends
+        .iter()
+        .find(|c| c.category == "Form")
+        .expect("Form");
+    assert_eq!(form.runs_observed, 2);
+    assert_eq!(form.consecutive_pass_at_1_drops, 1);
+    assert_eq!(form.consecutive_pass_all_drops, 1);
+
+    // Newly added category (runs_observed == 1): streak 0 passes strict gate, streak 1 fails closed
+    let safety = report
+        .category_trends
+        .iter()
+        .find(|c| c.category == "Safety")
+        .expect("Safety");
+    assert_eq!(safety.runs_observed, 1);
+    assert_eq!(safety.consecutive_pass_at_1_drops, 0);
+    assert_eq!(safety.consecutive_pass_all_drops, 0);
+
+    let strict_zero = TrendGateThresholds {
+        max_category_consecutive_pass_at_1_drops: Some(0),
+        max_category_consecutive_pass_all_drops: Some(0),
+        ..Default::default()
+    };
+    let violations = evaluate_bench_trend_gates(&report, &strict_zero).expect("eval");
+    assert!(violations.iter().any(|v| v.contains("category 'Work'")));
+    assert!(violations.iter().any(|v| v.contains("category 'Form'")));
+    assert!(!violations.iter().any(|v| v.contains("category 'Safety'")));
+
+    let mut bad_single_obs = report.clone();
+    bad_single_obs
+        .category_trends
+        .iter_mut()
+        .find(|c| c.category == "Safety")
+        .expect("Safety")
+        .consecutive_pass_at_1_drops = 1;
+    assert!(
+        evaluate_bench_trend_gates(&bad_single_obs, &TrendGateThresholds::default()).is_err(),
+        "runs_observed == 1 with streak 1 must fail closed"
+    );
+
+    // 2. Intermediate-only suite in pack (present only in run 1) must be skipped by scoped streak gates
+    let p0 = dir.join("p0.json");
+    let p1 = dir.join("p1.json");
+    let p2 = dir.join("p2.json");
+    write_json(
+        &p0,
+        &make_pack_report(vec![make_suite_report(
+            "keep",
+            vec![make_task("k1", BenchCategory::Work, true, true, 100, 0)],
+        )]),
+    );
+    write_json(
+        &p1,
+        &make_pack_report(vec![
+            make_suite_report(
+                "keep",
+                vec![make_task("k1", BenchCategory::Work, true, true, 100, 0)],
+            ),
+            make_suite_report(
+                "mid_only",
+                vec![make_task("m1", BenchCategory::Form, true, true, 100, 0)],
+            ),
+        ]),
+    );
+    write_json(
+        &p2,
+        &make_pack_report(vec![make_suite_report(
+            "keep",
+            vec![make_task("k1", BenchCategory::Work, true, true, 100, 0)],
+        )]),
+    );
+    let pack_trend = analyze_bench_trend_files(&[p0.as_path(), p1.as_path(), p2.as_path()])
+        .expect("analyze pack gap");
+    let mid = pack_trend
+        .suite_trends
+        .iter()
+        .find(|s| s.suite_name == "mid_only")
+        .expect("mid_only");
+    assert!(!mid.present_in_latest);
+    assert_eq!(mid.runs_observed, 1);
+    assert!(
+        evaluate_bench_trend_gates(
+            &pack_trend,
+            &TrendGateThresholds {
+                max_suite_consecutive_pass_at_1_drops: Some(0),
+                max_suite_consecutive_pass_all_drops: Some(0),
+                ..Default::default()
+            }
+        )
+        .expect("eval pack gap")
+        .is_empty()
     );
 
     let _ = fs::remove_dir_all(&dir);
@@ -720,8 +905,51 @@ fn backward_compatible_deserialization_defaults_slice37_fields() {
     assert_eq!(legacy_suite.consecutive_pass_at_1_drops, 0);
     assert_eq!(legacy_suite.consecutive_pass_all_drops, 0);
 
-    // Ensure TREND_FLOAT_EPS is respected on scoped drop streak computation
-    let _ = TREND_FLOAT_EPS;
+    let legacy_report: BenchTrendReport = serde_json::from_str(
+        r#"{
+            "artifact_kind": "pack",
+            "run_count": 2,
+            "trials": 2,
+            "points": [
+                {
+                    "index": 0,
+                    "label": "r0",
+                    "total_tasks": 1,
+                    "pass_at_1_pct": 100.0,
+                    "pass_all_pct": 100.0,
+                    "p50_latency_us": 100,
+                    "p95_latency_us": 100,
+                    "total_vision_tokens": 0,
+                    "total_transport_errors": 0
+                },
+                {
+                    "index": 1,
+                    "label": "r1",
+                    "total_tasks": 1,
+                    "pass_at_1_pct": 100.0,
+                    "pass_all_pct": 100.0,
+                    "p50_latency_us": 100,
+                    "p95_latency_us": 200,
+                    "total_vision_tokens": 5,
+                    "total_transport_errors": 0
+                }
+            ],
+            "pass_at_1_delta_pp": 0.0,
+            "pass_all_delta_pp": 0.0,
+            "p50_latency_delta_us": 0,
+            "p95_latency_delta_us": 100,
+            "vision_tokens_delta": 5,
+            "transport_errors_delta": 0,
+            "min_pass_at_1_pct": 100.0,
+            "max_pass_at_1_pct": 100.0,
+            "min_p95_latency_us": 100,
+            "max_p95_latency_us": 200,
+            "flaky_tasks": []
+        }"#,
+    )
+    .expect("legacy BenchTrendReport");
+    assert_eq!(legacy_report.consecutive_p95_latency_increases, 0);
+    assert_eq!(legacy_report.consecutive_vision_tokens_increases, 0);
 }
 
 #[test]
@@ -799,6 +1027,10 @@ fn binary_cli_enforces_slice37_gates_on_pack_and_dir_and_lists_help() {
             "1",
             "--max-category-consecutive-pass-at-1-drops",
             "1",
+            "--max-category-consecutive-pass-all-drops",
+            "1",
+            "--max-suite-consecutive-pass-at-1-drops",
+            "1",
             "--max-suite-consecutive-pass-all-drops",
             "1",
         ])
@@ -811,11 +1043,51 @@ fn binary_cli_enforces_slice37_gates_on_pack_and_dir_and_lists_help() {
         "max_consecutive_p95_latency_increases",
         "max_consecutive_vision_tokens_increases",
         "max_category_consecutive_pass_at_1_drops",
+        "max_category_consecutive_pass_all_drops",
+        "max_suite_consecutive_pass_at_1_drops",
         "max_suite_consecutive_pass_all_drops",
     ] {
         assert!(
             stderr.contains(needle),
             "missing {needle} in stderr: {stderr}"
+        );
+    }
+
+    let fail_dir = Command::new(bin)
+        .args([
+            "--bench-trend-dir",
+            dir.to_str().unwrap(),
+            "--max-latest-p50-latency-us",
+            "500",
+            "--max-consecutive-p95-latency-increases",
+            "1",
+            "--max-consecutive-vision-tokens-increases",
+            "1",
+            "--max-category-consecutive-pass-at-1-drops",
+            "1",
+            "--max-category-consecutive-pass-all-drops",
+            "1",
+            "--max-suite-consecutive-pass-at-1-drops",
+            "1",
+            "--max-suite-consecutive-pass-all-drops",
+            "1",
+        ])
+        .output()
+        .expect("run failing --bench-trend-dir");
+    assert!(!fail_dir.status.success());
+    let dir_stderr = String::from_utf8_lossy(&fail_dir.stderr);
+    for needle in [
+        "max_latest_p50_latency_us",
+        "max_consecutive_p95_latency_increases",
+        "max_consecutive_vision_tokens_increases",
+        "max_category_consecutive_pass_at_1_drops",
+        "max_category_consecutive_pass_all_drops",
+        "max_suite_consecutive_pass_at_1_drops",
+        "max_suite_consecutive_pass_all_drops",
+    ] {
+        assert!(
+            dir_stderr.contains(needle),
+            "missing {needle} in dir stderr: {dir_stderr}"
         );
     }
 
@@ -852,6 +1124,14 @@ fn binary_cli_enforces_slice37_gates_on_pack_and_dir_and_lists_help() {
         .expect("run --help");
     assert!(help.status.success());
     let help_out = String::from_utf8_lossy(&help.stdout);
+    let trend_line = help_out
+        .lines()
+        .find(|l| l.contains("--bench-trend "))
+        .expect("--bench-trend usage line");
+    let trend_dir_line = help_out
+        .lines()
+        .find(|l| l.contains("--bench-trend-dir "))
+        .expect("--bench-trend-dir usage line");
     for flag in [
         "--max-latest-p50-latency-us",
         "--max-consecutive-p95-latency-increases",
@@ -861,7 +1141,14 @@ fn binary_cli_enforces_slice37_gates_on_pack_and_dir_and_lists_help() {
         "--max-suite-consecutive-pass-at-1-drops",
         "--max-suite-consecutive-pass-all-drops",
     ] {
-        assert!(help_out.contains(flag), "--help missing {flag}");
+        assert!(
+            trend_line.contains(flag),
+            "--bench-trend --help missing {flag}"
+        );
+        assert!(
+            trend_dir_line.contains(flag),
+            "--bench-trend-dir --help missing {flag}"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);
