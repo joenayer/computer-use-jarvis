@@ -476,6 +476,7 @@ fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
         .get("action")
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     if action != "press_key" {
         return false;
@@ -487,8 +488,12 @@ fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    key.split('+')
-        .any(|part| matches!(part.trim(), "delete" | "del"))
+    key.split('+').any(|part| {
+        matches!(
+            part.trim(),
+            "delete" | "del" | "kp_delete" | "forwarddelete"
+        )
+    })
 }
 
 fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {

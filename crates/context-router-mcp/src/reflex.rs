@@ -314,12 +314,21 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             json!({ "command": "pactl set-sink-mute @DEFAULT_SINK@ toggle" }),
         ),
         _ => {
-            if let Some(app) = ["switch window to ", "focus window ", "switch to "]
+            if let Some(raw_app) = ["switch window to ", "focus window ", "switch to "]
                 .into_iter()
                 .find_map(|prefix| normalized.strip_prefix(prefix))
             {
-                let app = app.trim();
-                if app.is_empty() || app == "tab" || app.starts_with("tab ") {
+                let raw_app = raw_app.trim();
+                if crate::grounding::looks_like_unquoted_compound_step(raw_app) {
+                    return None;
+                }
+                let app = raw_app.strip_prefix("the ").unwrap_or(raw_app).trim();
+                if app.is_empty()
+                    || app == "the"
+                    || app == "tab"
+                    || app.starts_with("tab ")
+                    || !app.chars().any(char::is_alphanumeric)
+                {
                     return None;
                 }
                 return Some(McpToolCall::new(

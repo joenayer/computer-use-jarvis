@@ -260,4 +260,155 @@ fn del_shorthand_alias_requires_delete_confirmation_in_browser_desktop_and_batch
             ..
         }
     ));
+
+    // P2: padded action string and extended delete key aliases (`kp_delete`, `forwarddelete`).
+    for (action, key) in [
+        (" press_key ", "delete"),
+        ("press_key", "kp_delete"),
+        ("press_key", "KP_DELETE"),
+        ("press_key", "ctrl+kp_delete"),
+        ("press_key", "forwarddelete"),
+        ("press_key", "shift+forwarddelete"),
+    ] {
+        let call = McpToolCall::new("browser_act", json!({ "action": action, "key": key }));
+        assert!(
+            matches!(
+                evaluate_tool_call(&call, None),
+                SafetyVerdict::RequireConfirmation {
+                    category: IrreversibleCategory::Delete,
+                    ..
+                }
+            ),
+            "expected Delete confirmation for action={action:?} key={key:?}"
+        );
+    }
+}
+
+#[test]
+fn slice45_round2_window_focus_compound_tab_punctuation_precedence_and_streaming_guards() {
+    // P1 #1: compound window-focus clauses must NOT become literal window titles; escalate to L3.
+    let controls = parse_snapshot_controls("[1] button \"Save\"\n[2] button \"Window Chrome\"");
+    let policy = StreamingPolicy::default();
+
+    for compound in [
+        "focus window Chrome and click Save",
+        "switch window to Firefox then type hello",
+        "switch to Chrome and open settings",
+    ] {
+        assert!(
+            match_reflex(compound).is_none(),
+            "compound phrase should not match reflex: {compound:?}"
+        );
+        assert!(
+            matches!(
+                policy.evaluate(
+                    &TranscriptChunk {
+                        text: compound.to_string(),
+                        is_final: true,
+                        stability_ms: 400,
+                    },
+                    &controls,
+                ),
+                StreamingDecision::EscalateL3 { .. }
+            ),
+            "compound phrase should escalate to L3: {compound:?}"
+        );
+    }
+
+    // P1 #2: leading "the " must not bypass the tab guard, and punctuation-only titles fail closed.
+    for rejected in [
+        "switch window to the tab 2",
+        "focus window the tab",
+        "switch to the tab 3",
+        "focus window the",
+        "focus window ---",
+        "focus window ,",
+        "switch window to ...",
+    ] {
+        assert!(
+            match_reflex(rejected).is_none(),
+            "expected None for {rejected:?}"
+        );
+    }
+
+    let stripped_the = match_reflex("focus window the Chrome").expect("focus window the Chrome");
+    assert_eq!(stripped_the.tool, "desktop_act");
+    assert_eq!(stripped_the.arguments["action"], "focus_window");
+    assert_eq!(stripped_the.arguments["title"], "chrome");
+
+    // P2: `focus window <app>` short-circuits `extract_target_query` so web buttons like
+    // "Window Chrome" do not hijack desktop window switching.
+    assert_eq!(
+        ground_voice_command("focus window Chrome", &controls),
+        GroundingResult::NoMatch
+    );
+    match policy.evaluate(
+        &TranscriptChunk {
+            text: "focus window Chrome".to_string(),
+            is_final: true,
+            stability_ms: 400,
+        },
+        &controls,
+    ) {
+        StreamingDecision::DispatchFinal { tool_call, .. } => {
+            assert_eq!(tool_call.tool, "desktop_act");
+            assert_eq!(tool_call.arguments["action"], "focus_window");
+            assert_eq!(tool_call.arguments["title"], "chrome");
+        }
+        other => {
+            panic!("expected desktop_act(focus_window) for 'focus window Chrome', got {other:?}")
+        }
+    }
+
+    // P2: HoldUntilFinal on partials for non-reversible Slice 45 reflexes, plus negation & lead-in.
+    for non_reversible in [
+        "press escape",
+        "open new window",
+        "open devtools",
+        "find next",
+        "focus window Chrome",
+    ] {
+        assert!(
+            matches!(
+                policy.evaluate(
+                    &TranscriptChunk {
+                        text: non_reversible.to_string(),
+                        is_final: false,
+                        stability_ms: 400,
+                    },
+                    &controls,
+                ),
+                StreamingDecision::HoldUntilFinal { .. }
+            ),
+            "expected HoldUntilFinal for partial {non_reversible:?}"
+        );
+    }
+
+    assert!(matches!(
+        policy.evaluate(
+            &TranscriptChunk {
+                text: "don't press escape".to_string(),
+                is_final: true,
+                stability_ms: 400,
+            },
+            &controls,
+        ),
+        StreamingDecision::Abort { .. }
+    ));
+
+    match policy.evaluate(
+        &TranscriptChunk {
+            text: "hey jarvis, scroll left a little".to_string(),
+            is_final: false,
+            stability_ms: 300,
+        },
+        &controls,
+    ) {
+        StreamingDecision::DispatchEarly { tool_call, .. } => {
+            assert_eq!(tool_call.arguments["action"], "scroll");
+            assert_eq!(tool_call.arguments["direction"], "left");
+            assert_eq!(tool_call.arguments["amount"], 200);
+        }
+        other => panic!("expected DispatchEarly for lead-in horizontal scroll, got {other:?}"),
+    }
 }
