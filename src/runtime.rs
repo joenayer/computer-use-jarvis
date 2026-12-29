@@ -1494,6 +1494,52 @@ fn try_parse_trend_common_flag(
             "--max-suite-consecutive-pass-all-drops",
             &mut common.gates.max_suite_consecutive_pass_all_drops,
         ),
+        "--max-consecutive-p50-latency-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-consecutive-p50-latency-increases",
+            &mut common.gates.max_consecutive_p50_latency_increases,
+        ),
+        "--max-consecutive-transport-errors-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-consecutive-transport-errors-increases",
+            &mut common.gates.max_consecutive_transport_errors_increases,
+        ),
+        "--max-category-consecutive-p95-latency-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-category-consecutive-p95-latency-increases",
+            &mut common.gates.max_category_consecutive_p95_latency_increases,
+        ),
+        "--max-category-consecutive-vision-tokens-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-category-consecutive-vision-tokens-increases",
+            &mut common
+                .gates
+                .max_category_consecutive_vision_tokens_increases,
+        ),
+        "--max-suite-consecutive-p95-latency-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-suite-consecutive-p95-latency-increases",
+            &mut common.gates.max_suite_consecutive_p95_latency_increases,
+        ),
+        "--max-suite-consecutive-vision-tokens-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-suite-consecutive-vision-tokens-increases",
+            &mut common.gates.max_suite_consecutive_vision_tokens_increases,
+        ),
+        "--max-suite-consecutive-transport-errors-increases" => parse_usize_trend_flag(
+            args,
+            idx,
+            "--max-suite-consecutive-transport-errors-increases",
+            &mut common
+                .gates
+                .max_suite_consecutive_transport_errors_increases,
+        ),
         _ => Ok(false),
     }
 }

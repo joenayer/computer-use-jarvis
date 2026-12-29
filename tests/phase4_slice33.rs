@@ -387,6 +387,8 @@ fn evaluate_trend_gates_enforces_coverage_loss_and_suite_transport_gates() {
         consecutive_pass_all_drops: 0,
         consecutive_p95_latency_increases: 0,
         consecutive_vision_tokens_increases: 0,
+        consecutive_p50_latency_increases: 0,
+        consecutive_transport_errors_increases: 0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: vec![
@@ -606,6 +608,10 @@ fn binary_cli_enforces_coverage_loss_and_suite_transport_gates() {
             "100",
             "--max-suite-latest-vision-tokens",
             "100",
+            "--max-consecutive-transport-errors-increases",
+            "1",
+            "--max-suite-consecutive-transport-errors-increases",
+            "1",
         ])
         .output()
         .expect("run relaxed --bench-trend");
@@ -664,6 +670,8 @@ fn coverage_loss_preview_truncates_more_than_five_items() {
         consecutive_pass_all_drops: 0,
         consecutive_p95_latency_increases: 0,
         consecutive_vision_tokens_increases: 0,
+        consecutive_p50_latency_increases: 0,
+        consecutive_transport_errors_increases: 0,
         flaky_tasks: Vec::new(),
         category_trends: Vec::new(),
         suite_trends: Vec::new(),
