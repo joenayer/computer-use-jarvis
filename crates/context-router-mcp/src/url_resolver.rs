@@ -566,6 +566,65 @@ fn looks_like_bare_domain_candidate(candidate: &str) -> bool {
     true
 }
 
+fn extract_host_candidate(token: &str) -> &str {
+    let authority = extract_authority(token);
+    if let Some(after_open) = authority.strip_prefix('[') {
+        return after_open.split(']').next().unwrap_or(after_open);
+    }
+    authority.split(':').next().unwrap_or(authority)
+}
+
+fn validate_compound_url_token(
+    raw_token: &str,
+    is_nav_position: bool,
+) -> Result<(), UrlResolveError> {
+    let token = raw_token.trim_end_matches([',', ';', '.', '!', '?']);
+    if token.is_empty() {
+        return Ok(());
+    }
+    let lower = token.to_ascii_lowercase();
+    if FORBIDDEN_SCHEME_PREFIXES
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+    {
+        let scheme = lower.split(':').next().unwrap_or("unknown");
+        return Err(UrlResolveError::ForbiddenScheme(scheme.to_string()));
+    }
+    if token.contains("://") {
+        validate_safe_url(token)?;
+        return Ok(());
+    }
+    let host = extract_host_candidate(token);
+    if is_exact_loopback_host(host) {
+        validate_safe_url(&format!("http://{token}"))?;
+        return Ok(());
+    }
+    if host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok() {
+        validate_safe_url(&format!("https://{token}"))?;
+        return Ok(());
+    }
+    if looks_like_bare_domain_candidate(token)
+        || (is_nav_position && (token.contains('@') || token.contains('\\')))
+    {
+        validate_safe_url(&format!("https://{token}"))?;
+    }
+    Ok(())
+}
+
+fn validate_compound_target_tokens(target: &str) -> Result<(), UrlResolveError> {
+    let tokens: Vec<&str> = target.split_whitespace().collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        let prev = idx.checked_sub(1).map(|i| tokens[i].to_ascii_lowercase());
+        let prev2 = idx.checked_sub(2).map(|i| tokens[i].to_ascii_lowercase());
+        let is_nav_position = idx == 0
+            || matches!(prev.as_deref(), Some("open" | "visit"))
+            || (prev.as_deref() == Some("to")
+                && matches!(prev2.as_deref(), Some("go" | "navigate" | "browse")));
+        validate_compound_url_token(token, is_nav_position)?;
+    }
+    Ok(())
+}
+
 /// Resolve a voice navigation utterance to a `browser_act(navigate)` [`McpToolCall`]
 /// without calling an LLM.
 ///
@@ -577,7 +636,10 @@ pub fn resolve_voice_url(
     custom_aliases: Option<&HashMap<String, String>>,
 ) -> Result<Option<McpToolCall>, UrlResolveError> {
     let stripped = crate::streaming::strip_voice_lead_in(utterance);
-    let trimmed = stripped.trim().trim_end_matches(['.', '!', '?']).trim();
+    let trimmed = stripped
+        .trim()
+        .trim_end_matches(['.', '!', '?', ',', ';'])
+        .trim();
     if trimmed.is_empty() {
         return Ok(None);
     }
@@ -593,14 +655,24 @@ pub fn resolve_voice_url(
         .to_ascii_lowercase();
 
     // 1. Custom aliases take precedence (validated through the same strict URL guard).
-    if let Some(map) = custom_aliases
-        && let Some(mapped) = map.get(&alias_key)
-    {
-        let safe = validate_safe_url(mapped)?;
-        return Ok(Some(McpToolCall::new(
-            "browser_act",
-            json!({ "action": "navigate", "url": safe }),
-        )));
+    if let Some(map) = custom_aliases {
+        let mapped = map.get(&alias_key).or_else(|| {
+            map.iter().find_map(|(k, v)| {
+                let norm_k = k
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase();
+                (norm_k == alias_key).then_some(v)
+            })
+        });
+        if let Some(mapped) = mapped {
+            let safe = validate_safe_url(mapped)?;
+            return Ok(Some(McpToolCall::new(
+                "browser_act",
+                json!({ "action": "navigate", "url": safe }),
+            )));
+        }
     }
 
     // 2. Built-in public site aliases.
@@ -625,19 +697,10 @@ pub fn resolve_voice_url(
 
     // 3b. Multi-step compound voice commands (e.g. `"go to https://github.com and click Issues"`)
     //     defer to L3 (`Ok(None)`) instead of failing closed as whitespace-in-URL, while still
-    //     validating the leading URL token fail-closed so unsafe schemes, disallowed IPs, and
-    //     blocked loopback debug ports are always rejected.
+    //     validating every URL/scheme/IP/loopback token fail-closed across all clauses so unsafe
+    //     schemes, disallowed IPs, userinfo, backslashes, and blocked debug ports are rejected.
     if crate::grounding::looks_like_unquoted_compound_step(target) {
-        let first_token = target
-            .split_whitespace()
-            .next()
-            .unwrap_or("")
-            .trim_end_matches(',');
-        if first_token.contains("://") {
-            validate_safe_url(first_token)?;
-        } else if looks_like_bare_loopback(first_token) {
-            validate_safe_url(&format!("http://{first_token}"))?;
-        }
+        validate_compound_target_tokens(target)?;
         return Ok(None);
     }
 

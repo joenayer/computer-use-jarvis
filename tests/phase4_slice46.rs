@@ -210,3 +210,196 @@ fn resolve_voice_url_collapses_prefix_whitespace_preserving_case() {
         .expect("matched bare domain");
     assert_eq!(bare_case.arguments["url"], "https://docs.rs/Rmcp");
 }
+
+#[test]
+fn slice46_round2_compound_url_token_validation_and_trailing_verb_hardening() {
+    let policy = StreamingPolicy::default();
+
+    // 1. Bare loopback with non-comma trailing punctuation must fail closed (InvalidUrl / Blocked).
+    for utterance in [
+        "open localhost:9222; and click ok",
+        "open 127.0.0.1:9229; and refresh",
+        "open [::1]:9222; and click ok",
+    ] {
+        let res = resolve_voice_url(utterance, None);
+        assert!(
+            matches!(res, Err(UrlResolveError::InvalidUrl(_))),
+            "loopback with semicolon `{utterance}` must fail closed with InvalidUrl, got {res:?}"
+        );
+        assert!(matches!(
+            policy.evaluate(&final_chunk(utterance), &[]),
+            StreamingDecision::Blocked { .. }
+        ));
+    }
+
+    // 2. Bare domain invalid ports, bare IP literals, userinfo, and backslashes in compound commands
+    //    must fail closed with InvalidUrl / Blocked.
+    for utterance in [
+        "go to example.com:99999 and click ok",
+        "go to example.com:abc and click ok",
+        "go to example.com:0 and click ok",
+        "open 192.0.2.1 and click ok",
+        "open 192.0.2.1:8080 and click ok",
+        "open 169.254.169.254 and click ok",
+        "open user@evil.com and click ok",
+        "open user@localhost:9222 and click ok",
+        "open example.com\\evil and click ok",
+        "open localhost:9222\\x and click ok",
+    ] {
+        let res = resolve_voice_url(utterance, None);
+        assert!(
+            matches!(res, Err(UrlResolveError::InvalidUrl(_))),
+            "malformed/unsafe compound target `{utterance}` must fail closed, got {res:?}"
+        );
+        assert!(matches!(
+            policy.evaluate(&final_chunk(utterance), &[]),
+            StreamingDecision::Blocked { .. }
+        ));
+    }
+
+    // Safe bare domain in compound command still escalates to L3.
+    assert_eq!(
+        resolve_voice_url("go to docs.rs/rmcp and click Search", None),
+        Ok(None)
+    );
+    assert!(matches!(
+        policy.evaluate(&final_chunk("go to docs.rs/rmcp and click Search"), &[]),
+        StreamingDecision::EscalateL3 { .. }
+    ));
+
+    // 3. Unsafe URLs and forbidden schemes in second/subsequent clauses must still fail closed.
+    for (utterance, expected_scheme) in [
+        (
+            "open Settings and visit http://evil.com",
+            "http (non-loopback)",
+        ),
+        (
+            "open Settings and navigate to javascript:alert(1)",
+            "javascript",
+        ),
+        ("open Settings and open file:///etc/passwd", "file"),
+        (
+            "open https://github.com and visit http://evil.com",
+            "http (non-loopback)",
+        ),
+        (
+            "open https://github.com and go to javascript:alert(1)",
+            "javascript",
+        ),
+    ] {
+        let res = resolve_voice_url(utterance, None);
+        assert_eq!(
+            res,
+            Err(UrlResolveError::ForbiddenScheme(
+                expected_scheme.to_string()
+            )),
+            "second-clause forbidden scheme `{utterance}` must fail closed"
+        );
+        assert!(matches!(
+            policy.evaluate(&final_chunk(utterance), &[]),
+            StreamingDecision::Blocked { .. }
+        ));
+    }
+
+    for utterance in [
+        "open Settings and open localhost:9222/json",
+        "open https://github.com and open 192.0.2.1",
+    ] {
+        let res = resolve_voice_url(utterance, None);
+        assert!(
+            matches!(res, Err(UrlResolveError::InvalidUrl(_))),
+            "second-clause unsafe URL `{utterance}` must fail closed, got {res:?}"
+        );
+        assert!(matches!(
+            policy.evaluate(&final_chunk(utterance), &[]),
+            StreamingDecision::Blocked { .. }
+        ));
+    }
+
+    // 4. Trailing `,`/`;`/`.` and whitespace-only targets + mixed-case/multi-space custom_aliases.
+    for utterance in ["go to github,", "go to github;", "go to github."] {
+        let call = resolve_voice_url(utterance, None)
+            .expect("ok")
+            .expect("matched github");
+        assert_eq!(call.arguments["url"], "https://github.com");
+    }
+    assert_eq!(resolve_voice_url("go to   ", None), Ok(None));
+
+    let mut aliases = std::collections::HashMap::new();
+    aliases.insert("My  App".to_string(), "https://example.com/app".to_string());
+    let custom = resolve_voice_url("open my app", Some(&aliases))
+        .expect("ok")
+        .expect("matched custom alias");
+    assert_eq!(custom.arguments["url"], "https://example.com/app");
+
+    // 5. Trailing verbs delete/remove/clear/cancel and trailing punctuation in compound commands.
+    for utterance in [
+        "focus window Chrome and delete",
+        "focus window Chrome and remove",
+        "focus window Chrome and clear",
+        "focus window Chrome and cancel",
+    ] {
+        assert!(
+            match_reflex(utterance).is_none(),
+            "compound window command `{utterance}` must not match focus_window"
+        );
+        assert!(
+            matches!(
+                policy.evaluate(&final_chunk(utterance), &[]),
+                StreamingDecision::EscalateL3 { .. }
+            ),
+            "`{utterance}` must escalate to L3"
+        );
+    }
+
+    assert_eq!(
+        resolve_voice_url("go to https://github.com and delete", None),
+        Ok(None)
+    );
+
+    let snapshot = r#"
+[1] button "Settings"
+[2] button "Settings and Delete"
+[3] textbox "Note"
+"#;
+    let controls = parse_snapshot_controls(snapshot);
+    assert_eq!(
+        ground_voice_command("click Settings and delete", &controls),
+        GroundingResult::NoMatch,
+        "compound delete must be rejected even when a matching label exists"
+    );
+    assert_eq!(
+        ground_voice_command("fill Note with hello and save!", &controls),
+        GroundingResult::NoMatch,
+        "trailing exclamation mark on compound verb must still be rejected"
+    );
+    assert_eq!(
+        ground_voice_command("click Settings, and close,", &controls),
+        GroundingResult::NoMatch
+    );
+
+    // 6. Partial chunks (is_final: false) hold safe compounds and block unsafe compounds.
+    let partial_safe = TranscriptChunk {
+        text: "go to https://github.com and click Issues".to_string(),
+        is_final: false,
+        stability_ms: 400,
+    };
+    assert!(matches!(
+        policy.evaluate(&partial_safe, &controls),
+        StreamingDecision::HoldUntilFinal { .. }
+    ));
+
+    let partial_unsafe = TranscriptChunk {
+        text: "open Settings and visit http://evil.com".to_string(),
+        is_final: false,
+        stability_ms: 400,
+    };
+    assert!(matches!(
+        policy.evaluate(&partial_unsafe, &controls),
+        StreamingDecision::Blocked { .. }
+    ));
+
+    // 7. Multibyte UTF-8 boundaries never panic.
+    assert!(match_reflex("focus window 日本語 and refresh").is_none());
+    assert_eq!(resolve_voice_url("open 日本語.example.com", None), Ok(None));
+}

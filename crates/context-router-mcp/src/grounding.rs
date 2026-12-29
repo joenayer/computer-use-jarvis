@@ -753,6 +753,10 @@ const COMPOUND_TRAILING_VERBS: &[&str] = &[
     "escape",
     "esc",
     "fullscreen",
+    "delete",
+    "remove",
+    "clear",
+    "cancel",
 ];
 
 pub(crate) fn looks_like_unquoted_compound_step(raw: &str) -> bool {
@@ -773,10 +777,11 @@ pub(crate) fn looks_like_unquoted_compound_step(raw: &str) -> bool {
         while let Some(rel) = normalized[search_from..].find(conj) {
             let after_idx = search_from + rel + conj.len();
             let tail = &normalized[after_idx..];
+            let tail_clean = tail.trim_end_matches(['.', '!', '?', ',', ';']);
             if COMPOUND_STEP_VERBS.iter().any(|verb| {
                 tail.strip_prefix(verb)
                     .is_some_and(|rest| rest.starts_with(' '))
-            }) || COMPOUND_TRAILING_VERBS.contains(&tail)
+            }) || COMPOUND_TRAILING_VERBS.contains(&tail_clean)
             {
                 return true;
             }
