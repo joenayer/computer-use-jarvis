@@ -163,7 +163,11 @@ fn match_barge_in_segment(segment_lower: &str) -> Option<&'static str> {
 /// interrupt clause (e.g. `"click Save, stop"`).
 #[must_use]
 pub fn contains_barge_in(text: &str) -> Option<&'static str> {
-    let lower = text.trim().to_lowercase();
+    let lower = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
 
     // If the user explicitly targets a UI control (e.g. "click Stop Recording"
     // or "click Cancel Order"), only trigger barge-in when a trailing clause

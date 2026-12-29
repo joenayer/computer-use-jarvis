@@ -335,3 +335,171 @@ fn streaming_barge_in_and_fail_closed_partial_policy_for_slice42() {
         );
     }
 }
+
+#[test]
+fn slice42_round2_p1_multispace_barge_in_and_p2_edge_cases() {
+    let snapshot = r#"
+[40] button "Invoice.pdf"
+[41] button "Settings"
+[42] row "Row"
+[43] row "Row"
+[44] button "github"
+[45] button "Space"
+[46] button "Backspace"
+[47] button "Tab"
+[48] button "Cut"
+[49] button "Save Page"
+[50] button "Print Page"
+"#;
+    let controls = parse_snapshot_controls(snapshot);
+    let policy = StreamingPolicy::default();
+
+    // P1 #1: Multi-space pointer commands must ground cleanly and never fall through to click.
+    match ground_voice_command("double  click  Invoice.pdf", &controls) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["action"], "double_click");
+            assert_eq!(action.tool_call.arguments["index"], 40);
+        }
+        other => panic!("expected Grounded double_click for multi-space input, got {other:?}"),
+    }
+    match ground_voice_command("right  click  Settings", &controls) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["action"], "right_click");
+            assert_eq!(action.tool_call.arguments["index"], 41);
+        }
+        other => panic!("expected Grounded right_click for multi-space input, got {other:?}"),
+    }
+    match ground_voice_command("open  context  menu  on  Settings", &controls) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["action"], "right_click");
+            assert_eq!(action.tool_call.arguments["index"], 41);
+        }
+        other => {
+            panic!("expected Grounded right_click for multi-space context menu, got {other:?}")
+        }
+    }
+    assert_eq!(
+        ground_voice_command("don't  double  click Invoice.pdf", &controls),
+        GroundingResult::NoMatch
+    );
+    assert_eq!(
+        ground_voice_command(
+            "double  click Settings and  then click Invoice.pdf",
+            &controls
+        ),
+        GroundingResult::NoMatch
+    );
+
+    // P1 #2: Multi-space UI-targeted commands must not false-abort in contains_barge_in.
+    assert!(contains_barge_in("double  click Stop Recording").is_none());
+    assert!(contains_barge_in("right  click Cancel Order").is_none());
+    assert!(contains_barge_in("open  context  menu  on Cancel Order").is_none());
+    assert_eq!(
+        contains_barge_in("open  context  menu  on Settings, stop"),
+        Some("stop")
+    );
+
+    // P2: Compound utterances with "context menu on" must return NoMatch.
+    assert_eq!(
+        ground_voice_command("click Settings and context menu on Row", &controls),
+        GroundingResult::NoMatch
+    );
+    assert_eq!(
+        ground_voice_command("hover Settings then context menu on Row", &controls),
+        GroundingResult::NoMatch
+    );
+
+    // P2: StreamingPolicy precedence for "open context menu on Settings" / "github" (no URL hijack).
+    for (phrase, expected_idx) in [
+        ("open context menu on Settings", 41),
+        ("open context menu on github", 44),
+    ] {
+        match policy.evaluate(
+            &TranscriptChunk {
+                text: phrase.to_string(),
+                is_final: true,
+                stability_ms: 400,
+            },
+            &controls,
+        ) {
+            StreamingDecision::DispatchFinal { tool_call, .. } => {
+                assert_eq!(tool_call.tool, "browser_act", "phrase: {phrase}");
+                assert_eq!(
+                    tool_call.arguments["action"], "right_click",
+                    "phrase: {phrase}"
+                );
+                assert_eq!(
+                    tool_call.arguments["index"], expected_idx,
+                    "phrase: {phrase}"
+                );
+            }
+            other => panic!("expected DispatchFinal right_click for `{phrase}`, got {other:?}"),
+        }
+    }
+
+    // P2: Mixed-case standalone ordinal suffix stripping.
+    match ground_voice_command("double-click on the Second Row", &controls) {
+        GroundingResult::Grounded(action) => {
+            assert_eq!(action.tool_call.arguments["action"], "double_click");
+            assert_eq!(action.tool_call.arguments["index"], 43);
+        }
+        other => panic!("expected Grounded double_click on Row #43, got {other:?}"),
+    }
+
+    // P2: Non-matching double/right click returns NoMatch (no left-click fallback).
+    assert_eq!(
+        ground_voice_command("double click NonExistentControl", &controls),
+        GroundingResult::NoMatch
+    );
+    assert_eq!(
+        ground_voice_command("right click NonExistentControl", &controls),
+        GroundingResult::NoMatch
+    );
+
+    // P2: Keyboard reflex collisions with visible buttons still route to press_key reflexes.
+    for (phrase, expected_key) in [
+        ("press space", "space"),
+        ("press backspace", "backspace"),
+        ("tab", "tab"),
+        ("cut", "ctrl+x"),
+        ("save page", "ctrl+s"),
+        ("print page", "ctrl+p"),
+    ] {
+        match policy.evaluate(
+            &TranscriptChunk {
+                text: phrase.to_string(),
+                is_final: true,
+                stability_ms: 400,
+            },
+            &controls,
+        ) {
+            StreamingDecision::DispatchFinal { tool_call, .. } => {
+                assert_eq!(
+                    tool_call.arguments["action"], "press_key",
+                    "phrase: {phrase}"
+                );
+                assert_eq!(tool_call.arguments["key"], expected_key, "phrase: {phrase}");
+            }
+            other => panic!("expected DispatchFinal({expected_key}) for `{phrase}`, got {other:?}"),
+        }
+    }
+
+    // P2: "tab 2".."tab 8", "ninth tab", and out-of-range "switch to tab 10" / "switch to tab 0".
+    for (phrase, expected_key) in [
+        ("tab 2", "ctrl+2"),
+        ("tab 3", "ctrl+3"),
+        ("tab 4", "ctrl+4"),
+        ("tab 5", "ctrl+5"),
+        ("tab 6", "ctrl+6"),
+        ("tab 7", "ctrl+7"),
+        ("tab 8", "ctrl+8"),
+        ("ninth tab", "ctrl+9"),
+    ] {
+        let call =
+            match_reflex(phrase).unwrap_or_else(|| panic!("expected reflex match for `{phrase}`"));
+        assert_eq!(call.arguments["key"], expected_key, "phrase: {phrase}");
+    }
+    assert!(match_reflex("switch to tab 10").is_none());
+    assert!(match_reflex("switch to tab 0").is_none());
+    assert!(match_reflex("tab 10").is_none());
+}

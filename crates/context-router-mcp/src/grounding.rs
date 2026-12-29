@@ -287,7 +287,7 @@ fn is_standalone_ordinal(text: &str) -> bool {
     let trimmed = text.trim();
     ORDINAL_PREFIXES
         .iter()
-        .any(|(prefix, _)| prefix.trim_end() == trimmed)
+        .any(|(prefix, _)| prefix.trim_end().eq_ignore_ascii_case(trimmed))
 }
 
 fn strip_leading_ordinal(text: &str) -> (Option<OrdinalSelector>, &str) {
@@ -655,6 +655,7 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " and double-click ",
     " and right click ",
     " and right-click ",
+    " and context menu on ",
     " and press ",
     " and tap ",
     " and open ",
@@ -685,6 +686,7 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " then double-click ",
     " then right click ",
     " then right-click ",
+    " then context menu on ",
     " then press ",
     " then tap ",
     " then open ",
@@ -999,13 +1001,11 @@ fn ground_pointer_action_command(
     action_name: &'static str,
 ) -> Option<GroundingResult> {
     let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
-    let lower = trimmed.to_lowercase();
-    if is_negated_utterance(&lower) {
+    let normalized = normalize_text(trimmed);
+    if is_negated_utterance(&normalized) {
         return None;
     }
-    let rest = prefixes
-        .iter()
-        .find_map(|p| strip_prefix_ascii_ci(trimmed, p))?;
+    let rest = prefixes.iter().find_map(|p| normalized.strip_prefix(p))?;
     if looks_like_unquoted_compound_step(rest) {
         return Some(GroundingResult::NoMatch);
     }

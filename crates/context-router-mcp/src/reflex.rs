@@ -201,7 +201,7 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+8" }),
         ),
-        "switch to tab 9" | "tab 9" | "last tab" => McpToolCall::new(
+        "switch to tab 9" | "tab 9" | "ninth tab" | "last tab" => McpToolCall::new(
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+9" }),
         ),
@@ -220,7 +220,7 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
         _ => {
             if let Some(app) = normalized.strip_prefix("switch to ") {
                 let app = app.trim();
-                if app.is_empty() {
+                if app.is_empty() || app == "tab" || app.starts_with("tab ") {
                     return None;
                 }
                 return Some(McpToolCall::new(
