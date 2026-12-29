@@ -183,6 +183,12 @@ impl L3LiveClient {
     /// Validate the endpoint URL, resolve and pin its DNS addresses against
     /// SSRF/DNS-rebinding, and construct a redirect-free pinned HTTP client.
     pub async fn connect(mut config: L3ClientConfig) -> Result<Self, L3LiveError> {
+        config.endpoint_url = config.endpoint_url.trim().to_string();
+        if config.endpoint_url.is_empty() {
+            return Err(L3LiveError::InvalidConfig(
+                "L3 endpoint_url must not be empty".to_string(),
+            ));
+        }
         config.model = config.model.trim().to_string();
         if config.model.is_empty() {
             return Err(L3LiveError::InvalidConfig(

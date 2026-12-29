@@ -32,7 +32,7 @@ c <ref> | dc <ref> | rc <ref> | h <ref> | sv <ref> | clr <ref> | t <ref> \"<text
 fn is_invisible_tag_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200B}'
+        '\0' | '\u{200B}'
             | '\u{200C}'
             | '\u{200D}'
             | '\u{FEFF}'
@@ -43,8 +43,11 @@ fn is_invisible_tag_char(ch: char) -> bool {
             | '\u{034F}'
             | '\u{061C}'
             | '\u{180E}'
-            | '\u{2061}'..='\u{2069}'
+            | '\u{2061}'..='\u{206F}'
             | '\u{202A}'..='\u{202E}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0000}'..='\u{E007F}'
+            | '\u{E0100}'..='\u{E01EF}'
     )
 }
 
@@ -272,9 +275,8 @@ impl SseRilAccumulator {
         self.last_typing_emitted = None;
         let trimmed = raw_line
             .trim_end_matches('\r')
-            .trim()
-            .trim_start_matches('\u{FEFF}')
-            .trim();
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+            .trim_end();
         if trimmed.is_empty() || trimmed.starts_with("```") {
             return None;
         }
@@ -291,13 +293,23 @@ impl SseRilAccumulator {
         // Defense-in-depth URL validation for L2-generated `u "<url>"` calls.
         if call.tool == "browser_act"
             && call.arguments.get("action").and_then(Value::as_str) == Some("navigate")
-            && let Some(url) = call.arguments.get("url").and_then(Value::as_str)
-            && let Err(err) = validate_safe_url(url)
         {
-            return Some(L2StreamEvent::SafetyBlocked {
-                raw_ril: trimmed.to_string(),
-                reason: err.to_string(),
-            });
+            match call.arguments.get("url").and_then(Value::as_str) {
+                Some(url) => {
+                    if let Err(err) = validate_safe_url(url) {
+                        return Some(L2StreamEvent::SafetyBlocked {
+                            raw_ril: trimmed.to_string(),
+                            reason: err.to_string(),
+                        });
+                    }
+                }
+                None => {
+                    return Some(L2StreamEvent::SafetyBlocked {
+                        raw_ril: trimmed.to_string(),
+                        reason: "browser_act navigate requires a string 'url' argument".to_string(),
+                    });
+                }
+            }
         }
 
         let ui_ctx = self.lookup_ui_ctx(&call);
@@ -344,7 +356,10 @@ impl SseRilAccumulator {
         if self.done {
             return Vec::new();
         }
-        let trimmed = sse_line.trim_end_matches('\r').trim();
+        let trimmed = sse_line
+            .trim_end_matches('\r')
+            .trim_start_matches(|c: char| c.is_whitespace() || c == '\u{FEFF}')
+            .trim_end();
         let Some(payload) = trimmed.strip_prefix("data:") else {
             return Vec::new();
         };
