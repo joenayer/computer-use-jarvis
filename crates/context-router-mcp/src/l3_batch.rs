@@ -7,7 +7,7 @@
 //! grounding and safety verification.
 
 use crate::grounding::VisibleControl;
-use crate::l2_stream::escape_untrusted_snapshot_tags;
+use crate::l2_stream::{escape_untrusted_snapshot_tags, is_invisible_tag_char};
 use crate::privacy::redact_sensitive_snapshot;
 use crate::safety::{IrreversibleCategory, SafetyVerdict, TargetUiContext, evaluate_tool_call};
 use crate::url_resolver::validate_safe_url;
@@ -62,11 +62,11 @@ pub enum L3BatchPreScan {
     },
 }
 
-fn sanitize_summary_text(raw: &str) -> Option<String> {
-    let (redacted, _) = redact_sensitive_snapshot(raw, &[]);
+fn sanitize_summary_text(raw: &str, custom_mask_patterns: &[&str]) -> Option<String> {
+    let (redacted, _) = redact_sensitive_snapshot(raw, custom_mask_patterns);
     let cleaned: String = redacted
         .chars()
-        .filter(|c| !c.is_control())
+        .filter(|&c| !c.is_control() && !is_invisible_tag_char(c))
         .take(MAX_L3_SUMMARY_CHARS)
         .collect();
     let trimmed = cleaned.trim();
@@ -74,7 +74,7 @@ fn sanitize_summary_text(raw: &str) -> Option<String> {
 }
 
 fn redact_and_sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
-    raw.and_then(sanitize_summary_text)
+    raw.and_then(|s| sanitize_summary_text(s, &[]))
         .unwrap_or_else(|| format!("L3 batch ({step_count} steps)"))
 }
 
@@ -111,6 +111,17 @@ fn strip_optional_json_fence(raw: &str) -> Result<&str, String> {
 ///
 /// Rejects payloads larger than [`MAX_L3_RESPONSE_BYTES`] before deserializing.
 pub fn parse_l3_batch_json(raw: &str) -> Result<L3BatchPlan, String> {
+    parse_l3_batch_json_with_masks(raw, &[])
+}
+
+/// Parse a bounded JSON [`L3BatchPlan`] from raw L3 model output, redacting both
+/// built-in secrets and caller `custom_mask_patterns` from `plan.summary`.
+///
+/// Rejects payloads larger than [`MAX_L3_RESPONSE_BYTES`] before deserializing.
+pub fn parse_l3_batch_json_with_masks(
+    raw: &str,
+    custom_mask_patterns: &[&str],
+) -> Result<L3BatchPlan, String> {
     if raw.len() > MAX_L3_RESPONSE_BYTES {
         return Err(format!(
             "L3 response size {} bytes exceeds cap {} bytes",
@@ -124,7 +135,10 @@ pub fn parse_l3_batch_json(raw: &str) -> Result<L3BatchPlan, String> {
     }
     let mut plan: L3BatchPlan =
         serde_json::from_str(body).map_err(|e| format!("invalid L3 batch JSON: {e}"))?;
-    plan.summary = plan.summary.as_deref().and_then(sanitize_summary_text);
+    plan.summary = plan
+        .summary
+        .as_deref()
+        .and_then(|s| sanitize_summary_text(s, custom_mask_patterns));
     Ok(plan)
 }
 
@@ -302,11 +316,15 @@ pub fn compile_verified_l3_batch(
                 reason: format!("L3 batch step {} has empty tool name", idx + 1),
             };
         }
-        if step.tool.chars().any(char::is_control) || trimmed_tool.chars().any(char::is_whitespace)
+        if step
+            .tool
+            .chars()
+            .any(|c| c.is_control() || is_invisible_tag_char(c))
+            || trimmed_tool.chars().any(char::is_whitespace)
         {
             return L3BatchPreScan::Blocked {
                 reason: format!(
-                    "L3 batch step {} has invalid whitespace or control characters in tool name",
+                    "L3 batch step {} has invalid whitespace, control, or invisible characters in tool name",
                     idx + 1
                 ),
             };
@@ -330,7 +348,20 @@ pub fn compile_verified_l3_batch(
         if let Value::Object(ref mut map) = normalized_args
             && let Some(Value::String(action)) = map.get("action")
         {
-            let canonical_action = action.trim().to_ascii_lowercase();
+            let trimmed_action = action.trim();
+            if action
+                .chars()
+                .any(|c| c.is_control() || is_invisible_tag_char(c))
+                || trimmed_action.chars().any(char::is_whitespace)
+            {
+                return L3BatchPreScan::Blocked {
+                    reason: format!(
+                        "L3 batch step {} has invalid whitespace, control, or invisible characters in action",
+                        idx + 1
+                    ),
+                };
+            }
+            let canonical_action = trimmed_action.to_ascii_lowercase();
             map.insert("action".to_string(), Value::String(canonical_action));
         }
 
