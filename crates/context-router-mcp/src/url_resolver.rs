@@ -446,12 +446,14 @@ pub async fn resolve_and_pin_endpoint_with_timeout(
 /// Validate that a URL uses an allowed scheme (`https://` or loopback `http://`)
 /// and passes strict authority, port, userinfo, backslash, and punycode checks.
 pub fn validate_safe_url(url: &str) -> Result<String, UrlResolveError> {
-    if url
-        .chars()
-        .any(|c| c.is_control() || c.is_whitespace() || c == '\\')
-    {
+    if url.chars().any(|c| {
+        c.is_control()
+            || c.is_whitespace()
+            || c == '\\'
+            || crate::l2_stream::is_invisible_tag_char(c)
+    }) {
         return Err(UrlResolveError::InvalidUrl(
-            "URL contains whitespace, backslash, or control characters".to_string(),
+            "URL contains whitespace, backslash, control, or invisible characters".to_string(),
         ));
     }
 
@@ -527,7 +529,11 @@ pub fn validate_safe_url(url: &str) -> Result<String, UrlResolveError> {
 }
 
 fn looks_like_bare_loopback(candidate: &str) -> bool {
-    if candidate.contains("://") || candidate.chars().any(char::is_whitespace) {
+    if candidate.contains("://")
+        || candidate.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || crate::l2_stream::is_invisible_tag_char(c)
+        })
+    {
         return false;
     }
     let authority = extract_authority(candidate);
@@ -539,9 +545,12 @@ fn looks_like_bare_loopback(candidate: &str) -> bool {
 
 fn looks_like_bare_domain_candidate(candidate: &str) -> bool {
     if candidate.contains("://")
-        || candidate
-            .chars()
-            .any(|c| c.is_whitespace() || c.is_control() || c == '\\')
+        || candidate.chars().any(|c| {
+            c.is_whitespace()
+                || c.is_control()
+                || c == '\\'
+                || crate::l2_stream::is_invisible_tag_char(c)
+        })
     {
         return false;
     }

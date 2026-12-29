@@ -9,6 +9,7 @@
 //!   plus destructive file mutations (`overwrite` / `move` / `rename`).
 
 use crate::McpToolCall;
+use crate::l2_stream::is_invisible_tag_char;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::hash_map::RandomState;
@@ -383,15 +384,32 @@ fn normalize_phrase(raw: &str) -> String {
         .to_ascii_lowercase()
 }
 
+fn strip_invisible_and_non_ws_controls(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| !is_invisible_tag_char(c) && (!c.is_control() || c.is_whitespace()))
+        .collect()
+}
+
+fn has_invalid_identifier_chars(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    raw.chars()
+        .any(|c| c.is_control() || is_invisible_tag_char(c))
+        || trimmed.chars().any(char::is_whitespace)
+}
+
 fn normalize_shell_whitespace(raw: &str) -> String {
-    raw.split_whitespace()
+    let stripped = strip_invisible_and_non_ws_controls(raw);
+    stripped
+        .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
 }
 
 fn tokenize_words(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_ascii_alphanumeric())
+    let stripped = strip_invisible_and_non_ws_controls(text);
+    stripped
+        .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|w| !w.is_empty())
         .map(str::to_ascii_lowercase)
         .collect()
@@ -504,8 +522,9 @@ fn is_navigate_ui_action(call: &McpToolCall) -> bool {
 }
 
 fn split_sensitive_tokens(text: &str) -> Vec<String> {
+    let stripped = strip_invisible_and_non_ws_controls(text);
     let mut tokens = Vec::new();
-    let chars: Vec<char> = text.chars().collect();
+    let chars: Vec<char> = stripped.chars().collect();
     let mut current = String::new();
 
     for (i, &ch) in chars.iter().enumerate() {
@@ -566,11 +585,12 @@ fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
     if action != "press_key" {
         return false;
     }
-    let key = call
+    let raw_key = call
         .arguments
         .get("key")
         .and_then(Value::as_str)
-        .unwrap_or("")
+        .unwrap_or("");
+    let key = strip_invisible_and_non_ws_controls(raw_key)
         .trim()
         .to_ascii_lowercase();
     key.split('+').any(|part| {
@@ -617,6 +637,21 @@ fn evaluate_recursive(
     {
         return SafetyVerdict::Block {
             reason: "confirm_destructive is forbidden from voice execution".to_string(),
+        };
+    }
+
+    if has_invalid_identifier_chars(&call.tool) {
+        return SafetyVerdict::Block {
+            reason: "tool name contains invalid whitespace, control, or invisible characters"
+                .to_string(),
+        };
+    }
+    if let Some(action) = call.arguments.get("action").and_then(Value::as_str)
+        && has_invalid_identifier_chars(action)
+    {
+        return SafetyVerdict::Block {
+            reason: "action contains invalid whitespace, control, or invisible characters"
+                .to_string(),
         };
     }
 
@@ -769,16 +804,25 @@ fn evaluate_recursive(
             }
             return SafetyVerdict::Allow;
         }
-        let label = ui_ctx
+        let label_clean = ui_ctx
             .and_then(|c| c.control_label.as_deref())
+            .map(strip_invisible_and_non_ws_controls);
+        let label = label_clean
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let nearby = ui_ctx
+        let nearby_clean = ui_ctx
             .and_then(|c| c.nearby_text.as_deref())
+            .map(strip_invisible_and_non_ws_controls);
+        let nearby = nearby_clean
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let role = ui_ctx
+        let role_clean = ui_ctx
             .and_then(|c| c.control_role.as_deref())
+            .map(strip_invisible_and_non_ws_controls);
+        let role = role_clean
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty());
 
