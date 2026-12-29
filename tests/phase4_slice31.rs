@@ -311,6 +311,7 @@ fn category_trends_track_p95_latency_and_vision_tokens_and_catch_masked_regressi
         first_vision_tokens: 0,
         latest_vision_tokens: 10,
         vision_tokens_delta: 10,
+        ..Default::default()
     }];
     let zero_v = evaluate_bench_trend_gates(
         &synth,
