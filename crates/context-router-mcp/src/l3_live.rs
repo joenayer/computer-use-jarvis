@@ -311,7 +311,7 @@ impl L3LiveClient {
                 abort_signal,
             )
             .await
-            .map_err(|()| L3LiveError::Aborted)?;
+            .ok_or(L3LiveError::Aborted)?;
             return Err(L3LiveError::HttpStatus(status.as_u16(), err_snippet));
         }
 

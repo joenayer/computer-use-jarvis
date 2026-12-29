@@ -314,7 +314,7 @@ impl L2LiveClient {
                 abort_signal,
             )
             .await
-            .map_err(|()| L2LiveError::Aborted)?;
+            .ok_or(L2LiveError::Aborted)?;
             return Err(L2LiveError::HttpStatus(status.as_u16(), err_snippet));
         }
 
@@ -407,6 +407,9 @@ impl L2LiveClient {
                     }
                 } else {
                     if line_buf.len() >= MAX_SSE_LINE_BUFFER_BYTES {
+                        if abort_signal.is_aborted() {
+                            return Err(L2LiveError::Aborted);
+                        }
                         return Err(L2LiveError::StreamTooLarge {
                             received: line_buf.len() + 1,
                             limit: MAX_SSE_LINE_BUFFER_BYTES,
