@@ -27,7 +27,18 @@ pub struct CaptchaChallenge {
 fn is_invisible_format_char(ch: char) -> bool {
     matches!(
         ch,
-        '\u{200B}' | '\u{200C}' | '\u{200D}' | '\u{FEFF}' | '\u{2060}' | '\u{00AD}'
+        '\u{200B}'
+            | '\u{200C}'
+            | '\u{200D}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{FEFF}'
+            | '\u{2060}'
+            | '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{180E}'
+            | '\u{2061}'..='\u{2069}'
     )
 }
 
@@ -103,6 +114,12 @@ fn normalize_captcha_url(page_url: Option<&str>) -> String {
     out
 }
 
+fn has_ascii_word(haystack: &str, word: &str) -> bool {
+    haystack
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|token| token == word)
+}
+
 fn is_press_and_hold_challenge(snap_lower: &str) -> bool {
     if !snap_lower.contains("press and hold") && !snap_lower.contains("press & hold") {
         return false;
@@ -119,7 +136,7 @@ fn is_press_and_hold_challenge(snap_lower: &str) -> bool {
     }
     snap_lower.contains("human")
         || snap_lower.contains("robot")
-        || snap_lower.contains("bot")
+        || has_ascii_word(snap_lower, "bot")
         || snap_lower.contains("verify")
         || snap_lower.contains("confirm")
         || snap_lower.contains("challenge")
@@ -151,8 +168,7 @@ pub fn detect_captcha(page_url: Option<&str>, snapshot: &str) -> Option<CaptchaC
     }
 
     // 2. Provider-specific reCAPTCHA markers
-    let passive_recaptcha_footer =
-        snap_lower.contains("protected by recaptcha") || snap_lower.contains("privacy policy");
+    let passive_recaptcha_footer = snap_lower.contains("protected by recaptcha");
     if url_lower.contains("recaptcha.net")
         || url_lower.contains("/recaptcha")
         || snap_lower.contains("i'm not a robot")
@@ -169,8 +185,7 @@ pub fn detect_captcha(page_url: Option<&str>, snapshot: &str) -> Option<CaptchaC
     }
 
     // 3. Provider-specific hCaptcha markers
-    let passive_hcaptcha_footer =
-        snap_lower.contains("protected by hcaptcha") || snap_lower.contains("privacy policy");
+    let passive_hcaptcha_footer = snap_lower.contains("protected by hcaptcha");
     if url_lower.contains("hcaptcha.com")
         || url_lower.contains("/hcaptcha")
         || url_lower.contains("/h-captcha")

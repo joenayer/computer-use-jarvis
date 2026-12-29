@@ -397,3 +397,92 @@ fn round2_verifier_normalizes_empty_and_padded_fields_and_trims_action_key() {
         Err(PreActionFailure::DuplicateNonIdempotent { .. })
     ));
 }
+
+#[test]
+fn round3_captcha_fixes_privacy_policy_fail_open_word_bounded_bot_bidi_chars_and_url_edge_cases() {
+    // P1: bare "Privacy Policy" footer link MUST NOT suppress real reCAPTCHA/hCaptcha detection
+    let recap_with_privacy = detect_captcha(
+        Some("https://example.com/login"),
+        "heading \"Sign in\" widget \"reCAPTCHA\" link \"Privacy Policy\"",
+    )
+    .expect("reCAPTCHA alongside a Privacy Policy link must still be detected");
+    assert_eq!(recap_with_privacy.kind, CaptchaKind::ReCaptcha);
+
+    let hcap_with_privacy = detect_captcha(
+        Some("https://example.com/login"),
+        "heading \"Sign in\" widget \"hCaptcha\" link \"Privacy Policy\"",
+    )
+    .expect("hCaptcha alongside a Privacy Policy link must still be detected");
+    assert_eq!(hcap_with_privacy.kind, CaptchaKind::HCaptcha);
+
+    // Passive "protected by hCaptcha" footer still stays suppressed
+    assert!(
+        detect_captcha(
+            Some("https://example.com/signup"),
+            "footer \"This site is protected by hCaptcha and its Privacy Policy applies.\""
+        )
+        .is_none()
+    );
+
+    // P1: word-bounded "bot" prevents "both"/"bottom"/"about" false positives on press-and-hold
+    for benign in [
+        "instruction \"Press and hold both buttons at the bottom of the toolbar to rearrange\"",
+        "instruction \"Press & hold about 3 seconds to open quick layout controls\"",
+    ] {
+        assert!(
+            detect_captcha(Some("https://example.com/editor"), benign).is_none(),
+            "benign press-and-hold copy must not false-positive: `{benign}`"
+        );
+    }
+
+    let real_bot_prompt = detect_captcha(
+        Some("https://example.com/checkout"),
+        "dialog \"Press and hold the button below to prove you are not a bot\"",
+    )
+    .expect("word-bounded 'bot' press-and-hold challenge must still trigger");
+    assert_eq!(real_bot_prompt.kind, CaptchaKind::GenericHumanVerification);
+
+    // P2: expanded bidi/format invisible characters fail closed on try_resume
+    let mut handoff = CaptchaHandoff::new();
+    assert!(
+        handoff
+            .inspect(None, "<div class=\"cf-turnstile\"></div>")
+            .is_some()
+    );
+    for bidi_only in [
+        "\u{200E}\u{200F}",
+        "\u{034F}\u{061C}\u{180E}",
+        "\u{2066}\u{2069}",
+    ] {
+        assert!(
+            handoff
+                .try_resume(Some("https://example.com/ok"), bidi_only)
+                .is_err(),
+            "bidi/format-only snapshot must fail closed: {bidi_only:?}"
+        );
+    }
+
+    // P2: #fragment exclusion, malformed %ZZ / trailing %, and non-ASCII UTF-8 URLs
+    assert!(
+        detect_captcha(
+            Some("https://example.com/docs#recaptcha-section"),
+            "heading \"Docs\""
+        )
+        .is_none(),
+        "fragment mentioning provider must not false-positive"
+    );
+    assert!(
+        detect_captcha(
+            Some("https://example.com/caf\u{00E9}/%ZZ/trailing%"),
+            "heading \"Menu\""
+        )
+        .is_none(),
+        "non-ASCII UTF-8 and malformed percent escapes must not panic or false-positive"
+    );
+    let pct_arkose = detect_captcha(
+        Some("https://client-api.arkose%6Cabs.com/fc/gc/"),
+        "loading",
+    )
+    .expect("percent-encoded arkoselabs URL must be detected");
+    assert_eq!(pct_arkose.kind, CaptchaKind::ArkoseFunCaptcha);
+}
