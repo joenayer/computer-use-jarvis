@@ -63,14 +63,20 @@ pub enum L3BatchPreScan {
 }
 
 fn sanitize_summary_text(raw: &str, custom_mask_patterns: &[&str]) -> Option<String> {
-    let (redacted, _) = redact_sensitive_snapshot(raw, custom_mask_patterns);
-    let cleaned: String = redacted
+    let stripped: String = raw
         .chars()
         .filter(|&c| !c.is_control() && !is_invisible_tag_char(c))
-        .take(MAX_L3_SUMMARY_CHARS)
         .collect();
+    let (redacted, _) = redact_sensitive_snapshot(&stripped, custom_mask_patterns);
+    let cleaned: String = redacted.chars().take(MAX_L3_SUMMARY_CHARS).collect();
     let trimmed = cleaned.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn has_invalid_identifier_chars(raw: &str, trimmed: &str) -> bool {
+    raw.chars()
+        .any(|c| c.is_control() || is_invisible_tag_char(c))
+        || trimmed.chars().any(char::is_whitespace)
 }
 
 fn redact_and_sanitize_summary(raw: Option<&str>, step_count: usize) -> String {
@@ -316,12 +322,7 @@ pub fn compile_verified_l3_batch(
                 reason: format!("L3 batch step {} has empty tool name", idx + 1),
             };
         }
-        if step
-            .tool
-            .chars()
-            .any(|c| c.is_control() || is_invisible_tag_char(c))
-            || trimmed_tool.chars().any(char::is_whitespace)
-        {
+        if has_invalid_identifier_chars(&step.tool, trimmed_tool) {
             return L3BatchPreScan::Blocked {
                 reason: format!(
                     "L3 batch step {} has invalid whitespace, control, or invisible characters in tool name",
@@ -349,11 +350,7 @@ pub fn compile_verified_l3_batch(
             && let Some(Value::String(action)) = map.get("action")
         {
             let trimmed_action = action.trim();
-            if action
-                .chars()
-                .any(|c| c.is_control() || is_invisible_tag_char(c))
-                || trimmed_action.chars().any(char::is_whitespace)
-            {
+            if has_invalid_identifier_chars(action, trimmed_action) {
                 return L3BatchPreScan::Blocked {
                     reason: format!(
                         "L3 batch step {} has invalid whitespace, control, or invisible characters in action",

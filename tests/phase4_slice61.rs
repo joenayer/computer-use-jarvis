@@ -189,3 +189,24 @@ async fn l3_live_client_redacts_custom_mask_patterns_and_bidi_in_plan_summary() 
     );
     assert_eq!(summary, "Open account [REDACTED:custom] portal");
 }
+
+#[test]
+fn l3_batch_summary_strips_invisible_chars_before_redacting_split_secrets() {
+    let custom_secret = "ACME-INTERNAL-998877";
+    for split_secret_json in [
+        r#"{"summary":"Token ACME-IN\u200BTER\u202ENAL-998877 leaked","steps":[{"tool":"browser_act","arguments":{"action":"click","index":1}}]}"#,
+        r#"{"summary":"Token ACME-IN\u0007TER\u3164NAL-998877 leaked","steps":[{"tool":"browser_act","arguments":{"action":"click","index":1}}]}"#,
+    ] {
+        let parsed = jarvis_context_router_mcp::l3_batch::parse_l3_batch_json_with_masks(
+            split_secret_json,
+            &[custom_secret],
+        )
+        .expect("parse valid JSON");
+        let summary = parsed.summary.as_deref().expect("summary present");
+        assert!(
+            !summary.contains(custom_secret),
+            "invisible/control-split secret must not reassemble after stripping: {summary:?}"
+        );
+        assert_eq!(summary, "Token [REDACTED:custom] leaked");
+    }
+}
