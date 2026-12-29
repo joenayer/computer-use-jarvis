@@ -158,12 +158,92 @@ fn match_barge_in_segment(segment_lower: &str) -> Option<&'static str> {
     None
 }
 
+const VOICE_LEAD_IN_PHRASES: &[&[&str]] = &[
+    &["hey", "jarvis"],
+    &["ok", "jarvis"],
+    &["okay", "jarvis"],
+    &["jarvis"],
+    &["can", "you", "please"],
+    &["could", "you", "please"],
+    &["would", "you", "please"],
+    &["will", "you", "please"],
+    &["can", "you"],
+    &["could", "you"],
+    &["would", "you"],
+    &["will", "you"],
+    &["go", "ahead", "and"],
+    &["please"],
+];
+
+const MAX_LEAD_IN_PASSES: usize = 6;
+
+fn is_lead_in_delimiter(c: char) -> bool {
+    matches!(c, ',' | ':' | ';' | '!' | '?' | '.' | '—')
+}
+
+fn strip_leading_phrase<'a>(input: &'a str, words: &[&str]) -> Option<&'a str> {
+    let mut rest = input.trim_start();
+    for (idx, word) in words.iter().enumerate() {
+        if idx > 0 {
+            let trimmed = rest.trim_start();
+            if trimmed.len() == rest.len() {
+                return None;
+            }
+            rest = trimmed;
+        }
+        if rest.len() < word.len()
+            || !rest.is_char_boundary(word.len())
+            || !rest[..word.len()].eq_ignore_ascii_case(word)
+        {
+            return None;
+        }
+        rest = &rest[word.len()..];
+        if idx + 1 < words.len() {
+            if !rest.chars().next().is_some_and(char::is_whitespace) {
+                return None;
+            }
+        } else if let Some(next_ch) = rest.chars().next()
+            && !next_ch.is_whitespace()
+            && !is_lead_in_delimiter(next_ch)
+        {
+            return None;
+        }
+    }
+    Some(rest.trim_start_matches(|c: char| c.is_whitespace() || is_lead_in_delimiter(c)))
+}
+
+/// Strip leading conversational wake words (`"hey jarvis"`, `"ok jarvis"`, `"jarvis"`)
+/// and politeness fillers (`"please"`, `"can/could/would/will you [please]"`, `"go ahead and"`)
+/// without allocating and while preserving word boundaries (`"pleasant"` and `"jarvis2"` are untouched).
+#[must_use]
+pub fn strip_voice_lead_in(raw: &str) -> &str {
+    let mut current = raw.trim();
+    for _ in 0..MAX_LEAD_IN_PASSES {
+        let mut matched = false;
+        for phrase in VOICE_LEAD_IN_PHRASES {
+            if let Some(rest) = strip_leading_phrase(current, phrase) {
+                current = rest;
+                matched = true;
+                break;
+            }
+        }
+        if !matched || current.is_empty() {
+            break;
+        }
+    }
+    current.trim()
+}
+
 /// Detect multilingual barge-in / abort keywords while ignoring UI-targeted
 /// commands such as `"click Stop Recording"` unless followed by a trailing
 /// interrupt clause (e.g. `"click Save, stop"`).
 #[must_use]
 pub fn contains_barge_in(text: &str) -> Option<&'static str> {
-    let lower = text
+    let command = strip_voice_lead_in(text);
+    if command.is_empty() {
+        return None;
+    }
+    let lower = command
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -186,7 +266,11 @@ pub fn contains_barge_in(text: &str) -> Option<&'static str> {
 }
 
 fn starts_with_negation(text: &str) -> bool {
-    let lower = text.trim().to_lowercase();
+    let lower = text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase();
     NEGATION_LEADERS.iter().any(|p| lower.starts_with(p))
 }
 
@@ -251,22 +335,35 @@ impl StreamingPolicy {
             };
         }
 
+        let command = strip_voice_lead_in(trimmed);
+        if command.is_empty() {
+            return if chunk.is_final {
+                StreamingDecision::EscalateL3 {
+                    prompt: trimmed.to_string(),
+                }
+            } else {
+                StreamingDecision::HoldUntilFinal {
+                    reason: "wake word or politeness lead-in awaiting command".to_string(),
+                }
+            };
+        }
+
         // 1. Instant multilingual barge-in / abort overrides everything, even at 0ms stability.
-        if let Some(kw) = contains_barge_in(trimmed) {
+        if let Some(kw) = contains_barge_in(command) {
             return StreamingDecision::Abort {
                 reason: format!("voice barge-in detected (`{kw}`)"),
             };
         }
 
         // 1b. Explicitly negated commands ("don't click delete") abort fail-closed.
-        if starts_with_negation(trimmed) {
+        if starts_with_negation(command) {
             return StreamingDecision::Abort {
                 reason: "negated command aborted".to_string(),
             };
         }
 
         // 2. Partial transcripts ending on a dangling conjunction/modifier always hold.
-        if !chunk.is_final && ends_with_dangling_word(trimmed) {
+        if !chunk.is_final && ends_with_dangling_word(command) {
             return StreamingDecision::HoldUntilFinal {
                 reason: "transcript ends on incomplete clause".to_string(),
             };
@@ -275,14 +372,14 @@ impl StreamingPolicy {
         // 3. Resolve candidate zero-LLM action: URL -> visible control -> mechanical reflex.
         //    Errors and ambiguous control matches terminate fail-closed (never fall through).
         let resolved: Option<(McpToolCall, Option<TargetUiContext>)> =
-            match resolve_voice_url(trimmed, None) {
+            match resolve_voice_url(command, None) {
                 Ok(Some(url_call)) => Some((url_call, None)),
                 Err(err) => {
                     return StreamingDecision::Blocked {
                         reason: err.to_string(),
                     };
                 }
-                Ok(None) => match ground_voice_command(trimmed, controls) {
+                Ok(None) => match ground_voice_command(command, controls) {
                     GroundingResult::Grounded(action) => {
                         Some((action.tool_call, Some(action.ui_ctx)))
                     }
@@ -299,7 +396,7 @@ impl StreamingPolicy {
                             reason: "ambiguous visible control match".to_string(),
                         };
                     }
-                    GroundingResult::NoMatch => match_reflex(trimmed).map(|c| (c, None)),
+                    GroundingResult::NoMatch => match_reflex(command).map(|c| (c, None)),
                 },
             };
 

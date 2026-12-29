@@ -6,7 +6,11 @@ use serde_json::json;
 /// Match common mechanical voice commands directly to `computer-use-mini` tool calls.
 #[must_use]
 pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
-    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let stripped = crate::streaming::strip_voice_lead_in(utterance);
+    if stripped.is_empty() {
+        return None;
+    }
+    let trimmed = stripped.trim().trim_end_matches(['.', '!', '?']).trim();
     let normalized = trimmed
         .split_whitespace()
         .collect::<Vec<_>>()

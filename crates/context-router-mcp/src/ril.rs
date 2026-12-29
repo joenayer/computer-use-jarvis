@@ -4,7 +4,11 @@
 //! - `c <ref>` -> click element
 //! - `dc <ref>` -> double-click element
 //! - `rc <ref>` -> right-click element
+//! - `h <ref>` -> hover over element
+//! - `sv <ref>` -> scroll element into view
+//! - `clr <ref>` -> clear element (`fill` with empty string)
 //! - `t <ref> "<text>"` -> fill element (plus streaming chunk helper)
+//! - `sel <ref> "<value>"` -> select dropdown/combobox option
 //! - `k <key>` -> press key / chord
 //! - `s <up|down|left|right> [amount]` -> scroll
 //! - `u "<url>"` -> navigate
@@ -86,18 +90,29 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
     };
 
     match op {
-        "c" | "dc" | "rc" => {
+        "c" | "dc" | "rc" | "h" | "sv" => {
             let index: u32 = rest
                 .parse()
                 .map_err(|_| format!("invalid element ref for `{op}`: {rest}"))?;
             let action = match op {
                 "c" => "click",
                 "dc" => "double_click",
-                _ => "right_click",
+                "rc" => "right_click",
+                "h" => "hover",
+                _ => "scroll_into_view",
             };
             Ok(McpToolCall::new(
                 "browser_act",
                 json!({ "action": action, "index": index }),
+            ))
+        }
+        "clr" => {
+            let index: u32 = rest
+                .parse()
+                .map_err(|_| format!("invalid element ref for `clr`: {rest}"))?;
+            Ok(McpToolCall::new(
+                "browser_act",
+                json!({ "action": "fill", "index": index, "value": "" }),
             ))
         }
         "t" => {
@@ -111,6 +126,22 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
             Ok(McpToolCall::new(
                 "browser_act",
                 json!({ "action": "fill", "index": index, "value": value }),
+            ))
+        }
+        "sel" => {
+            let (ref_str, value_part) = rest
+                .split_once(' ')
+                .ok_or_else(|| "expected `sel <ref> \"<value>\"`".to_string())?;
+            let index: u32 = ref_str
+                .parse()
+                .map_err(|_| format!("invalid element ref for `sel`: {ref_str}"))?;
+            let value = parse_quoted(value_part)?;
+            if value.trim().is_empty() {
+                return Err("empty select value for `sel`".to_string());
+            }
+            Ok(McpToolCall::new(
+                "browser_act",
+                json!({ "action": "select", "index": index, "value": value }),
             ))
         }
         "k" => {

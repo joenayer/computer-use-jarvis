@@ -534,7 +534,11 @@ pub fn resolve_voice_url(
     utterance: &str,
     custom_aliases: Option<&HashMap<String, String>>,
 ) -> Result<Option<McpToolCall>, UrlResolveError> {
-    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let stripped = crate::streaming::strip_voice_lead_in(utterance);
+    let trimmed = stripped.trim().trim_end_matches(['.', '!', '?']).trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
     let lower = trimmed.to_ascii_lowercase();
 
     let mut target_raw: Option<&str> = None;
