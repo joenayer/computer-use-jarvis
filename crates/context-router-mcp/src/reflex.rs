@@ -6,11 +6,12 @@ use serde_json::json;
 /// Match common mechanical voice commands directly to `computer-use-mini` tool calls.
 #[must_use]
 pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
-    let normalized = utterance
-        .trim()
-        .to_ascii_lowercase()
-        .trim_end_matches(['.', '!', '?'])
-        .to_string();
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let normalized = trimmed
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
 
     let call = match normalized.as_str() {
         "scroll down" | "page down" => McpToolCall::new(
@@ -136,6 +137,74 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+a" }),
         ),
+        "find on page" | "find in page" | "open find" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+f" }),
+        ),
+        "cut" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+x" }),
+        ),
+        "save page" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+s" }),
+        ),
+        "print page" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+p" }),
+        ),
+        "next field" | "press tab" | "tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "tab" }),
+        ),
+        "previous field" | "prev field" | "shift tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "shift+tab" }),
+        ),
+        "press space" | "spacebar" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "space" }),
+        ),
+        "press backspace" | "backspace" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "backspace" }),
+        ),
+        "switch to tab 1" | "tab 1" | "first tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+1" }),
+        ),
+        "switch to tab 2" | "tab 2" | "second tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+2" }),
+        ),
+        "switch to tab 3" | "tab 3" | "third tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+3" }),
+        ),
+        "switch to tab 4" | "tab 4" | "fourth tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+4" }),
+        ),
+        "switch to tab 5" | "tab 5" | "fifth tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+5" }),
+        ),
+        "switch to tab 6" | "tab 6" | "sixth tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+6" }),
+        ),
+        "switch to tab 7" | "tab 7" | "seventh tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+7" }),
+        ),
+        "switch to tab 8" | "tab 8" | "eighth tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+8" }),
+        ),
+        "switch to tab 9" | "tab 9" | "ninth tab" | "last tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+9" }),
+        ),
         "enter" | "submit" | "press enter" => McpToolCall::new(
             "browser_act",
             json!({ "action": "press_key", "key": "enter" }),
@@ -151,7 +220,7 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
         _ => {
             if let Some(app) = normalized.strip_prefix("switch to ") {
                 let app = app.trim();
-                if app.is_empty() {
+                if app.is_empty() || app == "tab" || app.starts_with("tab ") {
                     return None;
                 }
                 return Some(McpToolCall::new(
