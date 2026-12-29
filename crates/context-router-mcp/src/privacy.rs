@@ -37,7 +37,13 @@ const PASSWORD_WORD_MARKERS: &[&str] = &[
     "seed phrase",
     "recovery code",
     "api key",
+    "apikey",
     "access token",
+    "refresh token",
+    "id token",
+    "client secret",
+    "session id",
+    "jwt",
 ];
 
 const CARD_WORD_MARKERS: &[&str] = &[
@@ -56,7 +62,7 @@ const OTP_WORD_MARKERS: &[&str] = &[
     "verification code",
     "2fa",
     "authenticator code",
-    "one-time code",
+    "one time code",
 ];
 
 const TOKEN_PREFIXES: &[&str] = &[
@@ -88,21 +94,21 @@ const TOKEN_PREFIXES: &[&str] = &[
 const SENSITIVE_ATTR_NAMES: &[&str] = &["value", "text", "aria-valuetext"];
 
 const SENSITIVE_QUERY_KEYS: &[&str] = &[
-    "access_token=",
-    "refresh_token=",
-    "id_token=",
-    "client_secret=",
-    "api_key=",
-    "apikey=",
-    "token=",
-    "secret=",
-    "auth=",
-    "authorization=",
-    "password=",
-    "passwd=",
-    "pwd=",
-    "session_id=",
-    "jwt=",
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "api_key",
+    "apikey",
+    "token",
+    "secret",
+    "auth",
+    "authorization",
+    "password",
+    "passwd",
+    "pwd",
+    "session_id",
+    "jwt",
 ];
 
 fn is_invisible_format_char(ch: char) -> bool {
@@ -117,6 +123,16 @@ fn is_invisible_format_char(ch: char) -> bool {
             | '\u{061C}'
             | '\u{180E}'
     )
+}
+
+fn strip_invisible_format_chars(input: &str) -> String {
+    if !input.chars().any(is_invisible_format_char) {
+        return input.to_string();
+    }
+    input
+        .chars()
+        .filter(|&c| !is_invisible_format_char(c))
+        .collect()
 }
 
 fn contains_word_phrase(haystack_lower: &str, phrase: &str) -> bool {
@@ -209,22 +225,26 @@ pub fn classify_sensitive_field(text: &str) -> Option<SensitiveKind> {
         .filter(|&c| !is_invisible_format_char(c))
         .map(|c| c.to_ascii_lowercase())
         .collect();
+    let words_lower: String = lower
+        .chars()
+        .map(|c| if c == '_' || c == '-' { ' ' } else { c })
+        .collect();
     if has_password_type_attr(&lower)
         || PASSWORD_WORD_MARKERS
             .iter()
-            .any(|m| contains_word_phrase(&lower, m))
+            .any(|m| contains_word_phrase(&words_lower, m))
     {
         return Some(SensitiveKind::PasswordField);
     }
     if CARD_WORD_MARKERS
         .iter()
-        .any(|m| contains_word_phrase(&lower, m))
+        .any(|m| contains_word_phrase(&words_lower, m))
     {
         return Some(SensitiveKind::CreditCard);
     }
     if OTP_WORD_MARKERS
         .iter()
-        .any(|m| contains_word_phrase(&lower, m))
+        .any(|m| contains_word_phrase(&words_lower, m))
     {
         return Some(SensitiveKind::OtpCode);
     }
@@ -247,8 +267,10 @@ fn redact_sensitive_attrs(line: &str, replacement: &str) -> (String, bool) {
             if i + attr_len <= bytes.len()
                 && bytes[i..i + attr_len].eq_ignore_ascii_case(attr.as_bytes())
             {
-                let left_ok =
-                    i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'-';
+                let left_ok = i == 0
+                    || (!bytes[i - 1].is_ascii_alphanumeric()
+                        && bytes[i - 1] != b'-'
+                        && bytes[i - 1] != b'_');
                 if left_ok {
                     // Optional closing quote on JSON keys (`"value": "..."`), then `=` or `:`
                     let mut sep_idx = i + attr_len;
@@ -275,14 +297,11 @@ fn redact_sensitive_attrs(line: &str, replacement: &str) -> (String, bool) {
             while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
                 val_start += 1;
             }
-            out.push_str(&line[i..val_start]);
             if val_start < bytes.len() && (bytes[val_start] == b'"' || bytes[val_start] == b'\'') {
                 let quote = bytes[val_start];
-                out.push(quote as char);
-                out.push_str(replacement);
                 let mut pos = val_start + 1;
                 let mut escaped = false;
-                let mut found_close = false;
+                let mut close_pos: Option<usize> = None;
                 while pos < bytes.len() {
                     let b = bytes[pos];
                     if escaped {
@@ -296,16 +315,22 @@ fn redact_sensitive_attrs(line: &str, replacement: &str) -> (String, bool) {
                         continue;
                     }
                     if b == quote {
-                        out.push(quote as char);
+                        close_pos = Some(pos);
                         pos += 1;
-                        found_close = true;
                         break;
                     }
                     pos += 1;
                 }
-                if !found_close {
-                    out.push(quote as char);
+                let inner_end = close_pos.unwrap_or(pos);
+                if line[val_start + 1..inner_end].trim().is_empty() {
+                    out.push_str(&line[i..pos]);
+                    i = pos;
+                    continue;
                 }
+                out.push_str(&line[i..val_start]);
+                out.push(quote as char);
+                out.push_str(replacement);
+                out.push(quote as char);
                 i = pos;
                 redacted = true;
                 continue;
@@ -318,7 +343,17 @@ fn redact_sensitive_attrs(line: &str, replacement: &str) -> (String, bool) {
             {
                 pos += 1;
             }
-            if pos > val_start {
+            let colon_is_multiword = if bytes[eq_idx] == b':' {
+                let mut next = pos;
+                while next < bytes.len() && bytes[next].is_ascii_whitespace() {
+                    next += 1;
+                }
+                next < bytes.len() && !matches!(bytes[next], b'>' | b',' | b'}' | b']')
+            } else {
+                false
+            };
+            if pos > val_start && !colon_is_multiword {
+                out.push_str(&line[i..val_start]);
                 out.push_str(replacement);
                 i = pos;
                 redacted = true;
@@ -338,9 +373,17 @@ fn redact_sensitive_attrs(line: &str, replacement: &str) -> (String, bool) {
     (out, redacted)
 }
 
+fn is_already_fully_redacted(s: &str) -> bool {
+    let trimmed = s.trim();
+    trimmed.starts_with("[REDACTED:")
+        && trimmed.ends_with(']')
+        && trimmed.find(']') == Some(trimmed.len() - 1)
+}
+
 /// Fail-closed fallback for sensitive lines that carry inline secret values
 /// outside structured `value=`/`text=` attributes (e.g. `Password: mysecret` or `Password = mysecret`).
 fn redact_unstructured_sensitive_tail(line: &str, replacement: &str) -> (String, bool) {
+    let bytes = line.as_bytes();
     for (colon_pos, ch) in line.char_indices() {
         if ch != ':' {
             continue;
@@ -349,11 +392,61 @@ fn redact_unstructured_sensitive_tail(line: &str, replacement: &str) -> (String,
         if after_slice.starts_with("//") {
             continue;
         }
-        let after = after_slice.trim();
-        if !after.is_empty()
-            && !after.starts_with("[REDACTED:")
-            && classify_sensitive_field(&line[..colon_pos]).is_some()
-        {
+        if classify_sensitive_field(&line[..colon_pos]).is_none() {
+            continue;
+        }
+        let mut val_start = colon_pos + 1;
+        while val_start < bytes.len() && bytes[val_start].is_ascii_whitespace() {
+            val_start += 1;
+        }
+        let after = line[val_start..].trim_end();
+        if after.is_empty() {
+            continue;
+        }
+        // Preserve valid JSON/object closing quote and trailing structural tokens (`}`, `]`, `,`)
+        if val_start < bytes.len() && (bytes[val_start] == b'"' || bytes[val_start] == b'\'') {
+            let quote = bytes[val_start];
+            let mut pos = val_start + 1;
+            let mut escaped = false;
+            let mut close_pos: Option<usize> = None;
+            while pos < bytes.len() {
+                let b = bytes[pos];
+                if escaped {
+                    escaped = false;
+                    pos += 1;
+                    continue;
+                }
+                if b == b'\\' {
+                    escaped = true;
+                    pos += 1;
+                    continue;
+                }
+                if b == quote {
+                    close_pos = Some(pos);
+                    pos += 1;
+                    break;
+                }
+                pos += 1;
+            }
+            if let Some(cpos) = close_pos
+                && line[pos..]
+                    .bytes()
+                    .all(|b| b.is_ascii_whitespace() || matches!(b, b'}' | b']' | b','))
+            {
+                let inner = &line[val_start + 1..cpos];
+                if inner.trim().is_empty() || is_already_fully_redacted(inner) {
+                    continue;
+                }
+                let mut out = String::with_capacity(line.len());
+                out.push_str(&line[..val_start]);
+                out.push(quote as char);
+                out.push_str(replacement);
+                out.push(quote as char);
+                out.push_str(&line[pos..]);
+                return (out, true);
+            }
+        }
+        if !is_already_fully_redacted(after) {
             let mut out = String::with_capacity(line.len());
             out.push_str(&line[..=colon_pos]);
             out.push(' ');
@@ -371,7 +464,7 @@ fn redact_unstructured_sensitive_tail(line: &str, replacement: &str) -> (String,
             && !lhs.contains('?');
         if plain_key
             && !after.is_empty()
-            && !after.starts_with("[REDACTED:")
+            && !is_already_fully_redacted(after)
             && classify_sensitive_field(lhs).is_some()
         {
             let mut out = String::with_capacity(line.len());
@@ -390,6 +483,9 @@ fn redact_token_prefixes(line: &str) -> (String, usize) {
 
     for prefix in TOKEN_PREFIXES {
         let mut search_from = 0usize;
+        let mut last_copied = 0usize;
+        let mut next: Option<String> = None;
+
         while let Some(rel) = out[search_from..].find(prefix) {
             let start = search_from + rel;
             let left_ok = start == 0
@@ -413,14 +509,17 @@ fn redact_token_prefixes(line: &str) -> (String, usize) {
                 search_from = start + prefix.len();
                 continue;
             }
-            let replacement = "[REDACTED:secret]";
-            let mut replaced = String::with_capacity(out.len());
-            replaced.push_str(&out[..start]);
-            replaced.push_str(replacement);
-            replaced.push_str(&out[start + token_len..]);
-            out = replaced;
-            search_from = start + replacement.len();
+            let buf = next.get_or_insert_with(|| String::with_capacity(out.len()));
+            buf.push_str(&out[last_copied..start]);
+            buf.push_str("[REDACTED:secret]");
+            last_copied = start + token_len;
+            search_from = last_copied;
             count += 1;
+        }
+
+        if let Some(mut buf) = next {
+            buf.push_str(&out[last_copied..]);
+            out = buf;
         }
     }
 
@@ -448,29 +547,35 @@ fn redact_auth_schemes(line: &str) -> (String, usize) {
 
         if let Some(slen) = scheme_len {
             let mut val_start = pos + slen;
-            if val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
-                while val_start < bytes.len() && matches!(bytes[val_start], b' ' | b'\t') {
-                    val_start += 1;
-                }
-                if val_start < bytes.len() {
-                    let rest = &line[val_start..];
-                    let token_len = rest
-                        .find(|c: char| {
-                            c.is_whitespace()
-                                || matches!(
-                                    c,
-                                    '"' | '\'' | ',' | ')' | ']' | '}' | '<' | '>' | ';' | '`'
-                                )
-                        })
-                        .unwrap_or(rest.len());
-                    if token_len >= 6 && !rest.starts_with("[REDACTED:") {
-                        out.push_str(&line[last_copied..val_start]);
-                        out.push_str("[REDACTED:token]");
-                        last_copied = val_start + token_len;
-                        pos = last_copied;
-                        count += 1;
-                        continue;
-                    }
+            let mut saw_ws = false;
+            while val_start < bytes.len()
+                && let Some(ch) = line[val_start..].chars().next()
+                && ch.is_whitespace()
+                && ch != '\n'
+                && ch != '\r'
+            {
+                saw_ws = true;
+                val_start += ch.len_utf8();
+            }
+            if saw_ws && val_start < bytes.len() {
+                let rest = &line[val_start..];
+                let token_len = rest
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '"' | '\'' | ',' | ')' | ']' | '}' | '<' | '>' | ';' | '`'
+                            )
+                    })
+                    .unwrap_or(rest.len());
+                let min_len = if slen == 5 { 4 } else { 6 };
+                if token_len >= min_len && !rest.starts_with("[REDACTED:") {
+                    out.push_str(&line[last_copied..val_start]);
+                    out.push_str("[REDACTED:token]");
+                    last_copied = val_start + token_len;
+                    pos = last_copied;
+                    count += 1;
+                    continue;
                 }
             }
         }
@@ -501,31 +606,51 @@ fn redact_query_secrets(line: &str) -> (String, usize) {
         let left_ok = pos == 0
             || matches!(
                 bytes[pos - 1],
-                b'?' | b'&' | b';' | b'#' | b' ' | b'\t' | b'"' | b'\'' | b'(' | b'['
+                b'?' | b'&' | b';' | b'#' | b' ' | b'\t' | b'"' | b'\'' | b'(' | b'[' | b'{' | b','
             );
         if left_ok
             && let Some(key) = SENSITIVE_QUERY_KEYS
                 .iter()
                 .find(|&&k| lower[pos..].starts_with(k))
         {
-            let val_start = pos + key.len();
-            let rest = &line[val_start..];
-            let val_len = rest
-                .find(|c: char| {
-                    c.is_whitespace()
-                        || matches!(
-                            c,
-                            '&' | '#' | '"' | '\'' | ')' | ']' | '<' | '>' | ';' | ',' | '}' | '`'
-                        )
-                })
-                .unwrap_or(rest.len());
-            if val_len > 0 && !rest.starts_with("[REDACTED:") {
-                out.push_str(&line[last_copied..val_start]);
-                out.push_str("[REDACTED:secret]");
-                last_copied = val_start + val_len;
-                pos = last_copied;
-                count += 1;
-                continue;
+            let after_key = pos + key.len();
+            let sep_len = if lower[after_key..].starts_with('=') {
+                Some(1usize)
+            } else if lower[after_key..].starts_with("%3d") {
+                Some(3usize)
+            } else {
+                None
+            };
+            if let Some(slen) = sep_len {
+                let val_start = after_key + slen;
+                let rest = &line[val_start..];
+                let val_len = rest
+                    .find(|c: char| {
+                        c.is_whitespace()
+                            || matches!(
+                                c,
+                                '&' | '#'
+                                    | '"'
+                                    | '\''
+                                    | ')'
+                                    | ']'
+                                    | '<'
+                                    | '>'
+                                    | ';'
+                                    | ','
+                                    | '}'
+                                    | '`'
+                            )
+                    })
+                    .unwrap_or(rest.len());
+                if val_len > 0 && !rest.starts_with("[REDACTED:") {
+                    out.push_str(&line[last_copied..val_start]);
+                    out.push_str("[REDACTED:secret]");
+                    last_copied = val_start + val_len;
+                    pos = last_copied;
+                    count += 1;
+                    continue;
+                }
             }
         }
 
@@ -551,12 +676,14 @@ fn redact_auth_and_query_secrets(line: &str) -> (String, usize) {
 
 fn is_pem_private_key_begin(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    lower.contains("-----begin ") && lower.contains("private key-----")
+    lower.contains("-----begin ")
+        && (lower.contains("private key-----") || lower.contains("private key block-----"))
 }
 
 fn is_pem_private_key_end(line: &str) -> bool {
     let lower = line.to_ascii_lowercase();
-    lower.contains("-----end ") && lower.contains("private key-----")
+    lower.contains("-----end ")
+        && (lower.contains("private key-----") || lower.contains("private key block-----"))
 }
 
 fn passes_luhn(digits: &[u8]) -> bool {
@@ -669,14 +796,16 @@ fn redact_custom_case_insensitive(line: &str, pattern: &str) -> (String, bool) {
                 ok = false;
                 break;
             }
-            let folded: Vec<char> = line_chars[j].1.to_lowercase().collect();
-            if matched_len + folded.len() > pat_chars.len()
-                || pat_chars[matched_len..matched_len + folded.len()] != folded[..]
-            {
-                ok = false;
+            for fc in line_chars[j].1.to_lowercase() {
+                if matched_len >= pat_chars.len() || pat_chars[matched_len] != fc {
+                    ok = false;
+                    break;
+                }
+                matched_len += 1;
+            }
+            if !ok {
                 break;
             }
-            matched_len += folded.len();
             j += 1;
         }
 
@@ -706,8 +835,10 @@ pub fn redact_sensitive_snapshot(
     let mut in_pem_private_key = false;
 
     for raw_line in snapshot.lines() {
-        if is_pem_private_key_begin(raw_line) {
-            if !is_pem_private_key_end(raw_line) {
+        let mut line = strip_invisible_format_chars(raw_line);
+
+        if is_pem_private_key_begin(&line) {
+            if !is_pem_private_key_end(&line) {
                 in_pem_private_key = true;
             }
             out_lines.push("[REDACTED:private_key]".to_string());
@@ -719,14 +850,12 @@ pub fn redact_sensitive_snapshot(
             continue;
         }
         if in_pem_private_key {
-            if is_pem_private_key_end(raw_line) {
+            if is_pem_private_key_end(&line) {
                 in_pem_private_key = false;
             }
             out_lines.push("[REDACTED:private_key]".to_string());
             continue;
         }
-
-        let mut line = raw_line.to_string();
 
         if let Some(kind) = classify_sensitive_field(&line) {
             let (tag, label) = match kind {

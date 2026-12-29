@@ -123,3 +123,120 @@ fn first_frame_preview_redacts_secrets_and_custom_terms_in_target_window_title()
     let clean = FirstFramePreview::new("Chrome - Login", "[1] heading \"Login\"", &[]);
     assert_eq!(clean.target_window(), "Chrome - Login");
 }
+
+#[test]
+fn privacy_round2_p1_underscore_keys_invisible_evasion_json_and_pgp() {
+    // P1 #1: Underscore-separated sensitive keys in classify_sensitive_field & snapshots
+    for key in [
+        "api_key",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "private_key",
+        "session_id",
+        "jwt",
+    ] {
+        assert!(
+            classify_sensitive_field(key).is_some(),
+            "underscore/alias sensitive key must be classified: {key}"
+        );
+    }
+
+    let pgp_begin = format!("-----{} {}-----", "BEGIN", "PGP PRIVATE KEY BLOCK");
+    let pgp_end = format!("-----{} {}-----", "END", "PGP PRIVATE KEY BLOCK");
+    let pem_begin_zw = format!("-----{}\u{200B} {}-----", "BEGIN", "PRIVATE KEY");
+    let pem_end_zw = format!("-----{}\u{200B} {}-----", "END", "PRIVATE KEY");
+    let tok_zw = format!("{}\u{200B}_{}", "ghp", "1234567890abcdef1234");
+
+    let raw = format!(
+        "api_key: my_opaque_key_1234\n\
+         {{\"access_token\": \"tok_opaque_1234\"}}\n\
+         {{\"refresh_token\": \"rt_opaque_1234\"}}\n\
+         private_key: abcdef123456\n\
+         session_id: sess_123456\n\
+         Authorization: Bea\u{200B}rer super_secret_token_99\n\
+         https://example.com/?access\u{200B}_token=win_secret_999\n\
+         {tok_zw}\n\
+         {pem_begin_zw}\n\
+         ZW_PEM_SECRET_BODY\n\
+         {pem_end_zw}\n\
+         AFTER_ZW_PEM_SAFE\n\
+         {{\"password\": \"json_pw_secret\"}}\n\
+         Password: [REDACTED:x] real_secret_after_fake\n\
+         [1] textbox \"Password\" value=\"\" note: ActualSecretAfterEmpty\n\
+         Recovery code text: alpha beta gamma\n\
+         Password value: correct horse battery\n\
+         {pgp_begin}\n\
+         lQOYBG_secret_pgp_body_12345\n\
+         {pgp_end}\n\
+         AFTER_PGP_SAFE\n"
+    );
+
+    let (sanitized, _regions) = redact_sensitive_snapshot(&raw, &[]);
+    for leaked in [
+        "my_opaque_key_1234",
+        "tok_opaque_1234",
+        "rt_opaque_1234",
+        "abcdef123456",
+        "sess_123456",
+        "super_secret_token_99",
+        "win_secret_999",
+        "1234567890abcdef1234",
+        "ZW_PEM_SECRET_BODY",
+        "json_pw_secret",
+        "real_secret_after_fake",
+        "ActualSecretAfterEmpty",
+        "alpha",
+        "beta",
+        "gamma",
+        "correct",
+        "horse",
+        "battery",
+        "lQOYBG_secret_pgp_body_12345",
+    ] {
+        assert!(
+            !sanitized.contains(leaked),
+            "secret leaked in sanitized output: {leaked}\n---\n{sanitized}"
+        );
+    }
+
+    // Valid JSON preserved for {"password": "..."} and {"access_token": "..."}
+    assert!(sanitized.contains(r#"{"password": "[REDACTED:password]"}"#));
+    assert!(sanitized.contains(r#"{"access_token": "[REDACTED:password]"}"#));
+    // Lines after invisible-char PEM end and PGP end must NOT be swallowed
+    assert!(sanitized.contains("AFTER_ZW_PEM_SAFE"));
+    assert!(sanitized.contains("AFTER_PGP_SAFE"));
+}
+
+#[test]
+fn privacy_round2_p2_delimiters_encoded_query_short_basic_and_nbsp() {
+    let raw = [
+        "{token=curly_secret_123} foo,token=comma_secret_456",
+        "https://example.com/?token%3Dencoded_eq_secret_789&ok=1",
+        "Authorization: Basic YTox",
+        "Authorization: Bearer\u{00A0}nbsp_secret_999",
+        r#"[1] textbox "Password" max_value: 10 value="RealPass99""#,
+        r#"<input type="password" value=unquoted_pw_55>"#,
+    ]
+    .join("\n");
+
+    let (sanitized, _regions) = redact_sensitive_snapshot(&raw, &[]);
+    for leaked in [
+        "curly_secret_123",
+        "comma_secret_456",
+        "encoded_eq_secret_789",
+        "YTox",
+        "nbsp_secret_999",
+        "RealPass99",
+        "unquoted_pw_55",
+    ] {
+        assert!(
+            !sanitized.contains(leaked),
+            "secret leaked in sanitized output: {leaked}\n---\n{sanitized}"
+        );
+    }
+
+    assert!(sanitized.contains("max_value: 10"));
+    assert!(sanitized.contains(r#"<input type="password" value=[REDACTED:password]>"#));
+    assert!(sanitized.contains("&ok=1"));
+}
