@@ -32,6 +32,28 @@ const FILL_FIELD_TO_PREFIXES: &[&str] = &["set "];
 const SEARCH_PREFIXES: &[&str] = &["search for ", "search "];
 const SELECT_PREFIXES: &[&str] = &["select ", "choose ", "pick "];
 const TOGGLE_PREFIXES: &[&str] = &["check ", "uncheck ", "toggle ", "enable ", "disable "];
+const HOVER_PREFIXES: &[&str] = &[
+    "hover over ",
+    "hover on ",
+    "hover ",
+    "mouse over ",
+    "point at ",
+    "point to ",
+];
+const CLEAR_PREFIXES: &[&str] = &["clear out ", "clear ", "empty out ", "empty "];
+const SCROLL_TO_PREFIXES: &[&str] = &["scroll down to ", "scroll up to ", "scroll to "];
+const RESERVED_PAGE_SCROLL_TARGETS: &[&str] = &[
+    "top",
+    "the top",
+    "top of page",
+    "top of the page",
+    "the top of the page",
+    "bottom",
+    "the bottom",
+    "bottom of page",
+    "bottom of the page",
+    "the bottom of the page",
+];
 
 const FILLABLE_ROLES: &[&str] = &[
     "textbox",
@@ -69,6 +91,10 @@ const SELECT_SUFFIXES: &[&str] = &[
     " box",
 ];
 const TOGGLE_SUFFIXES: &[&str] = &[" checkbox", " switch", " toggle", " radio", " option"];
+const HOVER_SUFFIXES: &[&str] = &[" button", " link", " menu", " icon", " tab", " item"];
+const SCROLL_TO_SUFFIXES: &[&str] = &[
+    " section", " heading", " region", " button", " link", " area",
+];
 
 const SEARCH_LABEL_WORDS: &[&str] = &["search", "find", "query"];
 
@@ -315,7 +341,7 @@ fn finish_grounded(
 fn extract_target_query(utterance: &str) -> Option<String> {
     let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
     let lower = trimmed.to_lowercase();
-    if is_negated_utterance(&lower) {
+    if is_negated_utterance(&lower) || lower == "select all" {
         return None;
     }
     for prefix in ACTION_PREFIXES {
@@ -369,18 +395,17 @@ fn match_controls_with_ordinal_fallback(
     controls: &[VisibleControl],
     predicate: impl Fn(&VisibleControl) -> bool,
 ) -> (u8, OrdinalSelection) {
+    let query_norm = normalize_text(raw_query);
     let (literal_score, literal_matches) =
-        score_controls_for_query(raw_query, controls, &predicate);
+        score_controls_for_query(&query_norm, controls, &predicate);
     if !literal_matches.is_empty() {
         return (
             literal_score,
             select_match_with_ordinal(literal_matches, None),
         );
     }
-    if let (Some(ordinal), stripped) = strip_leading_ordinal(raw_query) {
-        let stripped_norm = normalize_text(stripped);
-        let (ord_score, ord_matches) =
-            score_controls_for_query(&stripped_norm, controls, &predicate);
+    if let (Some(ordinal), stripped) = strip_leading_ordinal(&query_norm) {
+        let (ord_score, ord_matches) = score_controls_for_query(stripped, controls, &predicate);
         return (
             ord_score,
             select_match_with_ordinal(ord_matches, Some(ordinal)),
@@ -465,10 +490,7 @@ fn prev_char_is_alnum(raw: &str, idx: usize) -> bool {
 }
 
 fn is_inner_apostrophe_at(raw: &str, idx: usize) -> bool {
-    let next_alnum = raw[idx + 1..]
-        .chars()
-        .next()
-        .is_some_and(char::is_alphanumeric);
+    let next_alnum = raw[idx..].chars().nth(1).is_some_and(char::is_alphanumeric);
     prev_char_is_alnum(raw, idx) && next_alnum
 }
 
@@ -622,6 +644,13 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " and toggle ",
     " and enable ",
     " and disable ",
+    " and hover ",
+    " and mouse over ",
+    " and point at ",
+    " and point to ",
+    " and clear ",
+    " and empty ",
+    " and scroll ",
     " then click ",
     " then press ",
     " then tap ",
@@ -641,6 +670,13 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " then toggle ",
     " then enable ",
     " then disable ",
+    " then hover ",
+    " then mouse over ",
+    " then point at ",
+    " then point to ",
+    " then clear ",
+    " then empty ",
+    " then scroll ",
 ];
 
 fn looks_like_unquoted_compound_step(raw: &str) -> bool {
@@ -838,9 +874,95 @@ fn ground_fill_command(utterance: &str, controls: &[VisibleControl]) -> Option<G
     }))
 }
 
+fn ground_hover_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+    let rest = HOVER_PREFIXES
+        .iter()
+        .find_map(|p| strip_prefix_ascii_ci(trimmed, p))?;
+    if looks_like_unquoted_compound_step(rest) {
+        return Some(GroundingResult::NoMatch);
+    }
+    let target_query = match clean_target_with_suffixes(rest, HOVER_SUFFIXES) {
+        Some(t) => t,
+        None => return Some(GroundingResult::NoMatch),
+    };
+    let (best_score, selection) =
+        match_controls_with_ordinal_fallback(&target_query, controls, |_| true);
+    Some(finish_grounded(selection, best_score, |control| {
+        McpToolCall::new(
+            "browser_act",
+            json!({ "action": "hover", "index": control.index }),
+        )
+    }))
+}
+
+fn ground_clear_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+    let rest = CLEAR_PREFIXES
+        .iter()
+        .find_map(|p| strip_prefix_ascii_ci(trimmed, p))?;
+    if looks_like_unquoted_compound_step(rest) {
+        return Some(GroundingResult::NoMatch);
+    }
+    let field_query = match clean_field_target(rest) {
+        Some(t) => t,
+        None => return Some(GroundingResult::NoMatch),
+    };
+    let (best_score, selection) =
+        match_controls_with_ordinal_fallback(&field_query, controls, is_fillable_control);
+    Some(finish_grounded(selection, best_score, |control| {
+        McpToolCall::new(
+            "browser_act",
+            json!({ "action": "fill", "index": control.index, "text": "" }),
+        )
+    }))
+}
+
+fn ground_scroll_to_command(
+    utterance: &str,
+    controls: &[VisibleControl],
+) -> Option<GroundingResult> {
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let lower = trimmed.to_lowercase();
+    if is_negated_utterance(&lower) {
+        return None;
+    }
+    let rest = SCROLL_TO_PREFIXES
+        .iter()
+        .find_map(|p| strip_prefix_ascii_ci(trimmed, p))?;
+    let rest_norm = normalize_text(rest);
+    if RESERVED_PAGE_SCROLL_TARGETS.contains(&rest_norm.as_str()) {
+        return None;
+    }
+    if looks_like_unquoted_compound_step(rest) {
+        return Some(GroundingResult::NoMatch);
+    }
+    let target_query = match clean_target_with_suffixes(rest, SCROLL_TO_SUFFIXES) {
+        Some(t) => t,
+        None => return Some(GroundingResult::NoMatch),
+    };
+    let (best_score, selection) =
+        match_controls_with_ordinal_fallback(&target_query, controls, |_| true);
+    Some(finish_grounded(selection, best_score, |control| {
+        McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll_into_view", "index": control.index }),
+        )
+    }))
+}
+
 /// Ground a direct voice command (e.g. `"click Save"`, `"fill Email with ada@example.com"`,
-/// `"select Canada from Country"`, `"check Dark Mode"`, or `"search for rust"`) against
-/// visible snapshot controls without calling any LLM.
+/// `"select Canada from Country"`, `"check Dark Mode"`, `"hover Settings"`, `"clear Search"`,
+/// `"scroll to Pricing"`, or `"search for rust"`) against visible snapshot controls without
+/// calling any LLM.
 #[must_use]
 pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> GroundingResult {
     if let Some(select_result) = ground_select_command(utterance, controls) {
@@ -851,6 +973,15 @@ pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> Gro
     }
     if let Some(toggle_result) = ground_toggle_command(utterance, controls) {
         return toggle_result;
+    }
+    if let Some(hover_result) = ground_hover_command(utterance, controls) {
+        return hover_result;
+    }
+    if let Some(clear_result) = ground_clear_command(utterance, controls) {
+        return clear_result;
+    }
+    if let Some(scroll_result) = ground_scroll_to_command(utterance, controls) {
+        return scroll_result;
     }
 
     let Some(query_norm) = extract_target_query(utterance) else {

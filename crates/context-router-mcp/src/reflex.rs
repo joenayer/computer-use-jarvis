@@ -21,10 +21,81 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
             "browser_act",
             json!({ "action": "scroll", "direction": "up", "amount": 500 }),
         ),
+        "scroll left" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "left", "amount": 500 }),
+        ),
+        "scroll right" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "right", "amount": 500 }),
+        ),
+        "scroll down a lot" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "down", "amount": 1200 }),
+        ),
+        "scroll up a lot" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "up", "amount": 1200 }),
+        ),
+        "scroll down a little" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "down", "amount": 200 }),
+        ),
+        "scroll up a little" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "scroll", "direction": "up", "amount": 200 }),
+        ),
+        "scroll to top"
+        | "scroll to the top"
+        | "scroll to top of page"
+        | "scroll to top of the page"
+        | "scroll to the top of the page"
+        | "scroll up to top"
+        | "scroll up to the top"
+        | "scroll up to top of page"
+        | "scroll up to top of the page"
+        | "scroll up to the top of the page"
+        | "top of page"
+        | "go to top" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "home" }),
+        ),
+        "scroll to bottom"
+        | "scroll to the bottom"
+        | "scroll to bottom of page"
+        | "scroll to bottom of the page"
+        | "scroll to the bottom of the page"
+        | "scroll down to bottom"
+        | "scroll down to the bottom"
+        | "scroll down to bottom of page"
+        | "scroll down to bottom of the page"
+        | "scroll down to the bottom of the page"
+        | "bottom of page"
+        | "go to bottom" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "end" }),
+        ),
+        "zoom in" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+equal" }),
+        ),
+        "zoom out" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+minus" }),
+        ),
+        "reset zoom" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+0" }),
+        ),
         "close tab" | "close this tab" => {
             McpToolCall::new("browser_tabs", json!({ "action": "close" }))
         }
         "new tab" | "open new tab" => McpToolCall::new("browser_tabs", json!({ "action": "new" })),
+        "duplicate tab" => McpToolCall::new("browser_tabs", json!({ "action": "duplicate" })),
+        "reopen tab" | "reopen closed tab" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+shift+t" }),
+        ),
         "next tab" => McpToolCall::new(
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+tab" }),
@@ -56,6 +127,14 @@ pub fn match_reflex(utterance: &str) -> Option<McpToolCall> {
         "undo" => McpToolCall::new(
             "browser_act",
             json!({ "action": "press_key", "key": "ctrl+z" }),
+        ),
+        "redo" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+shift+z" }),
+        ),
+        "select all" => McpToolCall::new(
+            "browser_act",
+            json!({ "action": "press_key", "key": "ctrl+a" }),
         ),
         "enter" | "submit" | "press enter" => McpToolCall::new(
             "browser_act",

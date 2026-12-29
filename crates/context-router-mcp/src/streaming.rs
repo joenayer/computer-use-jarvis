@@ -45,6 +45,19 @@ const UI_TARGETED_PREFIXES: &[&str] = &[
     "toggle ",
     "enable ",
     "disable ",
+    "hover over ",
+    "hover on ",
+    "hover ",
+    "mouse over ",
+    "point at ",
+    "point to ",
+    "clear out ",
+    "clear ",
+    "empty out ",
+    "empty ",
+    "scroll down to ",
+    "scroll up to ",
+    "scroll to ",
     "focus on ",
     "focus ",
     "hit ",
@@ -60,7 +73,7 @@ const NEGATION_LEADERS: &[&str] = &["don't ", "dont ", "do not ", "never "];
 
 const DANGLING_TAIL_WORDS: &[&str] = &[
     "and", "then", "or", "but", "not", "don't", "dont", "except", "instead", "to", "the", "on",
-    "in", "into", "with", "for", "from",
+    "in", "into", "with", "for", "from", "over", "at",
 ];
 
 /// Streaming transcript update emitted by `audio-stt`.
