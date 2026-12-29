@@ -368,6 +368,7 @@ const RESERVED_REFLEX_COMMANDS: &[&str] = &[
     "open find",
     "press enter",
     "press escape",
+    "press esc",
     "press tab",
     "press space",
     "press backspace",

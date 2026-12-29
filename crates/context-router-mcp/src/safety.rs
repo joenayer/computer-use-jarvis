@@ -487,7 +487,8 @@ fn is_delete_key_ui_action(call: &McpToolCall) -> bool {
         .unwrap_or("")
         .trim()
         .to_ascii_lowercase();
-    key.split('+').any(|part| part.trim() == "delete")
+    key.split('+')
+        .any(|part| matches!(part.trim(), "delete" | "del"))
 }
 
 fn is_side_effecting_ui_action(call: &McpToolCall) -> bool {
