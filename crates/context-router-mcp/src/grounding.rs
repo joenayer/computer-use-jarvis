@@ -663,70 +663,100 @@ enum ParsedFillCommand {
     Search { value: String },
 }
 
-const COMPOUND_STEP_MARKERS: &[&str] = &[
-    " and then ",
-    " and click ",
-    " and double click ",
-    " and double-click ",
-    " and right click ",
-    " and right-click ",
-    " and context menu on ",
-    " and press ",
-    " and tap ",
-    " and open ",
-    " and submit ",
-    " and type ",
-    " and fill ",
-    " and enter ",
-    " and put ",
-    " and set ",
-    " and search ",
-    " and select ",
-    " and choose ",
-    " and pick ",
-    " and check ",
-    " and uncheck ",
-    " and toggle ",
-    " and enable ",
-    " and disable ",
-    " and hover ",
-    " and mouse over ",
-    " and point at ",
-    " and point to ",
-    " and clear ",
-    " and empty ",
-    " and scroll ",
-    " then click ",
-    " then double click ",
-    " then double-click ",
-    " then right click ",
-    " then right-click ",
-    " then context menu on ",
-    " then press ",
-    " then tap ",
-    " then open ",
-    " then submit ",
-    " then type ",
-    " then fill ",
-    " then enter ",
-    " then put ",
-    " then set ",
-    " then search ",
-    " then select ",
-    " then choose ",
-    " then pick ",
-    " then check ",
-    " then uncheck ",
-    " then toggle ",
-    " then enable ",
-    " then disable ",
-    " then hover ",
-    " then mouse over ",
-    " then point at ",
-    " then point to ",
-    " then clear ",
-    " then empty ",
-    " then scroll ",
+const COMPOUND_CONJUNCTIONS: &[&str] = &[" and ", " then ", ", and ", ", then "];
+
+const COMPOUND_STEP_VERBS: &[&str] = &[
+    "click",
+    "double click",
+    "double-click",
+    "right click",
+    "right-click",
+    "context menu on",
+    "press",
+    "tap",
+    "open",
+    "submit",
+    "type",
+    "fill",
+    "enter",
+    "put",
+    "set",
+    "search",
+    "select",
+    "choose",
+    "pick",
+    "check",
+    "uncheck",
+    "toggle",
+    "enable",
+    "disable",
+    "hover",
+    "mouse over",
+    "point at",
+    "point to",
+    "clear",
+    "empty",
+    "scroll",
+    "close",
+    "switch",
+    "focus",
+    "delete",
+    "remove",
+    "quit",
+    "exit",
+    "refresh",
+    "reload",
+    "save",
+    "paste",
+    "copy",
+    "cut",
+    "undo",
+    "redo",
+    "print",
+    "back",
+    "forward",
+    "go",
+    "navigate",
+    "visit",
+    "browse",
+    "zoom",
+    "mute",
+    "unmute",
+    "find",
+    "escape",
+    "esc",
+    "hit",
+    "duplicate",
+    "reopen",
+    "bookmark",
+    "fullscreen",
+];
+
+const COMPOUND_TRAILING_VERBS: &[&str] = &[
+    "submit",
+    "close",
+    "quit",
+    "exit",
+    "refresh",
+    "reload",
+    "save",
+    "paste",
+    "copy",
+    "cut",
+    "undo",
+    "redo",
+    "print",
+    "back",
+    "forward",
+    "mute",
+    "unmute",
+    "escape",
+    "esc",
+    "fullscreen",
+    "delete",
+    "remove",
+    "clear",
+    "cancel",
 ];
 
 pub(crate) fn looks_like_unquoted_compound_step(raw: &str) -> bool {
@@ -734,10 +764,31 @@ pub(crate) fn looks_like_unquoted_compound_step(raw: &str) -> bool {
     if is_single_quoted_span(trimmed) {
         return false;
     }
-    let lower = trimmed.to_lowercase();
-    lower.starts_with("and ")
-        || lower.starts_with("then ")
-        || COMPOUND_STEP_MARKERS.iter().any(|m| lower.contains(m))
+    let normalized = normalize_text(trimmed);
+    if normalized.starts_with("and ")
+        || normalized.starts_with("then ")
+        || normalized.contains(" and then ")
+        || normalized.contains(", and then ")
+    {
+        return true;
+    }
+    for conj in COMPOUND_CONJUNCTIONS {
+        let mut search_from = 0;
+        while let Some(rel) = normalized[search_from..].find(conj) {
+            let after_idx = search_from + rel + conj.len();
+            let tail = &normalized[after_idx..];
+            let tail_clean = tail.trim_end_matches(['.', '!', '?', ',', ';']);
+            if COMPOUND_STEP_VERBS.iter().any(|verb| {
+                tail.strip_prefix(verb)
+                    .is_some_and(|rest| rest.starts_with(' '))
+            }) || COMPOUND_TRAILING_VERBS.contains(&tail_clean)
+            {
+                return true;
+            }
+            search_from = after_idx;
+        }
+    }
+    false
 }
 
 fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
