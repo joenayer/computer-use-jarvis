@@ -13,7 +13,49 @@ use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-const NAV_PREFIXES: &[&str] = &["navigate to ", "browse to ", "go to ", "visit ", "open "];
+const NAV_PREFIX_WORDS: &[&[&str]] = &[
+    &["navigate", "to"],
+    &["browse", "to"],
+    &["go", "to"],
+    &["visit"],
+    &["open"],
+];
+
+fn strip_nav_prefix(raw: &str) -> Option<&str> {
+    for words in NAV_PREFIX_WORDS {
+        let mut rest = raw.trim_start();
+        let mut matched = true;
+        for (idx, word) in words.iter().enumerate() {
+            if idx > 0 {
+                let trimmed = rest.trim_start();
+                if trimmed.len() == rest.len() {
+                    matched = false;
+                    break;
+                }
+                rest = trimmed;
+            }
+            if rest.len() < word.len()
+                || !rest.is_char_boundary(word.len())
+                || !rest[..word.len()].eq_ignore_ascii_case(word)
+            {
+                matched = false;
+                break;
+            }
+            rest = &rest[word.len()..];
+            if !rest.chars().next().is_some_and(char::is_whitespace) {
+                matched = false;
+                break;
+            }
+        }
+        if matched {
+            let target = rest.trim();
+            if !target.is_empty() {
+                return Some(target);
+            }
+        }
+    }
+    None
+}
 
 const FORBIDDEN_SCHEME_PREFIXES: &[&str] = &[
     "javascript:",
@@ -539,27 +581,20 @@ pub fn resolve_voice_url(
     if trimmed.is_empty() {
         return Ok(None);
     }
-    let lower = trimmed.to_ascii_lowercase();
-
-    let mut target_raw: Option<&str> = None;
-    for prefix in NAV_PREFIXES {
-        if lower.starts_with(prefix) {
-            target_raw = Some(trimmed[prefix.len()..].trim());
-            break;
-        }
-    }
-    let Some(target) = target_raw else {
+    let Some(target) = strip_nav_prefix(trimmed) else {
         return Ok(None);
     };
-    if target.is_empty() {
-        return Ok(None);
-    }
 
     let target_lower = target.to_ascii_lowercase();
+    let alias_key = target
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
 
     // 1. Custom aliases take precedence (validated through the same strict URL guard).
     if let Some(map) = custom_aliases
-        && let Some(mapped) = map.get(&target_lower)
+        && let Some(mapped) = map.get(&alias_key)
     {
         let safe = validate_safe_url(mapped)?;
         return Ok(Some(McpToolCall::new(
@@ -570,7 +605,7 @@ pub fn resolve_voice_url(
 
     // 2. Built-in public site aliases.
     for (alias, url) in BUILTIN_ALIASES {
-        if target_lower == *alias {
+        if alias_key == *alias {
             return Ok(Some(McpToolCall::new(
                 "browser_act",
                 json!({ "action": "navigate", "url": url }),
@@ -586,6 +621,24 @@ pub fn resolve_voice_url(
     {
         let scheme = target_lower.split(':').next().unwrap_or("unknown");
         return Err(UrlResolveError::ForbiddenScheme(scheme.to_string()));
+    }
+
+    // 3b. Multi-step compound voice commands (e.g. `"go to https://github.com and click Issues"`)
+    //     defer to L3 (`Ok(None)`) instead of failing closed as whitespace-in-URL, while still
+    //     validating the leading URL token fail-closed so unsafe schemes, disallowed IPs, and
+    //     blocked loopback debug ports are always rejected.
+    if crate::grounding::looks_like_unquoted_compound_step(target) {
+        let first_token = target
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(',');
+        if first_token.contains("://") {
+            validate_safe_url(first_token)?;
+        } else if looks_like_bare_loopback(first_token) {
+            validate_safe_url(&format!("http://{first_token}"))?;
+        }
+        return Ok(None);
     }
 
     // 4. Explicit scheme with `://` (https://, http://, ftp://, etc.) -> strict validation.
