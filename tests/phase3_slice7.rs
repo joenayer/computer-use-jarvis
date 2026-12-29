@@ -142,7 +142,7 @@ async fn l2_live_client_streams_sse_ril_with_redaction_and_dns_pinning() {
             L2StreamEvent::CompiledCall { call, .. }
                 if call.tool == "browser_act"
                     && call.arguments["action"] == "fill"
-                    && call.arguments["value"] == "hello world"
+                    && call.arguments["text"] == "hello world"
         )),
         "expected compiled type call, got {events:?}"
     );

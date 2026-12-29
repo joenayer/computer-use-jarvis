@@ -4,7 +4,11 @@
 //! - `c <ref>` -> click element
 //! - `dc <ref>` -> double-click element
 //! - `rc <ref>` -> right-click element
+//! - `h <ref>` -> hover over element
+//! - `sv <ref>` -> scroll element into view
+//! - `clr <ref>` -> clear element (`fill` with empty string)
 //! - `t <ref> "<text>"` -> fill element (plus streaming chunk helper)
+//! - `sel <ref> "<value>"` -> select dropdown/combobox option
 //! - `k <key>` -> press key / chord
 //! - `s <up|down|left|right> [amount]` -> scroll
 //! - `u "<url>"` -> navigate
@@ -51,6 +55,17 @@ fn parse_quoted(input: &str) -> Result<String, String> {
     Err("unterminated quoted string".to_string())
 }
 
+/// Split `input` at the first whitespace character into `(head, trimmed_tail)`.
+fn split_first_ws(input: &str) -> Option<(&str, &str)> {
+    let idx = input.find(char::is_whitespace)?;
+    let head = &input[..idx];
+    let tail = input[idx..].trim_start();
+    if head.is_empty() || tail.is_empty() {
+        return None;
+    }
+    Some((head, tail))
+}
+
 /// Compile a single complete RIL command line into a [`McpToolCall`].
 pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
     let trimmed = line.trim();
@@ -80,37 +95,62 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
         _ => {}
     }
 
-    let (op, rest) = match trimmed.split_once(' ') {
-        Some((o, r)) => (o, r.trim()),
+    let (op, rest) = match split_first_ws(trimmed) {
+        Some((o, r)) => (o, r),
         None => return Err(format!("unknown RIL opcode: {trimmed}")),
     };
 
     match op {
-        "c" | "dc" | "rc" => {
+        "c" | "dc" | "rc" | "h" | "sv" => {
             let index: u32 = rest
                 .parse()
                 .map_err(|_| format!("invalid element ref for `{op}`: {rest}"))?;
             let action = match op {
                 "c" => "click",
                 "dc" => "double_click",
-                _ => "right_click",
+                "rc" => "right_click",
+                "h" => "hover",
+                _ => "scroll_into_view",
             };
             Ok(McpToolCall::new(
                 "browser_act",
                 json!({ "action": action, "index": index }),
             ))
         }
+        "clr" => {
+            let index: u32 = rest
+                .parse()
+                .map_err(|_| format!("invalid element ref for `clr`: {rest}"))?;
+            Ok(McpToolCall::new(
+                "browser_act",
+                json!({ "action": "fill", "index": index, "text": "" }),
+            ))
+        }
         "t" => {
-            let (ref_str, text_part) = rest
-                .split_once(' ')
-                .ok_or_else(|| "expected `t <ref> \"<text>\"`".to_string())?;
+            let (ref_str, text_part) =
+                split_first_ws(rest).ok_or_else(|| "expected `t <ref> \"<text>\"`".to_string())?;
             let index: u32 = ref_str
                 .parse()
                 .map_err(|_| format!("invalid element ref for `t`: {ref_str}"))?;
             let value = parse_quoted(text_part)?;
             Ok(McpToolCall::new(
                 "browser_act",
-                json!({ "action": "fill", "index": index, "value": value }),
+                json!({ "action": "fill", "index": index, "text": value }),
+            ))
+        }
+        "sel" => {
+            let (ref_str, value_part) = split_first_ws(rest)
+                .ok_or_else(|| "expected `sel <ref> \"<value>\"`".to_string())?;
+            let index: u32 = ref_str
+                .parse()
+                .map_err(|_| format!("invalid element ref for `sel`: {ref_str}"))?;
+            let value = parse_quoted(value_part)?;
+            if value.trim().is_empty() {
+                return Err("empty select value for `sel`".to_string());
+            }
+            Ok(McpToolCall::new(
+                "browser_act",
+                json!({ "action": "select", "index": index, "value": value }),
             ))
         }
         "k" => {
@@ -195,7 +235,7 @@ mod tests {
         assert_eq!(click.arguments["index"], 12);
 
         let fill = compile_ril("t 5 \"hello world\"").expect("fill compiles");
-        assert_eq!(fill.arguments["value"], "hello world");
+        assert_eq!(fill.arguments["text"], "hello world");
 
         let scroll = compile_ril("s down 600").expect("scroll compiles");
         assert_eq!(scroll.arguments["amount"], 600);

@@ -812,7 +812,7 @@ fn score_search_control(control: &VisibleControl) -> u8 {
 }
 
 fn ground_select_command(utterance: &str, controls: &[VisibleControl]) -> Option<GroundingResult> {
-    let trimmed = utterance.trim().trim_end_matches(['.', '?']).trim();
+    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
     let lower = trimmed.to_lowercase();
     if is_negated_utterance(&lower) {
         return None;
@@ -1043,6 +1043,10 @@ fn ground_right_click_command(
 /// `"search for rust"`) against visible snapshot controls without calling any LLM.
 #[must_use]
 pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> GroundingResult {
+    let utterance = crate::streaming::strip_voice_lead_in(utterance);
+    if utterance.is_empty() {
+        return GroundingResult::NoMatch;
+    }
     if let Some(select_result) = ground_select_command(utterance, controls) {
         return select_result;
     }

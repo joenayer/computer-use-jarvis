@@ -132,7 +132,7 @@ fn l2_sse_ril_accumulator_gates_typing_handles_overflow_crlf_and_enforces_safety
         L2StreamEvent::CompiledCall { call, .. }
             if call.tool == "browser_act"
                 && call.arguments["action"] == "fill"
-                && call.arguments["value"] == "hello"
+                && call.arguments["text"] == "hello"
     )));
     assert!(ev2.iter().any(|e| matches!(
         e,
