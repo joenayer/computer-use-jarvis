@@ -142,7 +142,7 @@ impl ActionVerifier {
                     reason: "tab_id expectation cannot be empty".to_string(),
                 });
             }
-            if current.active_tab_id.as_deref() != Some(trimmed) {
+            if current.active_tab_id.as_deref().map(str::trim) != Some(trimmed) {
                 return Err(PreActionFailure::TabMismatch {
                     expected: expected_tab.clone(),
                     actual: current.active_tab_id.clone(),
@@ -180,14 +180,18 @@ impl ActionVerifier {
         after: &UiFrameSnapshot,
         idempotent: bool,
     ) -> PostActionVerdict {
-        if after.frame_seq < before.frame_seq {
+        if after.frame_seq < before.frame_seq || after.captured_at_ms < before.captured_at_ms {
             return PostActionVerdict::UncertainNoRetry;
         }
         let changed = before.dom_hash != after.dom_hash
             || before.url != after.url
             || before.active_window != after.active_window
-            || before.active_tab_id != after.active_tab_id;
+            || before.active_tab_id.as_deref().map(str::trim)
+                != after.active_tab_id.as_deref().map(str::trim);
         if changed {
+            if after.frame_seq == before.frame_seq {
+                return PostActionVerdict::UncertainNoRetry;
+            }
             PostActionVerdict::VerifiedChanged
         } else if idempotent {
             PostActionVerdict::NoChangeRetryAllowed

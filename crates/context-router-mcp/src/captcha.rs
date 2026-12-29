@@ -24,17 +24,40 @@ pub struct CaptchaChallenge {
     pub indicator: String,
 }
 
+fn normalize_captcha_text(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_ws = false;
+    for ch in raw.chars() {
+        if ch.is_whitespace() {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+            continue;
+        }
+        prev_ws = false;
+        match ch {
+            '\u{2018}' | '\u{2019}' | '\u{02BC}' => out.push('\''),
+            _ => out.push(ch.to_ascii_lowercase()),
+        }
+    }
+    out
+}
+
 /// Inspect a page URL and semantic snapshot for CAPTCHA or bot-challenge markers.
 #[must_use]
 pub fn detect_captcha(page_url: Option<&str>, snapshot: &str) -> Option<CaptchaChallenge> {
     let url_lower = page_url.unwrap_or("").to_ascii_lowercase();
-    let snap_lower = snapshot.to_ascii_lowercase();
+    let snap_lower = normalize_captcha_text(snapshot);
 
     if url_lower.contains("challenges.cloudflare.com")
+        || url_lower.contains("cdn-cgi/challenge-platform")
         || snap_lower.contains("challenges.cloudflare.com")
+        || snap_lower.contains("cdn-cgi/challenge-platform")
         || snap_lower.contains("verify you are human")
         || snap_lower.contains("cloudflare turnstile")
         || snap_lower.contains("cf-challenge")
+        || snap_lower.contains("cf-turnstile")
         || snap_lower.contains("checking your browser")
         || (snap_lower.contains("just a moment")
             && (snap_lower.contains("human")
@@ -48,7 +71,9 @@ pub fn detect_captcha(page_url: Option<&str>, snapshot: &str) -> Option<CaptchaC
 
     if url_lower.contains("recaptcha")
         || snap_lower.contains("i'm not a robot")
+        || snap_lower.contains("i am not a robot")
         || snap_lower.contains("recaptcha")
+        || snap_lower.contains("g-recaptcha")
     {
         return Some(CaptchaChallenge {
             kind: CaptchaKind::ReCaptcha,
@@ -56,7 +81,11 @@ pub fn detect_captcha(page_url: Option<&str>, snapshot: &str) -> Option<CaptchaC
         });
     }
 
-    if url_lower.contains("hcaptcha") || snap_lower.contains("hcaptcha") {
+    if url_lower.contains("hcaptcha")
+        || url_lower.contains("h-captcha")
+        || snap_lower.contains("hcaptcha")
+        || snap_lower.contains("h-captcha")
+    {
         return Some(CaptchaChallenge {
             kind: CaptchaKind::HCaptcha,
             indicator: "hCaptcha challenge".to_string(),
@@ -74,12 +103,20 @@ pub fn detect_captcha(page_url: Option<&str>, snapshot: &str) -> Option<CaptchaC
         });
     }
 
-    if snap_lower.contains("complete the captcha")
+    if url_lower.contains("datadome")
+        || url_lower.contains("perimeterx")
+        || url_lower.contains("px-captcha")
+        || url_lower.contains("geetest")
+        || snap_lower.contains("complete the captcha")
         || snap_lower.contains("enter the captcha")
         || snap_lower.contains("are you a robot")
         || snap_lower.contains("human verification required")
         || snap_lower.contains("press and hold")
+        || snap_lower.contains("press & hold")
         || snap_lower.contains("datadome")
+        || snap_lower.contains("perimeterx")
+        || snap_lower.contains("px-captcha")
+        || snap_lower.contains("geetest")
         || snap_lower.contains("data-sitekey")
     {
         return Some(CaptchaChallenge {
