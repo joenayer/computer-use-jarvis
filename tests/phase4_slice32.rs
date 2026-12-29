@@ -469,6 +469,7 @@ fn evaluate_trend_gates_enforces_transport_and_per_suite_gates() {
                 first_transport_errors: 0,
                 latest_transport_errors: 3,
                 transport_errors_delta: 3,
+                ..Default::default()
             },
             // Single-observation suite must be skipped by drift gates
             TrendSuiteSummary {
@@ -491,6 +492,7 @@ fn evaluate_trend_gates_enforces_transport_and_per_suite_gates() {
                 first_transport_errors: 0,
                 latest_transport_errors: 9,
                 transport_errors_delta: 9,
+                ..Default::default()
             },
             // 0us -> 0us latency must pass cleanly
             TrendSuiteSummary {
@@ -513,6 +515,7 @@ fn evaluate_trend_gates_enforces_transport_and_per_suite_gates() {
                 first_transport_errors: 0,
                 latest_transport_errors: 0,
                 transport_errors_delta: 0,
+                ..Default::default()
             },
         ],
         removed_suites: Vec::new(),
@@ -726,6 +729,8 @@ fn binary_bench_trend_and_trend_dir_enforce_suite_and_transport_gates() {
             "--max-suite-transport-errors-increase",
             "1",
             "--max-latest-transport-errors",
+            "1",
+            "--max-suite-latest-transport-errors",
             "1",
             "--format",
             "markdown",

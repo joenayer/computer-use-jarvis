@@ -638,6 +638,16 @@ fn binary_cli_enforces_absolute_floor_peak_drawdown_and_latest_transport_gates()
             "50",
             "--max-latest-transport-errors",
             "1",
+            "--min-category-latest-pass-at-1",
+            "50",
+            "--min-category-latest-pass-all",
+            "50",
+            "--min-suite-latest-pass-at-1",
+            "50",
+            "--min-suite-latest-pass-all",
+            "50",
+            "--max-suite-latest-transport-errors",
+            "1",
         ])
         .output()
         .expect("run relaxed floor policy");

@@ -594,6 +594,8 @@ fn binary_cli_enforces_coverage_loss_and_suite_transport_gates() {
             "2",
             "--max-latest-transport-errors",
             "2",
+            "--max-suite-latest-transport-errors",
+            "2",
         ])
         .output()
         .expect("run relaxed --bench-trend");

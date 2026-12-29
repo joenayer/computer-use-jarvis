@@ -1350,8 +1350,94 @@ fn try_parse_trend_common_flag(
             common.gates.max_latest_transport_errors = Some(val);
             Ok(true)
         }
+        "--min-category-latest-pass-at-1" => parse_pct_trend_flag(
+            args,
+            idx,
+            "--min-category-latest-pass-at-1",
+            &mut common.gates.min_category_latest_pass_at_1_pct,
+        ),
+        "--min-category-latest-pass-all" => parse_pct_trend_flag(
+            args,
+            idx,
+            "--min-category-latest-pass-all",
+            &mut common.gates.min_category_latest_pass_all_pct,
+        ),
+        "--max-category-peak-pass-at-1-drop" => parse_pct_trend_flag(
+            args,
+            idx,
+            "--max-category-peak-pass-at-1-drop",
+            &mut common.gates.max_category_peak_pass_at_1_drop_pp,
+        ),
+        "--max-category-peak-pass-all-drop" => parse_pct_trend_flag(
+            args,
+            idx,
+            "--max-category-peak-pass-all-drop",
+            &mut common.gates.max_category_peak_pass_all_drop_pp,
+        ),
+        "--min-suite-latest-pass-at-1" => parse_pct_trend_flag(
+            args,
+            idx,
+            "--min-suite-latest-pass-at-1",
+            &mut common.gates.min_suite_latest_pass_at_1_pct,
+        ),
+        "--min-suite-latest-pass-all" => parse_pct_trend_flag(
+            args,
+            idx,
+            "--min-suite-latest-pass-all",
+            &mut common.gates.min_suite_latest_pass_all_pct,
+        ),
+        "--max-suite-peak-pass-at-1-drop" => parse_pct_trend_flag(
+            args,
+            idx,
+            "--max-suite-peak-pass-at-1-drop",
+            &mut common.gates.max_suite_peak_pass_at_1_drop_pp,
+        ),
+        "--max-suite-peak-pass-all-drop" => parse_pct_trend_flag(
+            args,
+            idx,
+            "--max-suite-peak-pass-all-drop",
+            &mut common.gates.max_suite_peak_pass_all_drop_pp,
+        ),
+        "--max-suite-latest-transport-errors" => {
+            if common.gates.max_suite_latest_transport_errors.is_some() {
+                return Err(CliError(
+                    "duplicate --max-suite-latest-transport-errors flag".to_string(),
+                ));
+            }
+            let raw = next_flag_value(args, idx, "--max-suite-latest-transport-errors")?;
+            let val: u64 = raw.parse().map_err(|_| {
+                CliError(format!(
+                    "invalid --max-suite-latest-transport-errors value: {}",
+                    sanitize_hud_text(raw)
+                ))
+            })?;
+            common.gates.max_suite_latest_transport_errors = Some(val);
+            Ok(true)
+        }
         _ => Ok(false),
     }
+}
+
+fn parse_pct_trend_flag(
+    args: &[String],
+    idx: &mut usize,
+    flag: &str,
+    slot: &mut Option<f64>,
+) -> Result<bool, CliError> {
+    if slot.is_some() {
+        return Err(CliError(format!("duplicate {flag} flag")));
+    }
+    let raw = next_flag_value(args, idx, flag)?;
+    let val: f64 = raw
+        .parse()
+        .map_err(|_| CliError(format!("invalid {flag} value: {}", sanitize_hud_text(raw))))?;
+    if !val.is_finite() || !(0.0..=100.0).contains(&val) {
+        return Err(CliError(format!(
+            "{flag} must be finite within 0..=100 (got {val})"
+        )));
+    }
+    *slot = Some(val);
+    Ok(true)
 }
 
 fn parse_bench_trend_flags(args: &[String]) -> Result<BenchTrendCliOptions, CliError> {
