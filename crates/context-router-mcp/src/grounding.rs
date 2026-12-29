@@ -362,10 +362,22 @@ fn finish_grounded(
     }
 }
 
+const RESERVED_REFLEX_COMMANDS: &[&str] = &[
+    "select all",
+    "open new tab",
+    "open find",
+    "press enter",
+    "press escape",
+    "press tab",
+    "press space",
+    "press backspace",
+];
+
 fn extract_target_query(utterance: &str) -> Option<String> {
     let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
     let normalized = normalize_text(trimmed);
-    if is_negated_utterance(&normalized) || crate::reflex::match_reflex(&normalized).is_some() {
+    if is_negated_utterance(&normalized) || RESERVED_REFLEX_COMMANDS.contains(&normalized.as_str())
+    {
         return None;
     }
     for prefix in ACTION_PREFIXES {

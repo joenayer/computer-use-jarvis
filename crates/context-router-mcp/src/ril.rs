@@ -154,7 +154,11 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
             ))
         }
         "k" => {
-            if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+            if rest.is_empty()
+                || rest
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '"' | '\''))
+            {
                 return Err(format!("invalid key argument: {rest}"));
             }
             Ok(McpToolCall::new(
@@ -199,7 +203,7 @@ pub fn compile_ril(line: &str) -> Result<McpToolCall, String> {
             ))
         }
         "b" => {
-            if rest.is_empty() || rest.chars().any(char::is_whitespace) {
+            if rest.is_empty() || rest.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(format!("invalid tab id: {rest}"));
             }
             Ok(McpToolCall::new(
@@ -222,11 +226,37 @@ pub fn compile_ril_stream_chunk(partial: &str) -> Option<(u32, String)> {
     let (ref_str, after_ref) = split_first_ws(rest)?;
     let index: u32 = ref_str.parse().ok()?;
     let body = after_ref.strip_prefix('"')?;
-    let clean = body.strip_suffix('"').unwrap_or(body);
-    if clean.is_empty() {
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut chars = body.chars();
+    while let Some(ch) = chars.next() {
+        if escaped {
+            match ch {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                '\\' => out.push('\\'),
+                '"' => out.push('"'),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if ch == '"' {
+            if !chars.as_str().trim().is_empty() {
+                return None;
+            }
+            break;
+        }
+        out.push(ch);
+    }
+    if out.is_empty() {
         return None;
     }
-    Some((index, clean.to_string()))
+    Some((index, out))
 }
 
 #[cfg(test)]
