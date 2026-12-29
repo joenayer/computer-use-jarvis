@@ -178,6 +178,7 @@ impl SseRilAccumulator {
         Some(TargetUiContext {
             control_label: Some(ctrl.label.clone()),
             nearby_text: ctrl.nearby_text.clone(),
+            control_role: ctrl.role.clone(),
         })
     }
 
@@ -201,6 +202,7 @@ impl SseRilAccumulator {
         let ui_ctx = TargetUiContext {
             control_label: Some(ctrl.label.clone()),
             nearby_text: ctrl.nearby_text.clone(),
+            control_role: ctrl.role.clone(),
         };
         let probe_call = McpToolCall::new(
             "browser_act",

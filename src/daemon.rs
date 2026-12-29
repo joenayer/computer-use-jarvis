@@ -908,6 +908,7 @@ fn resolve_l2_ui_context(
     Ok(Some(TargetUiContext {
         control_label: Some(ctrl.label.clone()),
         nearby_text: ctrl.nearby_text.clone(),
+        control_role: ctrl.role.clone(),
     }))
 }
 

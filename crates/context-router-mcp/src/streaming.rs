@@ -139,7 +139,10 @@ pub fn contains_barge_in(text: &str) -> Option<&'static str> {
     // or "click Cancel Order"), only trigger barge-in when a trailing clause
     // after punctuation interrupts the command (e.g. "click Save, stop").
     if UI_TARGETED_PREFIXES.iter().any(|p| lower.starts_with(p)) {
-        if let Some((_, trailing)) = lower.rsplit_once([',', ';', '—', '-']) {
+        if let Some((_, trailing)) = lower
+            .rsplit_once([',', ';', '—'])
+            .or_else(|| lower.rsplit_once(" - "))
+        {
             return match_barge_in_segment(trailing);
         }
         return None;

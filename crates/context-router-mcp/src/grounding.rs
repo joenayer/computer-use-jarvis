@@ -261,7 +261,7 @@ fn score_control(query_norm: &str, query_words: &[String], control: &VisibleCont
 fn is_fillable_control(control: &VisibleControl) -> bool {
     match control.role.as_deref() {
         None => true,
-        Some(role) => FILLABLE_ROLES.contains(&role),
+        Some(role) => FILLABLE_ROLES.iter().any(|r| r.eq_ignore_ascii_case(role)),
     }
 }
 
@@ -276,7 +276,18 @@ fn strip_prefix_ascii_ci<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
 }
 
 fn split_first_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'a str)> {
-    for (idx, _) in raw.char_indices() {
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in raw.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            continue;
+        }
         let end = idx + delim.len();
         if end <= raw.len()
             && raw.is_char_boundary(end)
@@ -290,7 +301,18 @@ fn split_first_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &
 
 fn split_last_delimiter_ci<'a>(raw: &'a str, delim: &str) -> Option<(&'a str, &'a str)> {
     let mut found = None;
-    for (idx, _) in raw.char_indices() {
+    let mut in_quote: Option<char> = None;
+    for (idx, ch) in raw.char_indices() {
+        if let Some(q) = in_quote {
+            if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            in_quote = Some(ch);
+            continue;
+        }
         let end = idx + delim.len();
         if end <= raw.len()
             && raw.is_char_boundary(end)
@@ -331,9 +353,19 @@ fn clean_field_target(raw: &str) -> Option<String> {
         return None;
     }
     let mut cleaned = lower.strip_prefix("the ").unwrap_or(&lower).trim();
-    for suffix in FIELD_SUFFIXES {
-        if let Some(stripped) = cleaned.strip_suffix(suffix) {
-            cleaned = stripped.trim();
+    loop {
+        let mut stripped_any = false;
+        for suffix in FIELD_SUFFIXES {
+            if let Some(stripped) = cleaned.strip_suffix(suffix) {
+                let candidate = stripped.trim();
+                if !candidate.is_empty() {
+                    cleaned = candidate;
+                    stripped_any = true;
+                    break;
+                }
+            }
+        }
+        if !stripped_any {
             break;
         }
     }
@@ -356,10 +388,22 @@ const COMPOUND_STEP_MARKERS: &[&str] = &[
     " and tap ",
     " and open ",
     " and submit ",
+    " and type ",
+    " and fill ",
+    " and enter ",
+    " and put ",
+    " and set ",
+    " and search ",
     " then click ",
     " then press ",
     " then open ",
     " then submit ",
+    " then type ",
+    " then fill ",
+    " then enter ",
+    " then put ",
+    " then set ",
+    " then search ",
 ];
 
 fn looks_like_unquoted_compound_step(raw: &str) -> bool {
@@ -378,7 +422,7 @@ fn looks_like_unquoted_compound_step(raw: &str) -> bool {
 }
 
 fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
-    let trimmed = utterance.trim().trim_end_matches(['.', '!', '?']).trim();
+    let trimmed = utterance.trim().trim_end_matches(['.', '?']).trim();
     let lower = trimmed.to_lowercase();
     if is_negated_utterance(&lower) {
         return None;
@@ -405,7 +449,9 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
     for prefix in FILL_FIELD_WITH_PREFIXES {
         if let Some(rest) = strip_prefix_ascii_ci(trimmed, prefix) {
             let (raw_field, raw_val) = split_first_delimiter_ci(rest, " with ")?;
-            if looks_like_unquoted_compound_step(raw_val) {
+            if looks_like_unquoted_compound_step(raw_field)
+                || looks_like_unquoted_compound_step(raw_val)
+            {
                 return None;
             }
             let field_query = clean_field_target(raw_field)?;
@@ -417,7 +463,9 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
     for prefix in FILL_FIELD_TO_PREFIXES {
         if let Some(rest) = strip_prefix_ascii_ci(trimmed, prefix) {
             let (raw_field, raw_val) = split_first_delimiter_ci(rest, " to ")?;
-            if looks_like_unquoted_compound_step(raw_val) {
+            if looks_like_unquoted_compound_step(raw_field)
+                || looks_like_unquoted_compound_step(raw_val)
+            {
                 return None;
             }
             let field_query = clean_field_target(raw_field)?;
@@ -442,7 +490,11 @@ fn extract_fill_command(utterance: &str) -> Option<ParsedFillCommand> {
 }
 
 fn score_search_control(control: &VisibleControl) -> u8 {
-    if control.role.as_deref() == Some("searchbox") {
+    if control
+        .role
+        .as_deref()
+        .is_some_and(|r| r.eq_ignore_ascii_case("searchbox"))
+    {
         return 100;
     }
     let words = tokenize_words(&control.label);
@@ -508,6 +560,7 @@ fn ground_fill_command(utterance: &str, controls: &[VisibleControl]) -> Option<G
             let ui_ctx = TargetUiContext {
                 control_label: Some(control.label.clone()),
                 nearby_text: control.nearby_text.clone(),
+                control_role: control.role.clone(),
             };
             GroundingResult::Grounded(GroundedAction {
                 tool_call,
@@ -564,6 +617,7 @@ pub fn ground_voice_command(utterance: &str, controls: &[VisibleControl]) -> Gro
             let ui_ctx = TargetUiContext {
                 control_label: Some(control.label.clone()),
                 nearby_text: control.nearby_text.clone(),
+                control_role: control.role.clone(),
             };
             GroundingResult::Grounded(GroundedAction {
                 tool_call,
