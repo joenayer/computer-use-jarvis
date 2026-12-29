@@ -5,6 +5,7 @@
 //! SSNs, and user-specified custom terms from semantic snapshots before any
 //! context is sent to an L2/L3 model or shared externally.
 
+use crate::l2_stream::is_invisible_tag_char;
 use serde::{Deserialize, Serialize};
 
 /// Category of sensitive content masked in a snapshot or screen frame.
@@ -111,27 +112,13 @@ const SENSITIVE_QUERY_KEYS: &[&str] = &[
     "jwt",
 ];
 
-fn is_invisible_format_char(ch: char) -> bool {
-    matches!(
-        ch,
-        '\u{200B}'..='\u{200F}'
-            | '\u{202A}'..='\u{202E}'
-            | '\u{FEFF}'
-            | '\u{2060}'..='\u{2069}'
-            | '\u{00AD}'
-            | '\u{034F}'
-            | '\u{061C}'
-            | '\u{180E}'
-    )
-}
-
 fn strip_invisible_format_chars(input: &str) -> String {
-    if !input.chars().any(is_invisible_format_char) {
+    if !input.chars().any(is_invisible_tag_char) {
         return input.to_string();
     }
     input
         .chars()
-        .filter(|&c| !is_invisible_format_char(c))
+        .filter(|&c| !is_invisible_tag_char(c))
         .collect()
 }
 
@@ -222,7 +209,7 @@ fn has_password_type_attr(lower: &str) -> bool {
 pub fn classify_sensitive_field(text: &str) -> Option<SensitiveKind> {
     let lower: String = text
         .chars()
-        .filter(|&c| !is_invisible_format_char(c))
+        .filter(|&c| !is_invisible_tag_char(c))
         .map(|c| c.to_ascii_lowercase())
         .collect();
     let words_lower: String = lower
